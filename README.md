@@ -130,16 +130,41 @@ python bench_m1_final.py         # M=1 previous vs grouped vs max-autotune
 
 pip install transformers
 python bench_real_model.py       # Qwen2.5-0.5B-Instruct end to end
+python bench_awq.py              # fp16 vs round-to-nearest vs AWQ
 python demo_audio_vision.py      # whisper-tiny drop-in
 ```
 
 The recorded runs set `PYTORCH_ALLOC_CONF=backend:cudaMallocAsync`. `bench_v2_results.json` contains the M=1 tuning and final numbers, opcheck/fullgraph checks, the real-model benchmark, and the Whisper demo.
 
+
+## Activation-aware scaling (AWQ)
+
+`quantize_int4_awq` searches a per-input-channel scale before group-wise INT4 quantization. For each candidate `alpha` it sets `s = act_scale ** alpha`, normalizes `s` by the geometric mean of its minimum and maximum, quantizes `w * s`, and keeps the alpha with the lowest calibration reconstruction error. `alpha = 0` is exactly round-to-nearest, so the search includes the unscaled baseline.
+
+`W4A16Linear` accepts an optional `input_scale` buffer of shape `[K]`. When it is present, `forward` multiplies the input by that vector (`1 / s`) before the INT4 matmul, including the dequantize fallback used for prefill. `quantize_model_w4a16_awq` records up to 512 input rows per linear layer with forward pre-hooks, removes the hooks, and replaces each layer with an AWQ-scaled `W4A16Linear`.
+
+`python bench_awq.py` calibrates on 1,149 tokens of history, biology, cooking, economics, geography, and literature. That calibration text shares no sentence and no word 8-gram with the 644-token evaluation sample in `bench_real_model.py`.
+
+`Qwen/Qwen2.5-0.5B-Instruct`, fp16, RTX 4060, group size 128, `lm_head` left in fp16. 168 layers were replaced. Decode uses a 64-token prompt and 32 greedy steps.
+
+| variant | weight MB | peak inference MB | tok/s B=1 | tok/s B=4 | tok/s B=8 | PPL |
+|---|---:|---:|---:|---:|---:|---:|
+| fp16 | 942.3 | 1116.3 | 57.98 | 222.23 | 421.37 | 29.73 |
+| W4A16 round-to-nearest | 441.1 | 607.4 | 28.56 | 107.31 | 211.03 | 36.20 |
+| W4A16 AWQ | 441.6 | 612.4 | 26.75 | 99.76 | 194.04 | 33.95 |
+| W4A16 AWQ + torch.compile(fullgraph=True) | 441.6 | 618.4 | 42.88 | 157.50 | 304.80 | 33.95 |
+
+AWQ lowers out-of-sample perplexity from 36.20 to 33.95, which is 2.25 below round-to-nearest and still 4.22 above fp16. The extra `[K]` scale adds about 0.5 MB. Eager AWQ decode is slightly slower than round-to-nearest because of that extra multiply. Whole-model `torch.compile(fullgraph=True)` succeeded, and `torch._dynamo.explain` reported 0 graph breaks. `torch.library.opcheck` passed all four checks.
+
+Chosen alpha across the 168 layers: mean 0.339. Histogram: 0 → 1, 0.25 → 112, 0.5 → 50, 0.65 → 2, 0.8 → 2, 1.0 → 1. Calibration plus quantization took 6.49 s.
+
+This is a simplified AWQ search: it scales input channels and picks alpha from layer reconstruction error. It does not clip weights, and it is not the AutoAWQ or LLM-AWQ implementation.
+
 ## Limitations
 
 - One GPU and one PyTorch/Triton version were tested. M=1 launch configs are hand-picked for the listed shapes; other shapes use the `4096×14336` choice.
 - No comparison against Marlin, AWQ, GPTQ, bitsandbytes, TorchAO, or the quantized kernels in vLLM and SGLang.
-- Quantization is round-to-nearest min/max, without calibration.
+- The default `quantize_model_w4a16` path is round-to-nearest min/max. The optional AWQ path uses activation-aware channel scaling, measured on one small model and one short evaluation sample.
 - End-to-end decode of Qwen2.5-0.5B and the Whisper-tiny forward pass are slower than fp16 in these measurements.
 
 ## License
