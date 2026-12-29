@@ -13,8 +13,15 @@ The fused kernels read packed int4 directly, unpack in registers, dequantize on
 the fly, accumulate in fp32 and write fp16/bf16.
 
 Dispatch used by w4a16_linear_triton:
-  M == 1 : single-token GEMV kernel, no split-K (one launch, no partial buffer)
+  M == 1 : grouped single-token GEMV kernel (one scale/zero per group tile,
+           split-K=4 reduced by fp32 atomic_add). Pass config={"kernel": "gemv1_v1"}
+           to use the previous per-element-scaling GEMV.
   M > 1  : tl.dot kernel with split-K partials reduced by torch.sum
+
+Model integration:
+  torch.ops.w4a16_triton.linear  custom op with a fake kernel (compile-friendly)
+  W4A16Linear                   drop-in nn.Linear replacement, accepts [..., K]
+  quantize_model_w4a16          layer-by-layer conversion of a model
 """
 from __future__ import annotations
 
@@ -286,6 +293,64 @@ if _HAS_TRITON:
         tl.store(out_ptr + offs_n, o.to(out_ptr.dtype.element_ty), mask=n_mask)
 
 
+    @triton.jit
+    def _w4a16_gemv1_grouped_kernel(
+        x_ptr, qw_ptr, s_ptr, z_ptr, out_ptr,
+        N, K,
+        stride_qk, stride_qn,
+        stride_sg, stride_sn,
+        stride_zg, stride_zn,
+        GROUP: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        EVICT_FIRST: tl.constexpr,
+    ):
+        """M=1 GEMV with grouped scaling.
+
+        Tiles are aligned to the quantization group (GROUP % BLOCK_K == 0), so one
+        scale and one zero per output column are loaded per tile. The tile reduces
+        sum(x*q) and sum(x) first, then applies scale * (sum(x*q) - zero * sum(x))
+        once into a compact [BLOCK_N] fp32 accumulator.
+        SPLIT_K > 1 reduces partial sums with fp32 atomic_add into a zeroed buffer.
+        """
+        pid_n = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < N
+        offs_kp = tl.arange(0, BLOCK_K // 8)
+        shifts = (tl.arange(0, 8) * 4).to(tl.int32)
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        k_tiles = tl.cdiv(K, BLOCK_K)
+        for tile in range(pid_k, k_tiles, SPLIT_K):
+            k0 = tile * BLOCK_K
+            prow = k0 // 8 + offs_kp
+            if EVICT_FIRST:
+                qw = tl.load(
+                    qw_ptr + prow[:, None] * stride_qk + offs_n[None, :] * stride_qn,
+                    mask=n_mask[None, :], other=0, eviction_policy="evict_first",
+                )
+            else:
+                qw = tl.load(
+                    qw_ptr + prow[:, None] * stride_qk + offs_n[None, :] * stride_qn,
+                    mask=n_mask[None, :], other=0,
+                )
+            q = (qw[:, None, :] >> shifts[None, :, None]) & 0xF
+            q = tl.reshape(q, (BLOCK_K, BLOCK_N)).to(tl.float32)
+            kidx = k0 + tl.arange(0, BLOCK_K)
+            xv = tl.load(x_ptr + kidx).to(tl.float32)
+            g = k0 // GROUP
+            sc = tl.load(s_ptr + g * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0).to(tl.float32)
+            ze = tl.load(z_ptr + g * stride_zg + offs_n * stride_zn, mask=n_mask, other=0.0).to(tl.float32)
+            dot_xq = tl.sum(q * xv[:, None], axis=0)
+            sum_x = tl.sum(xv, axis=0)
+            acc += sc * (dot_xq - ze * sum_x)
+        if SPLIT_K == 1:
+            tl.store(out_ptr + offs_n, acc.to(out_ptr.dtype.element_ty), mask=n_mask)
+        else:
+            tl.atomic_add(out_ptr + offs_n, acc, mask=n_mask, sem="relaxed")
+
+
 def w4a16_gemv1_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None, out=None):
     """Single-token (M=1) fused W4A16 GEMV without split-K."""
     if (not _HAS_TRITON) or (not x.is_cuda):
@@ -309,6 +374,62 @@ def w4a16_gemv1_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, 
         num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
     )
     return out
+
+
+# v2 single-token GEMV: grouped scale/zero reduction (see _w4a16_gemv1_grouped_kernel).
+# Per-shape choice is filled in by bench_m1_v2.py from at most 8 hand-picked configs.
+GEMV1_GROUPED_DEFAULT = dict(BLOCK_N=32, BLOCK_K=128, SPLIT_K=4, EVICT_FIRST=True,
+                             num_warps=4, num_stages=2, kernel="grouped")
+# 4096x4096 preferred a wider N tile without the eviction hint (8 hand-picked configs).
+GEMV1_GROUPED_BY_SHAPE: dict = {
+    (4096, 4096): dict(BLOCK_N=64, BLOCK_K=128, SPLIT_K=4, EVICT_FIRST=False,
+                       num_warps=4, num_stages=2, kernel="grouped"),
+}
+
+
+def gemv1_grouped_config(K, N):
+    cfg = dict(GEMV1_GROUPED_DEFAULT)
+    cfg.update(GEMV1_GROUPED_BY_SHAPE.get((K, N), {}))
+    return cfg
+
+
+def w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None, out=None):
+    """Single-token fused W4A16 GEMV with grouped scaling."""
+    if (not _HAS_TRITON) or (not x.is_cuda):
+        return w4a16_linear_ref(x, qweight, scales, zeros, group_size)
+    M, K = x.shape
+    assert M == 1
+    N = qweight.shape[1]
+    assert qweight.shape[0] * 8 == K
+    assert K % group_size == 0
+    cfg = gemv1_grouped_config(K, N)
+    if config:
+        cfg.update({k: v for k, v in config.items() if k != "kernel"})
+    BN, BK, SK = cfg["BLOCK_N"], cfg["BLOCK_K"], cfg.get("SPLIT_K", 1)
+    assert group_size % BK == 0, "BLOCK_K must divide the group size for grouped scaling"
+    if SK == 1:
+        if out is None:
+            out = torch.empty((1, N), device=x.device, dtype=x.dtype)
+        dst = out
+    else:
+        dst = torch.zeros((1, N), device=x.device, dtype=torch.float32)
+    _w4a16_gemv1_grouped_kernel[(triton.cdiv(N, BN), SK)](
+        x, qweight, scales, zeros, dst,
+        N, K,
+        qweight.stride(0), qweight.stride(1),
+        scales.stride(0), scales.stride(1),
+        zeros.stride(0), zeros.stride(1),
+        GROUP=group_size, BLOCK_N=BN, BLOCK_K=BK, SPLIT_K=SK,
+        EVICT_FIRST=bool(cfg.get("EVICT_FIRST", False)),
+        num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+    )
+    if SK == 1:
+        return out
+    y = dst.to(x.dtype)
+    if out is not None:
+        out.copy_(y)
+        return out
+    return y
 
 
 def w4a16_gemv_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None):
@@ -391,7 +512,174 @@ def w4a16_linear_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE,
     M, K = x.shape
     assert qweight.shape[0] * 8 == K
     assert group_size % 8 == 0
-    if M == 1 and (config is None or config.get("kernel", "gemv1") == "gemv1"):
+    if M == 1:
+        kind = "grouped" if config is None else config.get("kernel", "grouped")
         c = None if config is None else {k: v for k, v in config.items() if k != "kernel"}
+        if kind == "grouped":
+            return w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size, config=c or None, out=out)
         return w4a16_gemv1_triton(x, qweight, scales, zeros, group_size, config=c or None, out=out)
     return w4a16_dot_triton(x, qweight, scales, zeros, group_size, config=config)
+
+
+
+# ---------------------------------------------------------------------------
+# torch.library operator + drop-in nn.Module
+# ---------------------------------------------------------------------------
+import torch.nn as nn
+
+# Rows above this use dequantize + cuBLAS fp16, which is faster for large prefill.
+PREFILL_M_THRESHOLD = 16
+
+
+def _w4a16_linear_impl(x, qweight, scales, zeros, group_size: int):
+    """2D dispatch used by the public op. x is [M, K], contiguous."""
+    M = x.shape[0]
+    if (not _HAS_TRITON) or (not x.is_cuda) or M > PREFILL_M_THRESHOLD or M == 0:
+        return w4a16_linear_ref(x, qweight, scales, zeros, group_size)
+    if M == 1:
+        return w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size)
+    return w4a16_dot_triton(x, qweight, scales, zeros, group_size)
+
+
+def _register_custom_op():
+    if getattr(torch.library, "custom_op", None) is None:  # pragma: no cover
+        return None
+
+    @torch.library.custom_op("w4a16_triton::linear", mutates_args=())
+    def linear(x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor,
+               zeros: torch.Tensor, group_size: int) -> torch.Tensor:
+        x2 = x.reshape(-1, x.shape[-1])
+        if not x2.is_contiguous():
+            x2 = x2.contiguous()
+        y = _w4a16_linear_impl(x2, qweight, scales, zeros, group_size)
+        return y.reshape(*x.shape[:-1], qweight.shape[1])
+
+    @linear.register_fake
+    def _(x, qweight, scales, zeros, group_size):
+        torch._check(x.shape[-1] == qweight.shape[0] * 8)
+        return x.new_empty((*x.shape[:-1], qweight.shape[1]))
+
+    return linear
+
+
+_CUSTOM_OP = _register_custom_op()
+
+
+def w4a16_linear_op(x, qweight, scales, zeros, group_size: int = GROUP_SIZE):
+    """Functional W4A16 linear that accepts [..., K] and is opaque to torch.compile.
+
+    Registered as torch.ops.w4a16_triton.linear so torch.compile(fullgraph=True)
+    traces through it without graph breaks.
+    """
+    if _CUSTOM_OP is None:  # pragma: no cover
+        x2 = x.reshape(-1, x.shape[-1]).contiguous()
+        return _w4a16_linear_impl(x2, qweight, scales, zeros, group_size).reshape(*x.shape[:-1], qweight.shape[1])
+    return torch.ops.w4a16_triton.linear(x, qweight, scales, zeros, int(group_size))
+
+
+class W4A16Linear(nn.Module):
+    """Drop-in replacement for nn.Linear with group-wise INT4 weights.
+
+    Buffers: qweight [K//8, N] int32, scales/zeros [K//group_size, N] in the
+    activation dtype. Optional bias [N]. Accepts any input shape [..., K].
+    Falls back to dequantize + F.linear on CPU, without Triton, or when the
+    number of rows M = numel / K exceeds prefill_threshold (default 16).
+    """
+
+    def __init__(self, in_features: int, out_features: int, bias: bool = True,
+                 group_size: int = GROUP_SIZE, dtype=torch.float16, device=None,
+                 prefill_threshold: int = PREFILL_M_THRESHOLD):
+        super().__init__()
+        assert in_features % group_size == 0
+        self.in_features = in_features
+        self.out_features = out_features
+        self.group_size = group_size
+        self.prefill_threshold = prefill_threshold
+        self.register_buffer("qweight", torch.zeros(in_features // 8, out_features, dtype=torch.int32, device=device))
+        self.register_buffer("scales", torch.zeros(in_features // group_size, out_features, dtype=dtype, device=device))
+        self.register_buffer("zeros", torch.zeros(in_features // group_size, out_features, dtype=dtype, device=device))
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(out_features, dtype=dtype, device=device))
+        else:
+            self.register_parameter("bias", None)
+
+    @classmethod
+    def from_linear(cls, linear: nn.Linear, group_size: int = GROUP_SIZE):
+        """Quantize an nn.Linear. Returns None if in_features is not divisible by group_size."""
+        K, N = linear.in_features, linear.out_features
+        if K % group_size != 0:
+            return None
+        w = linear.weight.detach()  # [N, K]
+        dtype = w.dtype if w.dtype in (torch.float16, torch.bfloat16) else torch.float16
+        qw, s, z = quantize_int4_groupwise(w.to(dtype).t().contiguous(), group_size)
+        mod = cls(K, N, bias=linear.bias is not None, group_size=group_size, dtype=dtype, device=w.device)
+        mod.qweight.copy_(qw)
+        mod.scales.copy_(s)
+        mod.zeros.copy_(z)
+        if linear.bias is not None:
+            mod.bias.data.copy_(linear.bias.detach().to(dtype))
+        return mod
+
+    def dequantized_weight(self):
+        """Dense weight [N, K] (nn.Linear layout)."""
+        return fast_dequant(self.qweight, self.scales, self.zeros, self.group_size, self.scales.dtype).t()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        K = self.in_features
+        if x.shape[-1] != K:
+            raise ValueError(f"expected last dim {K}, got {x.shape[-1]}")
+        rows = x.numel() // K
+        use_fallback = (
+            (not x.is_cuda) or (not _HAS_TRITON) or rows > self.prefill_threshold
+            or x.dtype not in (torch.float16, torch.bfloat16)
+        )
+        if use_fallback:
+            y = F.linear(x, self.dequantized_weight().to(x.dtype))
+        else:
+            y = w4a16_linear_op(x, self.qweight, self.scales, self.zeros, self.group_size)
+        if self.bias is not None:
+            y = y + self.bias
+        return y
+
+    def extra_repr(self) -> str:
+        return (f"in_features={self.in_features}, out_features={self.out_features}, "
+                f"bias={self.bias is not None}, group_size={self.group_size}, bits=4")
+
+
+def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_modules=("lm_head",),
+                         verbose: bool = False):
+    """Replace nn.Linear children with W4A16Linear, one layer at a time.
+
+    Layers whose name contains any string in skip_modules, or whose in_features is
+    not divisible by group_size, are left unchanged. Returns (model, report dict).
+    """
+    replaced, skipped = [], []
+    targets = []
+    for name, mod in model.named_modules():
+        for child_name, child in mod.named_children():
+            full = f"{name}.{child_name}" if name else child_name
+            if isinstance(child, nn.Linear):
+                targets.append((mod, child_name, full, child))
+    for parent, child_name, full, child in targets:
+        if any(s in full for s in skip_modules) or child.in_features % group_size != 0:
+            skipped.append(full)
+            continue
+        new = W4A16Linear.from_linear(child, group_size)
+        setattr(parent, child_name, new)
+        replaced.append(full)
+        del child
+        if verbose:
+            print("quantized", full)
+    return model, dict(replaced=replaced, skipped=skipped, n_replaced=len(replaced), n_skipped=len(skipped))
+
+
+def module_weight_bytes(model: nn.Module) -> int:
+    """Bytes of parameters and buffers."""
+    seen = set()
+    total = 0
+    for t in list(model.parameters()) + list(model.buffers()):
+        if id(t) in seen:
+            continue
+        seen.add(id(t))
+        total += t.numel() * t.element_size()
+    return total
