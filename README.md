@@ -1,118 +1,147 @@
-# Why `torch.compile(max-autotune)` loses W4A16 fusion at `M > 1` — and how a 150-line Triton kernel beats it by 2.62×–3.41× (and beats native fp16 cuBLAS by 1.40×–1.72×)
+# Fused W4A16 decode kernels in Triton, with a `torch.compile`-friendly `nn.Module`
 
-Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, with a benchmark against `torch.compile` and native fp16 `F.linear`.
+Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
-**Start with where we lose:** at `M=1`, Inductor with `max-autotune-no-cudagraphs` fuses INT4 unpacking, dequantization, and GEMV into a single Triton reduction. Summed over the 32 layers of Llama-3-8B linear projections, it takes **24.3 ms**, while our kernel takes **31.9 ms**. If you only serve single-token batches, use Inductor.
+## Summary of the current release
 
-At `M=4, 8` — the small batches typical of concurrent multi-user decoding — Inductor no longer fuses the dequantization into `mm`. It writes the full fp16 weights to GPU memory and then calls cuBLAS. Across four Llama-3-8B and Qwen2.5-7B projection shapes, our fused `tl.dot` split-K kernel is **2.62×–3.41×** faster than `max-autotune-no-cudagraphs` and **1.40×–1.72×** faster than native uncompressed fp16 `F.linear`. The compressed weights use **3.76×** less storage: **13.31 GB → 3.54 GB** for the Llama-3-8B projection stack (excluding embeddings and the LM head).
+- **M=1, 32-layer Llama-3-8B projection stack (sum of per-layer medians):** the grouped GEMV takes **21.86 ms**, versus **31.11 ms** for the previous kernel and **24.48 ms** for `torch.compile(mode="max-autotune-no-cudagraphs")`. The new kernel is **1.42×** faster than the previous one and **1.12×** faster than max-autotune on this sum. It still loses on the narrow shapes `4096×4096` (0.92×) and `4096×1024` (0.89×).
+- **M=4 and M=8:** unchanged `tl.dot` split-K kernel. The earlier measurement found it **2.62×–3.41×** faster than max-autotune and **1.40×–1.72×** faster than native fp16 `F.linear` on the four main shapes.
+- **Integration:** `w4a16_triton::linear` is a `torch.library.custom_op`. `torch.library.opcheck` passes all four checks, and a 4-layer stack compiles with `torch.compile(fullgraph=True)` with **0 graph breaks**. `Qwen/Qwen2.5-0.5B-Instruct` quantized with `quantize_model_w4a16` also traces with 0 graph breaks and compiles as a whole model with `fullgraph=True`.
+- **Real model, end to end:** W4A16 cuts weight memory from **942 MB to 441 MB**, but decode is **slower** than fp16 on this small model (batch 1: 28.7 vs 56.7 tok/s eager; 43.2 tok/s with whole-model compile). Perplexity on a fixed 644-token English sample rises from **29.73 to 36.20**.
+- **Whisper-tiny drop-in:** 64 linear layers quantized, weights **72.0 MB → 48.9 MB**, encoder hidden-state cosine **0.960** versus fp16, and the quantized forward is **slower** than fp16 (0.50× at batch 1, 0.86× at batch 8).
 
-## Why the fusion cliff happens
+The GPU was shared with another workload during measurement, so absolute latencies are environment-dependent.
 
-Small-batch decode is mostly limited by the bandwidth needed to read weights. With group size 128, one 4-bit weight costs 4 bits plus an fp16 scale and an fp16 zero point shared by 128 weights: 4.5 bits per weight, versus 16 bits for fp16.
+## M=1 kernel change
 
-- **`M=1`:** the operation is a GEMV. Inductor generates one reduction kernel that unpacks and dequantizes the weights and consumes them in registers. In our timings this is the fastest path on three of the four main shapes.
-- **`M=4, 8`:** Inductor switches to a matrix multiplication. The dequantized weights are materialized as a separate fp16 tensor before cuBLAS reads them back. That adds a full fp16 write and a full fp16 read, which is more weight traffic than native fp16 `F.linear` itself. On every main shape, going from `M=1` to `M=4` makes the compiled baseline roughly 5–6× slower, and `M=4` and `M=8` then take almost the same time.
+The previous M=1 GEMV dequantized every element, loading scales and zeros as `[BLOCK_K, BLOCK_N]` tensors and accumulating into a `[BLOCK_K, BLOCK_N]` buffer.
 
-Our `M > 1` kernel reads packed `int32` words (eight INT4 values each), unpacks and dequantizes in registers, multiplies with `tl.dot`, and accumulates in fp32. The tile is `BLOCK_M=16, BLOCK_N=32, BLOCK_K=32`. Splitting along K (4, 8, or 16 ways depending on the shape) gives the GPU more parallel work; a separate `torch.sum` reduces the fp32 partial results. At `M=1`, dispatch uses a separate single-launch GEMV kernel.
+The new kernel aligns each K tile with the quantization group (`BLOCK_K` divides `group_size=128`), loads **one** scale and **one** zero per output column per tile, and uses the identity
 
-This behavior was observed on PyTorch 2.9.1 and may change in other versions. To inspect the generated code yourself:
+`sum_k x_k (q_k - z) s = s (sum_k x_k q_k - z sum_k x_k)`.
 
-```bash
-TORCH_LOGS="output_code" python bench_w4a16.py --out /tmp/w4a16-run
-```
+It reduces `sum(x*q)` and `sum(x)` inside the tile, applies the scale and zero once, and accumulates into a compact `[BLOCK_N]` fp32 vector. Split-K = 4 adds more parallel programs for narrow outputs; partial sums are combined with fp32 `atomic_add` into a zeroed buffer, so there is no second reduction kernel. Weight loads use `eviction_policy="evict_first"` except on `4096×4096`, where a `BLOCK_N=64` tile without that hint was faster.
 
-Both the eager and compiled W4A16 baselines use the same packed weights and call `fast_dequant` (int32 nibble shifts) followed by `F.linear`. The compiled mode is exactly `torch.compile(..., mode="max-autotune-no-cudagraphs", dynamic=False)`. CUDA graphs were not used: `reduce-overhead` was incompatible with the `cudaMallocAsync` allocator used for this run.
+Eight hand-picked configurations were timed; the tuning run took 23 seconds. All configurations passed `torch.allclose` against the fp32 reference at `rtol=atol=2e-2`.
 
-## Reproduce
+### M=1 results (fp16, median ms, cold-L2 weight rotation, 20 warmup + 100 timed iterations)
 
-Tested on NVIDIA GeForce RTX 4060 8 GB, PyTorch 2.9.1+cu128, Triton 3.5.1, CUDA 12.8, Python 3.12.
+| K×N | previous kernel | grouped kernel | compile max-autotune-no-cudagraphs | native fp16 | grouped vs previous | grouped vs max-autotune |
+|---|---:|---:|---:|---:|---:|---:|
+| 4096×4096 | 0.0840 | 0.0635 | 0.0584 | 0.1454 | 1.32× | 0.92× |
+| 4096×1024 | 0.0461 | 0.0358 | 0.0317 | 0.0481 | 1.29× | 0.89× |
+| 4096×14336 | 0.2079 | 0.1526 | 0.1997 | 0.4690 | 1.36× | 1.31× |
+| 14336×4096 | 0.2964 | 0.1792 | 0.1853 | 0.4700 | 1.65× | 1.03× |
+| 3584×18944 | 0.2314 | 0.1710 | 0.2519 | 0.5407 | 1.35× | 1.47× |
 
-```bash
-pip install torch triton
-python bench_w4a16.py
-```
+| 32-layer Llama-3-8B projection stack, M=1 | ms |
+|---|---:|
+| previous kernel | 31.11 |
+| grouped kernel | **21.86** |
+| compile max-autotune-no-cudagraphs | 24.48 |
+| native fp16 F.linear | 57.44 |
 
-This runs the correctness checks and all timings. The recorded full run took 131 seconds including compilation. By default it overwrites `bench_results.json` and writes `summary.md` next to the script; use `--out <dir>` to keep the published results.
+These totals sum independently measured projection latencies (Q, K, V, O, gate, up, down). They are not an end-to-end model run. Max absolute error of the grouped kernel versus the fp32 reference on these shapes is 0.0016–0.0039.
 
-The recorded run set `PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync`. Set the same variable before launching the script to match that environment; it is optional for normal use.
+## Why `torch.compile(max-autotune)` loses fusion at M > 1
 
-## Results
+Small-batch decode is mostly limited by weight bandwidth. With group size 128, one 4-bit weight costs 4 bits plus a shared fp16 scale and zero point: about 4.5 bits per weight, versus 16 bits for fp16.
 
-Median milliseconds over 100 iterations after 20 warmup iterations, measured with CUDA events. Each measurement rotates through 4–8 copies of the weights to reduce L2 cache reuse. All timings use fp16 activations and synthetic random weights. Speedup is baseline time divided by Triton time.
+- **M=1:** Inductor generates one reduction kernel that unpacks and dequantizes weights and consumes them in registers.
+- **M=4, 8:** Inductor writes the dequantized fp16 weights to memory and then calls cuBLAS. That extra write and read costs more traffic than native fp16 `F.linear`.
 
-**The GPU was shared with another workload during measurement**, so treat absolute latencies as environment-dependent.
+The M>1 kernel reads packed int32 words, unpacks and dequantizes in registers, multiplies with `tl.dot`, and accumulates in fp32 (`BLOCK_M=16, BLOCK_N=32, BLOCK_K=32`, split-K 4/8/16).
 
-| M | K×N | compile default | compile max-autotune-no-cudagraphs | native fp16 F.linear | **Triton W4A16** | **vs max-autotune** | **vs native fp16** | weight MiB (W4 / fp16) |
-|---:|---|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 4096×4096 | 0.2898 | 0.0630 | 0.1495 | **0.0881** | 0.72× | 1.70× | 8.5 / 32 |
-| 4 | 4096×4096 | 0.3205 | 0.3215 | 0.1976 | **0.1147** | 2.80× | 1.72× | 8.5 / 32 |
-| 8 | 4096×4096 | 0.3210 | 0.3215 | 0.1987 | **0.1229** | 2.62× | 1.62× | 8.5 / 32 |
-| 1 | 4096×14336 | 1.1110 | 0.1915 | 0.4736 | **0.2109** | 0.91× | 2.25× | 29.75 / 112 |
-| 4 | 4096×14336 | 1.1346 | 1.1346 | 0.5140 | **0.3400** | 3.34× | 1.51× | 29.75 / 112 |
-| 8 | 4096×14336 | 1.1361 | 1.1356 | 0.5151 | **0.3574** | 3.18× | 1.44× | 29.75 / 112 |
-| 1 | 14336×4096 | 1.0680 | 0.1884 | 0.4731 | **0.3000** | 0.63× | 1.58× | 29.75 / 112 |
-| 4 | 14336×4096 | 1.1233 | 1.1244 | 0.5222 | **0.3338** | 3.37× | 1.56× | 29.75 / 112 |
-| 8 | 14336×4096 | 1.1233 | 1.1264 | 0.5652 | **0.3461** | 3.25× | 1.63× | 29.75 / 112 |
-| 1 | 3584×18944 | 1.2790 | 0.2565 | 0.5448 | **0.2386** | 1.08× | 2.28× | 34.3984 / 129.5 |
-| 4 | 3584×18944 | 1.3210 | 1.3189 | 0.5868 | **0.3871** | 3.41× | 1.52× | 34.3984 / 129.5 |
-| 8 | 3584×18944 | 1.3322 | 1.3302 | 0.5888 | **0.4198** | 3.17× | 1.40× | 34.3984 / 129.5 |
+### Earlier M=4 / M=8 measurements
 
-- `4096×4096`, `4096×14336`, and `14336×4096` are Llama-3-8B projection shapes; `3584×18944` is a Qwen2.5-7B MLP projection.
-- Weight memory counts packed INT4 values plus fp16 scales and zero points, in MiB.
-- `bench_results.json` also contains the smaller Llama-3-8B K/V projection, `4096×1024`. There, at `M=4, 8`, Triton is 1.32×–1.42× as fast as `max-autotune-no-cudagraphs` and 1.04×–1.13× as fast as native fp16. This shape is not included in the headline ranges.
+Median milliseconds, fp16, synthetic weights, weight rotation to reduce L2 reuse. See `bench_results.json`.
 
-### 32-layer Llama-3-8B projection stack at M=1
+| M | K×N | compile max-autotune-no-cudagraphs | native fp16 F.linear | Triton W4A16 | vs max-autotune | vs native fp16 |
+|---:|---|---:|---:|---:|---:|---:|
+| 4 | 4096×4096 | 0.3215 | 0.1976 | 0.1147 | 2.80× | 1.72× |
+| 8 | 4096×4096 | 0.3215 | 0.1987 | 0.1229 | 2.62× | 1.62× |
+| 4 | 4096×14336 | 1.1346 | 0.5140 | 0.3400 | 3.34× | 1.51× |
+| 8 | 4096×14336 | 1.1356 | 0.5151 | 0.3574 | 3.18× | 1.44× |
+| 4 | 14336×4096 | 1.1244 | 0.5222 | 0.3338 | 3.37× | 1.56× |
+| 8 | 14336×4096 | 1.1264 | 0.5652 | 0.3461 | 3.25× | 1.63× |
+| 4 | 3584×18944 | 1.3189 | 0.5868 | 0.3871 | 3.41× | 1.52× |
+| 8 | 3584×18944 | 1.3302 | 0.5888 | 0.4198 | 3.17× | 1.40× |
 
-| Method | ms (linear layers only) | Weight storage (GB, as recorded) |
-|---|---:|---:|
-| eager W4A16 | 1509.474 | 3.536 |
-| torch.compile default W4A16 | 128.942 | 3.536 |
-| torch.compile max-autotune-no-cudagraphs W4A16 | 24.281 | 3.536 |
-| native fp16 F.linear | 58.360 | 13.312 |
-| Triton W4A16 | 31.916 | 3.536 |
-
-Recorded storage values divide the sum of MiB by 1000, following the benchmark script; the 3.76× compression ratio is independent of units.
-
-These totals are the **sum of independently measured per-projection median latencies** over 224 linear layers (Q, K, V, O, gate, up, down; separate Q/K/V projections), not an end-to-end model run. Attention, normalization, the LM head, and sampling are excluded. The full stack was not loaded onto the GPU at once.
-
-## Correctness
-
-**34/34 checks passed**, including 32 numerical comparisons against an fp32 reference, an INT4 pack/unpack round trip, and the CPU fallback.
-
-- Numerical checks cover the four main shapes, `M = 1, 2, 4, 8`, and both fp16 and bf16.
-- The fp32 reference dequantizes the **same** packed weights. These checks measure kernel error, not the model-quality loss from INT4 quantization.
-- fp16: max absolute error **0.00175–0.00389**. bf16: max absolute error **0.01317–0.03105**. All outputs were finite.
-- Tolerance: `torch.allclose` with `rtol = atol = 2e-2` for fp16 and `6e-2` for bf16. Under a stricter `rtol = atol = 1e-2`, all 16 fp16 checks and 13 of 16 bf16 checks pass.
-
-## Usage
+## Drop-in module and custom op
 
 ```python
 import torch
-from w4a16_triton import quantize_int4_groupwise, w4a16_linear_triton, w4a16_linear_ref
+from transformers import AutoModelForCausalLM
+from w4a16_triton import quantize_model_w4a16, W4A16Linear
 
-# Weights are [K, N]; activations are contiguous 2D tensors [M, K].
-w = torch.randn(4096, 4096, device="cuda", dtype=torch.float16) * 0.02
-x = torch.randn(4, 4096, device="cuda", dtype=torch.float16)
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct", dtype=torch.float16).cuda().eval()
+model, report = quantize_model_w4a16(model, group_size=128, skip_modules=("lm_head",))
 
-qweight, scales, zeros = quantize_int4_groupwise(w, group_size=128)
-y = w4a16_linear_triton(x, qweight, scales, zeros)
-
-# Native PyTorch path for comparison or fallback
-y_ref = w4a16_linear_ref(x, qweight, scales, zeros)
+with torch.inference_mode():
+    compiled = torch.compile(model, fullgraph=True)
 ```
 
-Quantize once and keep `qweight`, `scales`, and `zeros`. `K` must be divisible by the group size (128 by default). If Triton is unavailable or the input is not on CUDA, `w4a16_linear_triton` falls back to PyTorch dequantization plus `F.linear`. The kernels are inference-only.
+- `W4A16Linear.from_linear(nn.Linear, group_size=128)` returns `None` when `in_features` is not divisible by the group size.
+- `forward` accepts `[..., K]` and returns `[..., N]`, and adds the bias when present.
+- On CPU, without Triton, for non-fp16/bf16 inputs, or when the number of rows exceeds 16, the module dequantizes and calls `F.linear`.
+- The custom op has no autograd formula. Run compiled models under `torch.inference_mode()` or `torch.no_grad()`; otherwise AOTAutograd tries to build a backward graph and fails.
+- `quantize_model_w4a16` converts one layer at a time and returns the model plus a report of replaced and skipped layers.
+
+`torch.library.opcheck` on `torch.ops.w4a16_triton.linear`: schema, autograd registration, fake tensor, and AOT dispatch dynamic all succeeded.
+
+## Real-model end-to-end benchmark
+
+`Qwen/Qwen2.5-0.5B-Instruct`, fp16, RTX 4060, Transformers 5.27.1. 168 linear layers were quantized; `lm_head` was skipped. Decode: prompt length 64, 32 greedy steps with KV cache. Perplexity: fixed built-in English sample, 644 scored tokens.
+
+| variant | weight MB | peak inference MB | tok/s B=1 | tok/s B=4 | tok/s B=8 | PPL |
+|---|---:|---:|---:|---:|---:|---:|
+| fp16 | 942.3 | 1116.1 | 56.75 | 224.34 | 448.85 | 29.73 |
+| W4A16Linear | 441.1 | 607.4 | 28.66 | 105.78 | 207.15 | 36.20 |
+| W4A16Linear + torch.compile(fullgraph=True) | 441.1 | 613.4 | 43.18 | 156.62 | 305.69 | 36.21 |
+
+Whole-model `fullgraph=True` succeeded. Compiling each `W4A16Linear.forward` separately hit Dynamo's recompile limit, because the bound `forward` is one code object shared by layers with different shapes and bias settings; that variant produced no timings.
+
+On this 0.5B model the linear layers are small, so kernel launch and Python overhead dominate, and the eager W4A16 path is about half the fp16 decode throughput. The memory saving is real (2.14× for the whole model, including the fp16 embedding and LM head). Round-to-nearest INT4 raises perplexity by 6.47. The kernel speedups measured on large isolated projections do not carry over to end-to-end decode of this small model.
+
+## Non-LLM demo: Whisper-tiny
+
+`python demo_audio_vision.py` loads `openai/whisper-tiny`, quantizes its linear layers except `proj_out`, and compares a forward pass on random log-mel input `[B, 80, 3000]` with a 32-token teacher-forced decoder input.
+
+| batch | fp16 ms | W4A16 ms | W4A16 / fp16 | logits cosine vs fp16 | logits argmax match |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 6.41 | 12.89 | 0.50× | 0.948 | 0.594 |
+| 4 | 27.44 | 32.65 | 0.84× | 0.895 | 0.305 |
+| 8 | 54.57 | 63.56 | 0.86× | 0.887 | 0.414 |
+
+- 64 `nn.Linear` layers quantized; `proj_out` skipped.
+- Weight memory 72.02 MB → 48.89 MB (1.47×), because convolutions, embeddings, and `proj_out` stay in fp16.
+- Encoder hidden-state cosine similarity versus fp16 at batch 1: **0.960**.
+- Median relative Frobenius error of the dequantized weights: 0.111 (max 0.159). Round-to-nearest INT4 is a poor fit for this small model, and random mel input is not real speech. Treat this as a drop-in and correctness smoke test, not a quality result.
+
+## Reproduce
+
+Tested on NVIDIA GeForce RTX 4060 8 GB, PyTorch 2.9.1+cu128, Triton 3.5.1, Python 3.12.
+
+```bash
+pip install torch triton
+python bench_w4a16.py            # original layer benchmark
+python bench_m1_v2.py            # M=1 tuning, 8 configs
+python bench_m1_final.py         # M=1 previous vs grouped vs max-autotune
+
+pip install transformers
+python bench_real_model.py       # Qwen2.5-0.5B-Instruct end to end
+python demo_audio_vision.py      # whisper-tiny drop-in
+```
+
+The recorded runs set `PYTORCH_ALLOC_CONF=backend:cudaMallocAsync`. `bench_v2_results.json` contains the M=1 tuning and final numbers, opcheck/fullgraph checks, the real-model benchmark, and the Whisper demo.
 
 ## Limitations
 
-- Only one GPU (RTX 4060) and PyTorch/Triton version pair were tested. Launch configurations are heuristic and tuned around these shapes.
-- The benchmark does not compare against Marlin, AWQ, GPTQ, bitsandbytes, or the quantized kernels in vLLM and SGLang.
-- Prefill and other large-`M` workloads were not benchmarked.
+- One GPU and one PyTorch/Triton version were tested. M=1 launch configs are hand-picked for the listed shapes; other shapes use the `4096×14336` choice.
+- No comparison against Marlin, AWQ, GPTQ, bitsandbytes, TorchAO, or the quantized kernels in vLLM and SGLang.
+- Quantization is round-to-nearest min/max, without calibration.
+- End-to-end decode of Qwen2.5-0.5B and the Whisper-tiny forward pass are slower than fp16 in these measurements.
 
 ## License
 
 [MIT](LICENSE)
-
----
-
-*Working on custom PyTorch/Triton inference optimization (quantized decode, custom layers, non-standard pipelines). If you have an open-source model + target shapes you want profiled, open an issue or reach out.*
