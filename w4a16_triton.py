@@ -22,6 +22,8 @@ Model integration:
   torch.ops.w4a16_triton.linear  custom op with a fake kernel (compile-friendly)
   W4A16Linear                   drop-in nn.Linear replacement, accepts [..., K]
   quantize_model_w4a16          layer-by-layer conversion of a model
+  quantize_int4_awq             activation-aware per-channel scaling + INT4
+  quantize_model_w4a16_awq      calibrate, then replace linears with AWQ W4A16Linear
 """
 from __future__ import annotations
 
@@ -588,7 +590,8 @@ class W4A16Linear(nn.Module):
 
     def __init__(self, in_features: int, out_features: int, bias: bool = True,
                  group_size: int = GROUP_SIZE, dtype=torch.float16, device=None,
-                 prefill_threshold: int = PREFILL_M_THRESHOLD):
+                 prefill_threshold: int = PREFILL_M_THRESHOLD,
+                 input_scale: torch.Tensor | None = None):
         super().__init__()
         assert in_features % group_size == 0
         self.in_features = in_features
@@ -602,6 +605,15 @@ class W4A16Linear(nn.Module):
             self.bias = nn.Parameter(torch.zeros(out_features, dtype=dtype, device=device))
         else:
             self.register_parameter("bias", None)
+        # Optional AWQ activation scale, shape [K]. When set, forward multiplies
+        # the input by this vector before the INT4 matmul. None keeps the RTN path.
+        if input_scale is None:
+            self.register_buffer("input_scale", None)
+        else:
+            sc = input_scale.detach().reshape(-1).to(device=device, dtype=dtype).contiguous()
+            if sc.numel() != in_features:
+                raise ValueError(f"input_scale must have {in_features} elements, got {sc.numel()}")
+            self.register_buffer("input_scale", sc)
 
     @classmethod
     def from_linear(cls, linear: nn.Linear, group_size: int = GROUP_SIZE):
@@ -628,6 +640,8 @@ class W4A16Linear(nn.Module):
         K = self.in_features
         if x.shape[-1] != K:
             raise ValueError(f"expected last dim {K}, got {x.shape[-1]}")
+        if self.input_scale is not None:
+            x = x * self.input_scale.to(dtype=x.dtype)
         rows = x.numel() // K
         use_fallback = (
             (not x.is_cuda) or (not _HAS_TRITON) or rows > self.prefill_threshold
@@ -643,7 +657,8 @@ class W4A16Linear(nn.Module):
 
     def extra_repr(self) -> str:
         return (f"in_features={self.in_features}, out_features={self.out_features}, "
-                f"bias={self.bias is not None}, group_size={self.group_size}, bits=4")
+                f"bias={self.bias is not None}, group_size={self.group_size}, bits=4, "
+                f"awq={self.input_scale is not None}")
 
 
 def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_modules=("lm_head",),
@@ -683,3 +698,165 @@ def module_weight_bytes(model: nn.Module) -> int:
         seen.add(id(t))
         total += t.numel() * t.element_size()
     return total
+
+
+@torch.no_grad()
+def quantize_int4_awq(w: torch.Tensor, x_calib: torch.Tensor, group_size: int = GROUP_SIZE,
+                      alphas=(0.0, 0.25, 0.5, 0.65, 0.8, 1.0)):
+    """Activation-aware per-input-channel scaling before group-wise INT4 quantization.
+
+    w: [K, N] weights (nn.Linear stores [N, K], so pass linear.weight.t()).
+    x_calib: [T, K] calibration activations, or any shape whose last dim is K.
+
+    For each alpha, s = act_scale ** alpha, normalized by the geometric mean of
+    its min and max so the scales stay well conditioned in fp16. The scaled
+    weight w * s is quantized, and the reconstruction is compared with the
+    unscaled reference on the calibration activations after dividing them by s.
+
+    Returns (qweight, scales, zeros, inv_s, best_alpha), where inv_s = 1 / s has
+    the weight dtype and is the vector multiplied into the layer input.
+    alpha = 0 leaves s = 1, which is plain round-to-nearest, so the search
+    includes the unscaled baseline.
+    """
+    if w.dim() != 2:
+        raise ValueError("w must be [K, N]")
+    K, N = w.shape
+    dtype = w.dtype if w.dtype in (torch.float16, torch.bfloat16) else torch.float16
+    x = x_calib.reshape(-1, x_calib.shape[-1]).float()
+    if x.shape[-1] != K:
+        raise ValueError(f"x_calib last dim {x.shape[-1]} != K {K}")
+    w_f = w.float()
+    act_scale = x.abs().mean(dim=0).clamp(min=1e-5)
+    y_ref = x @ w_f
+
+    best = None
+    for alpha in alphas:
+        s = act_scale.pow(float(alpha))
+        denom = (s.max() * s.min()).sqrt().clamp(min=1e-5)
+        s = s / denom
+        w_scaled = (w_f * s[:, None]).to(dtype)
+        qw, sc, zr = quantize_int4_groupwise(w_scaled, group_size)
+        w_hat = dequantize_int4(qw, sc, zr, group_size, dtype=torch.float32)
+        y_hat = (x / s[None, :]) @ w_hat
+        err = (y_ref - y_hat).pow(2).mean().item()
+        if best is None or err < best[0]:
+            best = (err, qw, sc, zr, (1.0 / s).to(dtype).contiguous(), float(alpha))
+    _, qw, sc, zr, inv_s, best_alpha = best
+    return qw, sc, zr, inv_s, best_alpha
+
+
+def _linear_targets(model: nn.Module, group_size: int, skip_modules):
+    targets = []
+    for name, mod in model.named_modules():
+        for child_name, child in mod.named_children():
+            full = f"{name}.{child_name}" if name else child_name
+            if isinstance(child, nn.Linear):
+                targets.append((mod, child_name, full, child))
+    chosen, skipped = [], []
+    for item in targets:
+        full, child = item[2], item[3]
+        if any(sk in full for sk in skip_modules) or child.in_features % group_size != 0:
+            skipped.append(full)
+        else:
+            chosen.append(item)
+    return chosen, skipped
+
+
+@torch.inference_mode()
+def collect_linear_inputs(model: nn.Module, calib_input_ids: torch.Tensor, names,
+                          max_tokens: int = 512):
+    """Run calib_input_ids and keep up to max_tokens input rows per named nn.Linear.
+
+    Rows are stored on CPU in fp16 so calibration does not inflate peak VRAM.
+    """
+    wanted = set(names)
+    captured = {}
+    handles = []
+
+    def make_hook(full):
+        def hook(mod, inp):
+            x = inp[0].detach()
+            x = x.reshape(-1, x.shape[-1])
+            if x.shape[0] > max_tokens:
+                idx = torch.linspace(0, x.shape[0] - 1, max_tokens, device=x.device).round().long()
+                x = x.index_select(0, idx)
+            x = x.to(device="cpu", dtype=torch.float16).contiguous()
+            prev = captured.get(full)
+            if prev is not None:
+                x = torch.cat([prev, x], dim=0)
+            if x.shape[0] > max_tokens:
+                idx = torch.linspace(0, x.shape[0] - 1, max_tokens).round().long()
+                x = x.index_select(0, idx)
+            captured[full] = x.contiguous()
+        return hook
+
+    for name, mod in model.named_modules():
+        if name in wanted and isinstance(mod, nn.Linear):
+            handles.append(mod.register_forward_pre_hook(make_hook(name)))
+    try:
+        ids = calib_input_ids
+        if ids.dim() == 1:
+            ids = ids.unsqueeze(0)
+        device = next(model.parameters()).device
+        # Chunk long calibration so one forward does not materialize a huge logits tensor.
+        for start in range(0, ids.shape[1], 512):
+            chunk = ids[:, start:start + 512].to(device)
+            if chunk.shape[1] < 1:
+                break
+            model(input_ids=chunk, use_cache=False)
+    finally:
+        for h in handles:
+            h.remove()
+    return captured
+
+
+def quantize_model_w4a16_awq(model: nn.Module, calib_input_ids: torch.Tensor, group_size: int = GROUP_SIZE,
+                             skip_modules=("lm_head",), max_tokens: int = 512,
+                             alphas=(0.0, 0.25, 0.5, 0.65, 0.8, 1.0), verbose: bool = False):
+    """Replace nn.Linear layers with AWQ-scaled W4A16Linear modules.
+
+    Calibration activations are captured with forward pre-hooks, the hooks are
+    removed, then each candidate layer is quantized with quantize_int4_awq and
+    replaced. Layers that were not observed fall back to round-to-nearest.
+    Returns (model, report).
+    """
+    chosen, skipped = _linear_targets(model, group_size, skip_modules)
+    captured = collect_linear_inputs(model, calib_input_ids, [t[2] for t in chosen], max_tokens=max_tokens)
+    replaced, alphas_chosen, missing = [], [], []
+    for parent, child_name, full, child in chosen:
+        w = child.weight.detach()
+        dtype = w.dtype if w.dtype in (torch.float16, torch.bfloat16) else torch.float16
+        w_kn = w.to(dtype).t().contiguous()
+        x_cal = captured.get(full)
+        if x_cal is None:
+            qw, sc, zr = quantize_int4_groupwise(w_kn, group_size)
+            inv_s, alpha = None, None
+            missing.append(full)
+        else:
+            qw, sc, zr, inv_s, alpha = quantize_int4_awq(
+                w_kn, x_cal.to(device=w.device), group_size=group_size, alphas=alphas)
+            alphas_chosen.append(alpha)
+        mod = W4A16Linear(child.in_features, child.out_features, bias=child.bias is not None,
+                          group_size=group_size, dtype=dtype, device=w.device, input_scale=inv_s)
+        mod.qweight.copy_(qw)
+        mod.scales.copy_(sc)
+        mod.zeros.copy_(zr)
+        if child.bias is not None:
+            mod.bias.data.copy_(child.bias.detach().to(dtype))
+        setattr(parent, child_name, mod)
+        replaced.append(full)
+        del child
+        if verbose:
+            print("awq", full, "alpha", alpha)
+    hist = {}
+    for a in alphas_chosen:
+        key = f"{a:g}"
+        hist[key] = hist.get(key, 0) + 1
+    report = dict(
+        replaced=replaced, skipped=skipped, n_replaced=len(replaced), n_skipped=len(skipped),
+        missing_calibration=missing, alphas=alphas_chosen,
+        alpha_mean=(sum(alphas_chosen) / len(alphas_chosen)) if alphas_chosen else None,
+        alpha_hist=hist,
+        calib_rows={k: int(v.shape[0]) for k, v in captured.items()},
+    )
+    return model, report
