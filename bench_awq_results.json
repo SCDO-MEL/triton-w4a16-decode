@@ -1,0 +1,239 @@
+{
+ "info": {
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "torch": "2.9.1+cu128",
+  "free_vram_mb_start": 2425.375,
+  "transformers": "5.27.1",
+  "opcheck": {
+   "test_schema": "SUCCESS",
+   "test_autograd_registration": "SUCCESS",
+   "test_faketensor": "SUCCESS",
+   "test_aot_dispatch_dynamic": "SUCCESS"
+  },
+  "awq_module_check": {
+   "best_alpha": 0.0,
+   "max_abs_vs_scaled_dequant": 0.0009719133377075195,
+   "input_scale_shape": [
+    256
+   ],
+   "compiled_ok": null
+  },
+  "eval_tokens_raw": 646,
+  "calib_tokens": 1149,
+  "overlap": {
+   "shared_sentences": [],
+   "shared_word_8grams": 0,
+   "eval_chars": 3703,
+   "calib_chars": 5963
+  },
+  "rtn_quantize": {
+   "n_replaced": 168,
+   "skipped": [
+    "lm_head"
+   ],
+   "quantize_s": 0.2188574480242096
+  },
+  "rtn_graph_explain": {
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "reasons": []
+  },
+  "awq_quantize": {
+   "n_replaced": 168,
+   "skipped": [
+    "lm_head"
+   ],
+   "missing_calibration": [],
+   "calib_plus_quantize_s": 6.491041099012364,
+   "alpha_mean": 0.3386904761904762,
+   "alpha_hist": {
+    "0.25": 112,
+    "0.5": 50,
+    "0.8": 2,
+    "0.65": 2,
+    "1": 1,
+    "0": 1
+   },
+   "calib_rows_min": 512,
+   "calib_rows_max": 512,
+   "n_with_input_scale": 168
+  },
+  "awq_graph_explain": {
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "reasons": []
+  },
+  "summary": {
+   "fp16_ppl": 29.729942321777344,
+   "rtn_ppl": 36.19794464111328,
+   "awq_ppl": 33.95050811767578,
+   "awq_minus_fp16": 4.2205657958984375,
+   "awq_minus_rtn": -2.2474365234375,
+   "awq_improves_vs_rtn": true
+  }
+ },
+ "results": [
+  {
+   "name": "fp16",
+   "weight_mb": 942.29296875,
+   "compile_note": null,
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.5519155849469826,
+     "tok_s": 57.97988111365608,
+     "ms_per_step": 17.247362029593205
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.5759728050325066,
+     "tok_s": 222.23271460321112,
+     "ms_per_step": 17.99915015726583
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.6075397790409625,
+     "tok_s": 421.37158558425784,
+     "ms_per_step": 18.985618095030077
+    }
+   ],
+   "peak_infer_mb": 1116.28466796875,
+   "ppl": {
+    "tokens": 644,
+    "nll": 2184.547607421875,
+    "ppl": 29.729942321777344
+   }
+  },
+  {
+   "name": "w4a16_rtn",
+   "weight_mb": 441.08203125,
+   "compile_note": null,
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.1203108509653248,
+     "tok_s": 28.563500900153688,
+     "ms_per_step": 35.0097140926664
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.1927650430006906,
+     "tok_s": 107.3136748524964,
+     "ms_per_step": 37.27390759377158
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.2131218960275874,
+     "tok_s": 211.0257846621032,
+     "ms_per_step": 37.910059250862105
+    }
+   ],
+   "peak_infer_mb": 607.43310546875,
+   "ppl": {
+    "tokens": 644,
+    "nll": 2311.3175048828125,
+    "ppl": 36.19794464111328
+   },
+   "quantize_s": 0.2188574480242096
+  },
+  {
+   "name": "w4a16_awq",
+   "weight_mb": 441.55078125,
+   "compile_note": null,
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.1964480949682184,
+     "tok_s": 26.745832213348148,
+     "ms_per_step": 37.389002967756824
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.283061208028812,
+     "tok_s": 99.76141371825005,
+     "ms_per_step": 40.095662750900374
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.3193016450386494,
+     "tok_s": 194.0420532049745,
+     "ms_per_step": 41.228176407457795
+    }
+   ],
+   "peak_infer_mb": 612.390625,
+   "ppl": {
+    "tokens": 644,
+    "nll": 2270.0380859375,
+    "ppl": 33.95050811767578
+   },
+   "calib_plus_quantize_s": 6.491041099012364,
+   "alpha_mean": 0.3386904761904762,
+   "alpha_hist": {
+    "0.25": 112,
+    "0.5": 50,
+    "0.8": 2,
+    "0.65": 2,
+    "1": 1,
+    "0": 1
+   }
+  },
+  {
+   "name": "w4a16_awq_compile_fullgraph",
+   "weight_mb": 441.55078125,
+   "compile_s": 7.106546648021322,
+   "compile_note": "whole-model torch.compile(fullgraph=True)",
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.7463446219917387,
+     "tok_s": 42.87563554032578,
+     "ms_per_step": 23.323269437241834
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.8126865430385806,
+     "tok_s": 157.50230035976304,
+     "ms_per_step": 25.396454469955643
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.8399086049757898,
+     "tok_s": 304.7950675625941,
+     "ms_per_step": 26.24714390549343
+    }
+   ],
+   "peak_infer_mb": 618.39013671875,
+   "ppl": {
+    "tokens": 644,
+    "nll": 2269.9746704101562,
+    "ppl": 33.94716262817383
+   }
+  }
+ ],
+ "total_s": 171.26876044273376
+}
