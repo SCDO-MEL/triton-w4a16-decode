@@ -1,0 +1,799 @@
+{
+ "gpu": "NVIDIA GeForce RTX 4060 8GB (shared with another process)",
+ "torch": "2.9.1+cu128",
+ "gap1_m1": {
+  "rows": [
+   {
+    "M": 1,
+    "K": 4096,
+    "N": 4096,
+    "copies": 8,
+    "config": {
+     "BLOCK_N": 64,
+     "BLOCK_K": 128,
+     "SPLIT_K": 4,
+     "EVICT_FIRST": false,
+     "num_warps": 4,
+     "num_stages": 2,
+     "kernel": "grouped"
+    },
+    "ms": {
+     "v1": 0.08396799862384796,
+     "v2": 0.06348799914121628,
+     "compile_maxauto": 0.058368001133203506,
+     "fp16": 0.1454080045223236
+    },
+    "check": {
+     "max_abs_err": 0.0019359588623046875,
+     "allclose": true
+    },
+    "v2_vs_v1": 1.3225806413756724,
+    "v2_vs_compile_maxauto": 0.919354868994621,
+    "v1_vs_compile_maxauto": 0.6951219761075295
+   },
+   {
+    "M": 1,
+    "K": 4096,
+    "N": 1024,
+    "copies": 8,
+    "config": {
+     "BLOCK_N": 32,
+     "BLOCK_K": 128,
+     "SPLIT_K": 4,
+     "EVICT_FIRST": true,
+     "num_warps": 4,
+     "num_stages": 2,
+     "kernel": "grouped"
+    },
+    "ms": {
+     "v1": 0.04608000069856644,
+     "v2": 0.035840000957250595,
+     "compile_maxauto": 0.03174399957060814,
+     "fp16": 0.048128001391887665
+    },
+    "check": {
+     "max_abs_err": 0.0015974044799804688,
+     "allclose": true
+    },
+    "v2_vs_v1": 1.285714270865393,
+    "v2_vs_compile_maxauto": 0.8857142500769433,
+    "v1_vs_compile_maxauto": 0.688888869127029
+   },
+   {
+    "M": 1,
+    "K": 4096,
+    "N": 14336,
+    "copies": 4,
+    "config": {
+     "BLOCK_N": 32,
+     "BLOCK_K": 128,
+     "SPLIT_K": 4,
+     "EVICT_FIRST": true,
+     "num_warps": 4,
+     "num_stages": 2,
+     "kernel": "grouped"
+    },
+    "ms": {
+     "v1": 0.20787200331687927,
+     "v2": 0.1525759994983673,
+     "compile_maxauto": 0.19968000054359436,
+     "fp16": 0.4689919948577881
+    },
+    "check": {
+     "max_abs_err": 0.001903533935546875,
+     "allclose": true
+    },
+    "v2_vs_v1": 1.3624161336010365,
+    "v2_vs_compile_maxauto": 1.3087248400803109,
+    "v1_vs_compile_maxauto": 0.9605911202924375
+   },
+   {
+    "M": 1,
+    "K": 14336,
+    "N": 4096,
+    "copies": 4,
+    "config": {
+     "BLOCK_N": 32,
+     "BLOCK_K": 128,
+     "SPLIT_K": 4,
+     "EVICT_FIRST": true,
+     "num_warps": 4,
+     "num_stages": 2,
+     "kernel": "grouped"
+    },
+    "ms": {
+     "v1": 0.2964479923248291,
+     "v2": 0.17919999361038208,
+     "compile_maxauto": 0.18534399569034576,
+     "fp16": 0.4700160026550293
+    },
+    "check": {
+     "max_abs_err": 0.0038957595825195312,
+     "allclose": true
+    },
+    "v2_vs_v1": 1.6542857304413106,
+    "v2_vs_compile_maxauto": 1.0342857271151584,
+    "v1_vs_compile_maxauto": 0.6252158911140725
+   },
+   {
+    "M": 1,
+    "K": 3584,
+    "N": 18944,
+    "copies": 4,
+    "config": {
+     "BLOCK_N": 32,
+     "BLOCK_K": 128,
+     "SPLIT_K": 4,
+     "EVICT_FIRST": true,
+     "num_warps": 4,
+     "num_stages": 2,
+     "kernel": "grouped"
+    },
+    "ms": {
+     "v1": 0.2314240038394928,
+     "v2": 0.17100800573825836,
+     "compile_maxauto": 0.2519040107727051,
+     "fp16": 0.5406720042228699
+    },
+    "check": {
+     "max_abs_err": 0.001880645751953125,
+     "allclose": true
+    },
+    "v2_vs_v1": 1.3532933902153448,
+    "v2_vs_compile_maxauto": 1.4730539057818417,
+    "v1_vs_compile_maxauto": 1.0884956037119489
+   }
+  ],
+  "llama_stack_m1_ms": {
+   "v1": 31.113215923309326,
+   "v2": 21.856255769729614,
+   "compile_maxauto": 24.47769594192505,
+   "fp16": 57.4423041343689
+  },
+  "total_s": 27.614887714385986,
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "torch": "2.9.1+cu128"
+ },
+ "gap1_tuning": {
+  "configs": [
+   {
+    "name": "g_bn32_bk128",
+    "kernel": "grouped",
+    "BLOCK_N": 32,
+    "BLOCK_K": 128,
+    "SPLIT_K": 1,
+    "EVICT_FIRST": false,
+    "num_warps": 4,
+    "num_stages": 2
+   },
+   {
+    "name": "g_bn32_bk64",
+    "kernel": "grouped",
+    "BLOCK_N": 32,
+    "BLOCK_K": 64,
+    "SPLIT_K": 1,
+    "EVICT_FIRST": false,
+    "num_warps": 4,
+    "num_stages": 3
+   },
+   {
+    "name": "g_evict_bn32_bk128",
+    "kernel": "grouped",
+    "BLOCK_N": 32,
+    "BLOCK_K": 128,
+    "SPLIT_K": 1,
+    "EVICT_FIRST": true,
+    "num_warps": 4,
+    "num_stages": 2
+   },
+   {
+    "name": "g_evict_bn32_bk64",
+    "kernel": "grouped",
+    "BLOCK_N": 32,
+    "BLOCK_K": 64,
+    "SPLIT_K": 1,
+    "EVICT_FIRST": true,
+    "num_warps": 4,
+    "num_stages": 3
+   },
+   {
+    "name": "g_sk4_bn32_bk128",
+    "kernel": "grouped",
+    "BLOCK_N": 32,
+    "BLOCK_K": 128,
+    "SPLIT_K": 4,
+    "EVICT_FIRST": false,
+    "num_warps": 4,
+    "num_stages": 2
+   },
+   {
+    "name": "g_sk4_evict_bn32_bk128",
+    "kernel": "grouped",
+    "BLOCK_N": 32,
+    "BLOCK_K": 128,
+    "SPLIT_K": 4,
+    "EVICT_FIRST": true,
+    "num_warps": 4,
+    "num_stages": 2
+   },
+   {
+    "name": "g_sk4_bn64_bk128",
+    "kernel": "grouped",
+    "BLOCK_N": 64,
+    "BLOCK_K": 128,
+    "SPLIT_K": 4,
+    "EVICT_FIRST": false,
+    "num_warps": 4,
+    "num_stages": 2
+   },
+   {
+    "name": "g_bn64_bk128_w2",
+    "kernel": "grouped",
+    "BLOCK_N": 64,
+    "BLOCK_K": 128,
+    "SPLIT_K": 1,
+    "EVICT_FIRST": false,
+    "num_warps": 2,
+    "num_stages": 3
+   }
+  ],
+  "rows": [
+   {
+    "K": 4096,
+    "N": 4096,
+    "copies": 8,
+    "ms": {
+     "v1": 0.08447999879717827,
+     "g_bn32_bk128": 0.07065600156784058,
+     "g_bn32_bk64": 0.1013759970664978,
+     "g_evict_bn32_bk128": 0.07372800260782242,
+     "g_evict_bn32_bk64": 0.1013759970664978,
+     "g_sk4_bn32_bk128": 0.06963200122117996,
+     "g_sk4_evict_bn32_bk128": 0.06860800087451935,
+     "g_sk4_bn64_bk128": 0.06297599896788597,
+     "g_bn64_bk128_w2": 0.06399999931454659,
+     "compile_maxauto": 0.05734400078654289,
+     "fp16": 0.1454080045223236
+    },
+    "checks": {
+     "g_bn32_bk128": {
+      "max_abs_err": 0.0019359588623046875,
+      "allclose": true
+     },
+     "g_bn32_bk64": {
+      "max_abs_err": 0.0019359588623046875,
+      "allclose": true
+     },
+     "g_evict_bn32_bk128": {
+      "max_abs_err": 0.0019359588623046875,
+      "allclose": true
+     },
+     "g_evict_bn32_bk64": {
+      "max_abs_err": 0.0019359588623046875,
+      "allclose": true
+     },
+     "g_sk4_bn32_bk128": {
+      "max_abs_err": 0.0019359588623046875,
+      "allclose": true
+     },
+     "g_sk4_evict_bn32_bk128": {
+      "max_abs_err": 0.0019359588623046875,
+      "allclose": true
+     },
+     "g_sk4_bn64_bk128": {
+      "max_abs_err": 0.0019359588623046875,
+      "allclose": true
+     },
+     "g_bn64_bk128_w2": {
+      "max_abs_err": 0.0019359588623046875,
+      "allclose": true
+     }
+    }
+   },
+   {
+    "K": 4096,
+    "N": 1024,
+    "copies": 8,
+    "ms": {
+     "v1": 0.04249599948525429,
+     "g_bn32_bk128": 0.04403200000524521,
+     "g_bn32_bk64": 0.07065600156784058,
+     "g_evict_bn32_bk128": 0.04761600121855736,
+     "g_evict_bn32_bk64": 0.07168000191450119,
+     "g_sk4_bn32_bk128": 0.03839999996125698,
+     "g_sk4_evict_bn32_bk128": 0.03686400130391121,
+     "g_sk4_bn64_bk128": 0.039423998445272446,
+     "g_bn64_bk128_w2": 0.05222399905323982,
+     "compile_maxauto": 0.028672000393271446,
+     "fp16": 0.048128001391887665
+    },
+    "checks": {
+     "g_bn32_bk128": {
+      "max_abs_err": 0.0015974044799804688,
+      "allclose": true
+     },
+     "g_bn32_bk64": {
+      "max_abs_err": 0.0015974044799804688,
+      "allclose": true
+     },
+     "g_evict_bn32_bk128": {
+      "max_abs_err": 0.0015974044799804688,
+      "allclose": true
+     },
+     "g_evict_bn32_bk64": {
+      "max_abs_err": 0.0015974044799804688,
+      "allclose": true
+     },
+     "g_sk4_bn32_bk128": {
+      "max_abs_err": 0.0015974044799804688,
+      "allclose": true
+     },
+     "g_sk4_evict_bn32_bk128": {
+      "max_abs_err": 0.0015974044799804688,
+      "allclose": true
+     },
+     "g_sk4_bn64_bk128": {
+      "max_abs_err": 0.0015974044799804688,
+      "allclose": true
+     },
+     "g_bn64_bk128_w2": {
+      "max_abs_err": 0.0015974044799804688,
+      "allclose": true
+     }
+    }
+   },
+   {
+    "K": 4096,
+    "N": 14336,
+    "copies": 3,
+    "ms": {
+     "v1": 0.2099200040102005,
+     "g_bn32_bk128": 0.1812479943037033,
+     "g_bn32_bk64": 0.2611199915409088,
+     "g_evict_bn32_bk128": 0.15564799308776855,
+     "g_evict_bn32_bk64": 0.2611199915409088,
+     "g_sk4_bn32_bk128": 0.17868799716234207,
+     "g_sk4_evict_bn32_bk128": 0.1525759994983673,
+     "g_sk4_bn64_bk128": 0.17715199291706085,
+     "g_bn64_bk128_w2": 0.1658879965543747,
+     "compile_maxauto": 0.1884160041809082,
+     "fp16": 0.4689919948577881
+    },
+    "checks": {
+     "g_bn32_bk128": {
+      "max_abs_err": 0.001903533935546875,
+      "allclose": true
+     },
+     "g_bn32_bk64": {
+      "max_abs_err": 0.001903533935546875,
+      "allclose": true
+     },
+     "g_evict_bn32_bk128": {
+      "max_abs_err": 0.001903533935546875,
+      "allclose": true
+     },
+     "g_evict_bn32_bk64": {
+      "max_abs_err": 0.001903533935546875,
+      "allclose": true
+     },
+     "g_sk4_bn32_bk128": {
+      "max_abs_err": 0.001903533935546875,
+      "allclose": true
+     },
+     "g_sk4_evict_bn32_bk128": {
+      "max_abs_err": 0.001903533935546875,
+      "allclose": true
+     },
+     "g_sk4_bn64_bk128": {
+      "max_abs_err": 0.001903533935546875,
+      "allclose": true
+     },
+     "g_bn64_bk128_w2": {
+      "max_abs_err": 0.001903533935546875,
+      "allclose": true
+     }
+    }
+   },
+   {
+    "K": 14336,
+    "N": 4096,
+    "copies": 3,
+    "ms": {
+     "v1": 0.2959359884262085,
+     "g_bn32_bk128": 0.23654399812221527,
+     "g_bn32_bk64": 0.317440003156662,
+     "g_evict_bn32_bk128": 0.22118400037288666,
+     "g_evict_bn32_bk64": 0.32153600454330444,
+     "g_sk4_bn32_bk128": 0.20582400262355804,
+     "g_sk4_evict_bn32_bk128": 0.1802240014076233,
+     "g_sk4_bn64_bk128": 0.18995200097560883,
+     "g_bn64_bk128_w2": 0.21503999829292297,
+     "compile_maxauto": 0.18636800348758698,
+     "fp16": 0.4700160026550293
+    },
+    "checks": {
+     "g_bn32_bk128": {
+      "max_abs_err": 0.0038595199584960938,
+      "allclose": true
+     },
+     "g_bn32_bk64": {
+      "max_abs_err": 0.0038595199584960938,
+      "allclose": true
+     },
+     "g_evict_bn32_bk128": {
+      "max_abs_err": 0.0038595199584960938,
+      "allclose": true
+     },
+     "g_evict_bn32_bk64": {
+      "max_abs_err": 0.0038595199584960938,
+      "allclose": true
+     },
+     "g_sk4_bn32_bk128": {
+      "max_abs_err": 0.0038595199584960938,
+      "allclose": true
+     },
+     "g_sk4_evict_bn32_bk128": {
+      "max_abs_err": 0.0038595199584960938,
+      "allclose": true
+     },
+     "g_sk4_bn64_bk128": {
+      "max_abs_err": 0.0038595199584960938,
+      "allclose": true
+     },
+     "g_bn64_bk128_w2": {
+      "max_abs_err": 0.0038595199584960938,
+      "allclose": true
+     }
+    }
+   },
+   {
+    "K": 3584,
+    "N": 18944,
+    "copies": 3,
+    "ms": {
+     "v1": 0.2314240038394928,
+     "g_bn32_bk128": 0.2032639980316162,
+     "g_bn32_bk64": 0.289792001247406,
+     "g_evict_bn32_bk128": 0.17612800002098083,
+     "g_evict_bn32_bk64": 0.29388800263404846,
+     "g_sk4_bn32_bk128": 0.20121599733829498,
+     "g_sk4_evict_bn32_bk128": 0.17100800573825836,
+     "g_sk4_bn64_bk128": 0.19865599274635315,
+     "g_bn64_bk128_w2": 0.187391996383667,
+     "compile_maxauto": 0.2529279887676239,
+     "fp16": 0.5406720042228699
+    },
+    "checks": {
+     "g_bn32_bk128": {
+      "max_abs_err": 0.001834869384765625,
+      "allclose": true
+     },
+     "g_bn32_bk64": {
+      "max_abs_err": 0.001834869384765625,
+      "allclose": true
+     },
+     "g_evict_bn32_bk128": {
+      "max_abs_err": 0.001834869384765625,
+      "allclose": true
+     },
+     "g_evict_bn32_bk64": {
+      "max_abs_err": 0.001834869384765625,
+      "allclose": true
+     },
+     "g_sk4_bn32_bk128": {
+      "max_abs_err": 0.001834869384765625,
+      "allclose": true
+     },
+     "g_sk4_evict_bn32_bk128": {
+      "max_abs_err": 0.001834869384765625,
+      "allclose": true
+     },
+     "g_sk4_bn64_bk128": {
+      "max_abs_err": 0.001834869384765625,
+      "allclose": true
+     },
+     "g_bn64_bk128_w2": {
+      "max_abs_err": 0.001834869384765625,
+      "allclose": true
+     }
+    }
+   }
+  ],
+  "total_s": 23.18127155303955,
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "torch": "2.9.1+cu128"
+ },
+ "gap2_opcheck_fullgraph": {
+  "opcheck": {
+   "test_schema": "SUCCESS",
+   "test_autograd_registration": "SUCCESS",
+   "test_faketensor": "SUCCESS",
+   "test_aot_dispatch_dynamic": "SUCCESS"
+  },
+  "multilayer_fullgraph": {
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "max_abs_diff": 6.103515625e-05,
+   "allclose": true
+  },
+  "shapes": {
+   "(1, 1024)": {
+    "out": [
+     1,
+     512
+    ],
+    "max_abs_vs_dequant": 0.0009765625,
+    "rows": 1
+   },
+   "(8, 1024)": {
+    "out": [
+     8,
+     512
+    ],
+    "max_abs_vs_dequant": 0.0009765625,
+    "rows": 8
+   },
+   "(3, 5, 1024)": {
+    "out": [
+     3,
+     5,
+     512
+    ],
+    "max_abs_vs_dequant": 0.0009765625,
+    "rows": 15
+   },
+   "(20, 1024)": {
+    "out": [
+     20,
+     512
+    ],
+    "max_abs_vs_dequant": 0.0,
+    "rows": 20
+   },
+   "(2, 16, 1024)": {
+    "out": [
+     2,
+     16,
+     512
+    ],
+    "max_abs_vs_dequant": 0.0,
+    "rows": 32
+   }
+  },
+  "cpu_shape": [
+   2,
+   3,
+   512
+  ],
+  "dot_m": {
+   "4": {
+    "max_abs": 0.0019173622131347656,
+    "allclose": true
+   },
+   "8": {
+    "max_abs": 0.002068042755126953,
+    "allclose": true
+   }
+  }
+ },
+ "gap2_real_model": {
+  "info": {
+   "model": "Qwen/Qwen2.5-0.5B-Instruct",
+   "gpu": "NVIDIA GeForce RTX 4060",
+   "torch": "2.9.1+cu128",
+   "free_vram_mb_start": 2425.375,
+   "transformers": "5.27.1",
+   "quantize_report": {
+    "n_replaced": 168,
+    "skipped": [
+     "lm_head"
+    ],
+    "quantize_s": 0.1518879319773987
+   },
+   "w4_graph_explain": {
+    "graph_break_count": 0,
+    "graph_count": 1,
+    "reasons": []
+   }
+  },
+  "results": [
+   {
+    "name": "fp16",
+    "weight_mb": 942.29296875,
+    "compile_note": null,
+    "decode": [
+     {
+      "batch": 1,
+      "prompt_len": 64,
+      "new_tokens": 32,
+      "median_s": 0.5639176339609548,
+      "tok_s": 56.74587576776443,
+      "ms_per_step": 17.62242606127984
+     },
+     {
+      "batch": 4,
+      "prompt_len": 64,
+      "new_tokens": 32,
+      "median_s": 0.5705715190269984,
+      "tok_s": 224.33646919194237,
+      "ms_per_step": 17.8303599695937
+     },
+     {
+      "batch": 8,
+      "prompt_len": 64,
+      "new_tokens": 32,
+      "median_s": 0.5703438100172207,
+      "tok_s": 448.8520704595189,
+      "ms_per_step": 17.823244063038146
+     }
+    ],
+    "peak_infer_mb": 1116.09716796875,
+    "ppl": {
+     "tokens": 644,
+     "nll": 2184.547607421875,
+     "ppl": 29.729942321777344
+    }
+   },
+   {
+    "name": "w4a16",
+    "weight_mb": 441.08203125,
+    "compile_note": null,
+    "decode": [
+     {
+      "batch": 1,
+      "prompt_len": 64,
+      "new_tokens": 32,
+      "median_s": 1.1167050569783896,
+      "tok_s": 28.655731251532483,
+      "ms_per_step": 34.897033030574676
+     },
+     {
+      "batch": 4,
+      "prompt_len": 64,
+      "new_tokens": 32,
+      "median_s": 1.2100677600246854,
+      "tok_s": 105.77920032956567,
+      "ms_per_step": 37.81461750077142
+     },
+     {
+      "batch": 8,
+      "prompt_len": 64,
+      "new_tokens": 32,
+      "median_s": 1.2358237619628198,
+      "tok_s": 207.14927797908925,
+      "ms_per_step": 38.61949256133812
+     }
+    ],
+    "peak_infer_mb": 607.43359375,
+    "ppl": {
+     "tokens": 644,
+     "nll": 2311.3175048828125,
+     "ppl": 36.19794464111328
+    }
+   },
+   {
+    "name": "w4a16_compile_fullgraph",
+    "weight_mb": 441.08203125,
+    "compile_s": 20.07771976501681,
+    "compile_note": "whole-model torch.compile(fullgraph=True)",
+    "decode": [
+     {
+      "batch": 1,
+      "prompt_len": 64,
+      "new_tokens": 32,
+      "median_s": 0.7410434850025922,
+      "tok_s": 43.18235116781043,
+      "ms_per_step": 23.157608906331006
+     },
+     {
+      "batch": 4,
+      "prompt_len": 64,
+      "new_tokens": 32,
+      "median_s": 0.8172516389749944,
+      "tok_s": 156.6225063317572,
+      "ms_per_step": 25.539113717968576
+     },
+     {
+      "batch": 8,
+      "prompt_len": 64,
+      "new_tokens": 32,
+      "median_s": 0.8374379820306785,
+      "tok_s": 305.69427885182995,
+      "ms_per_step": 26.169936938458704
+     }
+    ],
+    "peak_infer_mb": 613.43310546875,
+    "ppl": {
+     "tokens": 644,
+     "nll": 2311.5859375,
+     "ppl": 36.213035583496094
+    }
+   },
+   {
+    "name": "w4a16_layer_compiled",
+    "weight_mb": 441.08203125,
+    "compile_note": null,
+    "decode": [
+     {
+      "batch": 1,
+      "error": "FailOnRecompileLimitHit: recompile_limit reached with fullgraph=True. Excessive recompilations can degrade performance due to the compilation overhead of each recompilation. To monitor recompilations, enable TORCH_LOGS=recompiles. If recompilations are expected, consider increasing torch._dynamo.config.cache_size_limit to a"
+     },
+     {
+      "batch": 4,
+      "error": "FailOnRecompileLimitHit: recompile_limit reached with fullgraph=True. Excessive recompilations can degrade performance due to the compilation overhead of each recompilation. To monitor recompilations, enable TORCH_LOGS=recompiles. If recompilations are expected, consider increasing torch._dynamo.config.cache_size_limit to a"
+     },
+     {
+      "batch": 8,
+      "error": "FailOnRecompileLimitHit: recompile_limit reached with fullgraph=True. Excessive recompilations can degrade performance due to the compilation overhead of each recompilation. To monitor recompilations, enable TORCH_LOGS=recompiles. If recompilations are expected, consider increasing torch._dynamo.config.cache_size_limit to a"
+     }
+    ],
+    "peak_infer_mb": 493.93505859375,
+    "ppl": {
+     "error": "FailOnRecompileLimitHit: recompile_limit reached with fullgraph=True. Excessive recompilations can degrade performance due to the compilation overhead of each recompilation. To monitor recompilations, enable TORCH_LOGS=recompiles. If recompilations are expected, consider increasing torch._dynamo.config.cache_size_limit to a"
+    },
+    "compiled_layers": 168
+   }
+  ],
+  "total_s": 410.5369758605957
+ },
+ "gap3_whisper_tiny": {
+  "model": "openai/whisper-tiny",
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "torch": "2.9.1+cu128",
+  "n_linear_quantized": 64,
+  "skipped": [
+   "proj_out"
+  ],
+  "weight_mb_fp16": 72.022705078125,
+  "weight_mb_w4a16": 48.889892578125,
+  "agreement": {
+   "1": {
+    "cosine": 0.9478374719619751,
+    "max_abs_diff": 18.3671875,
+    "mean_abs_diff": 3.499490737915039,
+    "argmax_match": 0.59375
+   },
+   "4": {
+    "cosine": 0.8954386711120605,
+    "max_abs_diff": 22.2265625,
+    "mean_abs_diff": 6.061370372772217,
+    "argmax_match": 0.3046875
+   },
+   "8": {
+    "cosine": 0.8872730731964111,
+    "max_abs_diff": 21.4761962890625,
+    "mean_abs_diff": 6.070830821990967,
+    "argmax_match": 0.4140625
+   }
+  },
+  "latency": [
+   {
+    "batch": 1,
+    "fp16_ms": 6.410752058029175,
+    "w4a16_ms": 12.885504245758057,
+    "speedup": 0.49751658419883815
+   },
+   {
+    "batch": 4,
+    "fp16_ms": 27.444735527038574,
+    "w4a16_ms": 32.64512062072754,
+    "speedup": 0.8406994676445748
+   },
+   {
+    "batch": 8,
+    "fp16_ms": 54.56537437438965,
+    "w4a16_ms": 63.56070327758789,
+    "speedup": 0.858476567449025
+   }
+  ],
+  "decoder_len": 32,
+  "encoder_hidden_cosine_b1": 0.9602841138839722,
+  "weight_rel_fro_error": {
+   "median": 0.11120850592851639,
+   "max": 0.15891329944133759
+  },
+  "input": "random log-mel [B, 80, 3000], teacher-forced decoder length 32",
+  "total_s": 7.029803037643433,
+  "weight_reduction_x": 1.4731614507647826
+ }
+}
