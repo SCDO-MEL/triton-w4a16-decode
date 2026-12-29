@@ -137,7 +137,7 @@ if _HAS_TRITON:
 
     @triton.jit
     def _w4a16_kernel(
-        x_ptr, qw_ptr, s_ptr, z_ptr, out_ptr,
+        x_ptr, qw_ptr, s_ptr, z_ptr, out_ptr, in_scale_ptr,
         M, N, K,
         stride_xm, stride_xk,
         stride_qk, stride_qn,
@@ -149,6 +149,7 @@ if _HAS_TRITON:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         SPLIT_K: tl.constexpr,
+        HAS_INPUT_SCALE: tl.constexpr,
     ):
         pid_n = tl.program_id(0)
         pid_k = tl.program_id(1)
@@ -184,6 +185,10 @@ if _HAS_TRITON:
                 mask=(offs_m[:, None] < M) & (kidx[None, :] < K),
                 other=0.0,
             )
+            if HAS_INPUT_SCALE:
+                # AWQ per-input-channel scale, applied in registers (same dtype as x).
+                ins = tl.load(in_scale_ptr + kidx, mask=kidx < K, other=1.0)
+                x = x * ins[None, :].to(x.dtype)
             acc += tl.dot(x, w, out_dtype=tl.float32)
 
         out_dtype = out_ptr.dtype.element_ty
@@ -297,7 +302,7 @@ if _HAS_TRITON:
 
     @triton.jit
     def _w4a16_gemv1_grouped_kernel(
-        x_ptr, qw_ptr, s_ptr, z_ptr, out_ptr,
+        x_ptr, qw_ptr, s_ptr, z_ptr, out_ptr, in_scale_ptr,
         N, K,
         stride_qk, stride_qn,
         stride_sg, stride_sn,
@@ -307,6 +312,7 @@ if _HAS_TRITON:
         BLOCK_K: tl.constexpr,
         SPLIT_K: tl.constexpr,
         EVICT_FIRST: tl.constexpr,
+        HAS_INPUT_SCALE: tl.constexpr,
     ):
         """M=1 GEMV with grouped scaling.
 
@@ -341,6 +347,11 @@ if _HAS_TRITON:
             q = tl.reshape(q, (BLOCK_K, BLOCK_N)).to(tl.float32)
             kidx = k0 + tl.arange(0, BLOCK_K)
             xv = tl.load(x_ptr + kidx).to(tl.float32)
+            if HAS_INPUT_SCALE:
+                # AWQ per-input-channel scale. Scaling x before the grouped
+                # reduction keeps scale * (sum(x*q) - zero * sum(x)) exact,
+                # because the weight scale/zero are constant inside the tile.
+                xv = xv * tl.load(in_scale_ptr + kidx).to(tl.float32)
             g = k0 // GROUP
             sc = tl.load(s_ptr + g * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0).to(tl.float32)
             ze = tl.load(z_ptr + g * stride_zg + offs_n * stride_zn, mask=n_mask, other=0.0).to(tl.float32)
@@ -395,9 +406,12 @@ def gemv1_grouped_config(K, N):
     return cfg
 
 
-def w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None, out=None):
+def w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None, out=None,
+                              input_scale=None):
     """Single-token fused W4A16 GEMV with grouped scaling."""
     if (not _HAS_TRITON) or (not x.is_cuda):
+        if input_scale is not None:
+            x = x * input_scale.to(x.dtype)
         return w4a16_linear_ref(x, qweight, scales, zeros, group_size)
     M, K = x.shape
     assert M == 1
@@ -408,6 +422,16 @@ def w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size: int = GROU
     if config:
         cfg.update({k: v for k, v in config.items() if k != "kernel"})
     BN, BK, SK = cfg["BLOCK_N"], cfg["BLOCK_K"], cfg.get("SPLIT_K", 1)
+    if BK > group_size:
+        # group_size=64 with the default BLOCK_K=128: shrink the K tile so it
+        # stays inside one quantization group. The configs above were picked for
+        # BLOCK_K=128; with the shorter tile, 4 warps is slow (especially with a
+        # fused input_scale), so use the small-tile choice below unless the
+        # caller passed an explicit config.
+        BK = group_size
+        if config is None:
+            BN, SK = 64, 8
+            cfg["num_warps"] = 2
     assert group_size % BK == 0, "BLOCK_K must divide the group size for grouped scaling"
     if SK == 1:
         if out is None:
@@ -417,12 +441,14 @@ def w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size: int = GROU
         dst = torch.zeros((1, N), device=x.device, dtype=torch.float32)
     _w4a16_gemv1_grouped_kernel[(triton.cdiv(N, BN), SK)](
         x, qweight, scales, zeros, dst,
+        x if input_scale is None else input_scale,
         N, K,
         qweight.stride(0), qweight.stride(1),
         scales.stride(0), scales.stride(1),
         zeros.stride(0), zeros.stride(1),
         GROUP=group_size, BLOCK_N=BN, BLOCK_K=BK, SPLIT_K=SK,
         EVICT_FIRST=bool(cfg.get("EVICT_FIRST", False)),
+        HAS_INPUT_SCALE=input_scale is not None,
         num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
     )
     if SK == 1:
@@ -472,7 +498,8 @@ def w4a16_gemv_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, c
     return y
 
 
-def w4a16_dot_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None):
+def w4a16_dot_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None,
+                     input_scale=None):
     """tl.dot split-K kernel, used for M > 1."""
     M, K = x.shape
     N = qweight.shape[1]
@@ -487,6 +514,7 @@ def w4a16_dot_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, co
         partial = torch.empty((SK, M, N), device=x.device, dtype=torch.float32)
     _w4a16_kernel[grid](
         x, qweight, scales, zeros, partial,
+        x if input_scale is None else input_scale,
         M, N, K,
         x.stride(0), x.stride(1),
         qweight.stride(0), qweight.stride(1),
@@ -496,6 +524,7 @@ def w4a16_dot_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, co
         partial.stride(-2), partial.stride(-1),
         GROUP=group_size,
         BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, SPLIT_K=SK,
+        HAS_INPUT_SCALE=input_scale is not None,
         num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
     )
     if SK > 1:
@@ -503,12 +532,15 @@ def w4a16_dot_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, co
     return partial
 
 
-def w4a16_linear_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None, out=None):
+def w4a16_linear_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None, out=None,
+                        input_scale=None):
     """Fused W4A16 linear: y = x @ dequant(qweight). x [M, K].
 
     M == 1 uses the no-split GEMV kernel; M > 1 uses the tl.dot split-K kernel.
     """
     if (not _HAS_TRITON) or (not x.is_cuda):
+        if input_scale is not None:
+            x = x * input_scale.to(x.dtype)
         return w4a16_linear_ref(x, qweight, scales, zeros, group_size)
     assert x.dim() == 2 and x.is_contiguous()
     M, K = x.shape
@@ -518,9 +550,12 @@ def w4a16_linear_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE,
         kind = "grouped" if config is None else config.get("kernel", "grouped")
         c = None if config is None else {k: v for k, v in config.items() if k != "kernel"}
         if kind == "grouped":
-            return w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size, config=c or None, out=out)
+            return w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size, config=c or None, out=out,
+                                              input_scale=input_scale)
+        if input_scale is not None:
+            x = x * input_scale.to(x.dtype)
         return w4a16_gemv1_triton(x, qweight, scales, zeros, group_size, config=c or None, out=out)
-    return w4a16_dot_triton(x, qweight, scales, zeros, group_size, config=config)
+    return w4a16_dot_triton(x, qweight, scales, zeros, group_size, config=config, input_scale=input_scale)
 
 
 
@@ -533,14 +568,20 @@ import torch.nn as nn
 PREFILL_M_THRESHOLD = 16
 
 
-def _w4a16_linear_impl(x, qweight, scales, zeros, group_size: int):
-    """2D dispatch used by the public op. x is [M, K], contiguous."""
+def _w4a16_linear_impl(x, qweight, scales, zeros, group_size: int, input_scale=None):
+    """2D dispatch used by the public op. x is [M, K], contiguous.
+
+    input_scale: optional [K] AWQ vector. The decode kernels apply it in
+    registers; the prefill fallback multiplies it in PyTorch first.
+    """
     M = x.shape[0]
     if (not _HAS_TRITON) or (not x.is_cuda) or M > PREFILL_M_THRESHOLD or M == 0:
+        if input_scale is not None:
+            x = x * input_scale.to(x.dtype)
         return w4a16_linear_ref(x, qweight, scales, zeros, group_size)
     if M == 1:
-        return w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size)
-    return w4a16_dot_triton(x, qweight, scales, zeros, group_size)
+        return w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale)
+    return w4a16_dot_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale)
 
 
 def _register_custom_op():
@@ -549,15 +590,16 @@ def _register_custom_op():
 
     @torch.library.custom_op("w4a16_triton::linear", mutates_args=())
     def linear(x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor,
-               zeros: torch.Tensor, group_size: int) -> torch.Tensor:
+               zeros: torch.Tensor, group_size: int,
+               input_scale: torch.Tensor | None = None) -> torch.Tensor:
         x2 = x.reshape(-1, x.shape[-1])
         if not x2.is_contiguous():
             x2 = x2.contiguous()
-        y = _w4a16_linear_impl(x2, qweight, scales, zeros, group_size)
+        y = _w4a16_linear_impl(x2, qweight, scales, zeros, group_size, input_scale)
         return y.reshape(*x.shape[:-1], qweight.shape[1])
 
     @linear.register_fake
-    def _(x, qweight, scales, zeros, group_size):
+    def _(x, qweight, scales, zeros, group_size, input_scale=None):
         torch._check(x.shape[-1] == qweight.shape[0] * 8)
         return x.new_empty((*x.shape[:-1], qweight.shape[1]))
 
@@ -567,7 +609,7 @@ def _register_custom_op():
 _CUSTOM_OP = _register_custom_op()
 
 
-def w4a16_linear_op(x, qweight, scales, zeros, group_size: int = GROUP_SIZE):
+def w4a16_linear_op(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, input_scale=None):
     """Functional W4A16 linear that accepts [..., K] and is opaque to torch.compile.
 
     Registered as torch.ops.w4a16_triton.linear so torch.compile(fullgraph=True)
@@ -575,8 +617,10 @@ def w4a16_linear_op(x, qweight, scales, zeros, group_size: int = GROUP_SIZE):
     """
     if _CUSTOM_OP is None:  # pragma: no cover
         x2 = x.reshape(-1, x.shape[-1]).contiguous()
-        return _w4a16_linear_impl(x2, qweight, scales, zeros, group_size).reshape(*x.shape[:-1], qweight.shape[1])
-    return torch.ops.w4a16_triton.linear(x, qweight, scales, zeros, int(group_size))
+        return _w4a16_linear_impl(x2, qweight, scales, zeros, group_size, input_scale).reshape(*x.shape[:-1], qweight.shape[1])
+    if input_scale is None:
+        return torch.ops.w4a16_triton.linear(x, qweight, scales, zeros, int(group_size))
+    return torch.ops.w4a16_triton.linear(x, qweight, scales, zeros, int(group_size), input_scale)
 
 
 class W4A16Linear(nn.Module):
@@ -598,6 +642,9 @@ class W4A16Linear(nn.Module):
         self.out_features = out_features
         self.group_size = group_size
         self.prefill_threshold = prefill_threshold
+        # When True (default) and input_scale is set, decode applies the AWQ
+        # scale inside the Triton kernel. Set False to use the separate multiply.
+        self.fuse_input_scale = True
         self.register_buffer("qweight", torch.zeros(in_features // 8, out_features, dtype=torch.int32, device=device))
         self.register_buffer("scales", torch.zeros(in_features // group_size, out_features, dtype=dtype, device=device))
         self.register_buffer("zeros", torch.zeros(in_features // group_size, out_features, dtype=dtype, device=device))
@@ -605,8 +652,9 @@ class W4A16Linear(nn.Module):
             self.bias = nn.Parameter(torch.zeros(out_features, dtype=dtype, device=device))
         else:
             self.register_parameter("bias", None)
-        # Optional AWQ activation scale, shape [K]. When set, forward multiplies
-        # the input by this vector before the INT4 matmul. None keeps the RTN path.
+        # Optional AWQ activation scale, shape [K]. When set, the input is
+        # multiplied by this vector before the INT4 matmul: fused into the Triton
+        # decode kernels, or in PyTorch on the prefill fallback. None keeps RTN.
         if input_scale is None:
             self.register_buffer("input_scale", None)
         else:
@@ -640,16 +688,24 @@ class W4A16Linear(nn.Module):
         K = self.in_features
         if x.shape[-1] != K:
             raise ValueError(f"expected last dim {K}, got {x.shape[-1]}")
-        if self.input_scale is not None:
-            x = x * self.input_scale.to(dtype=x.dtype)
         rows = x.numel() // K
         use_fallback = (
             (not x.is_cuda) or (not _HAS_TRITON) or rows > self.prefill_threshold
             or x.dtype not in (torch.float16, torch.bfloat16)
         )
         if use_fallback:
+            # Prefill: dequantize + cuBLAS. Apply the AWQ scale in PyTorch.
+            if self.input_scale is not None:
+                x = x * self.input_scale.to(dtype=x.dtype)
             y = F.linear(x, self.dequantized_weight().to(x.dtype))
+        elif self.input_scale is not None and self.fuse_input_scale:
+            # Decode: the AWQ scale is fused into the Triton kernel.
+            y = w4a16_linear_op(x, self.qweight, self.scales, self.zeros, self.group_size,
+                                self.input_scale)
         else:
+            if self.input_scale is not None:
+                # Unfused comparison path (fuse_input_scale=False): separate multiply.
+                x = x * self.input_scale.to(dtype=x.dtype)
             y = w4a16_linear_op(x, self.qweight, self.scales, self.zeros, self.group_size)
         if self.bias is not None:
             y = y + self.bias

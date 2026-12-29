@@ -131,6 +131,9 @@ python bench_m1_final.py         # M=1 previous vs grouped vs max-autotune
 pip install transformers
 python bench_real_model.py       # Qwen2.5-0.5B-Instruct end to end
 python bench_awq.py              # fp16 vs round-to-nearest vs AWQ
+python check_fused.py            # fused AWQ input_scale correctness + opcheck
+python bench_fused_synth.py      # plain vs fused vs unfused AWQ, synthetic shapes
+python bench_fused_eager.py      # real-model eager rows incl. fused AWQ g=128/64
 python demo_audio_vision.py      # whisper-tiny drop-in
 ```
 
@@ -141,7 +144,7 @@ The recorded runs set `PYTORCH_ALLOC_CONF=backend:cudaMallocAsync`. `bench_v2_re
 
 `quantize_int4_awq` searches a per-input-channel scale before group-wise INT4 quantization. For each candidate `alpha` it sets `s = act_scale ** alpha`, normalizes `s` by the geometric mean of its minimum and maximum, quantizes `w * s`, and keeps the alpha with the lowest calibration reconstruction error. `alpha = 0` is exactly round-to-nearest, so the search includes the unscaled baseline.
 
-`W4A16Linear` accepts an optional `input_scale` buffer of shape `[K]`. When it is present, `forward` multiplies the input by that vector (`1 / s`) before the INT4 matmul, including the dequantize fallback used for prefill. `quantize_model_w4a16_awq` records up to 512 input rows per linear layer with forward pre-hooks, removes the hooks, and replaces each layer with an AWQ-scaled `W4A16Linear`.
+`W4A16Linear` accepts an optional `input_scale` buffer of shape `[K]`. When it is present, the input is multiplied by that vector (`1 / s`) before the INT4 matmul. For decode (M <= 16) the multiply is fused into the Triton kernels (see below); the dequantize fallback used for prefill applies it in PyTorch. `quantize_model_w4a16_awq` records up to 512 input rows per linear layer with forward pre-hooks, removes the hooks, and replaces each layer with an AWQ-scaled `W4A16Linear`.
 
 `python bench_awq.py` calibrates on 1,149 tokens of history, biology, cooking, economics, geography, and literature. That calibration text shares no sentence and no word 8-gram with the 644-token evaluation sample in `bench_real_model.py`.
 
@@ -159,6 +162,71 @@ AWQ lowers out-of-sample perplexity from 36.20 to 33.95, which is 2.25 below rou
 Chosen alpha across the 168 layers: mean 0.339. Histogram: 0 → 1, 0.25 → 112, 0.5 → 50, 0.65 → 2, 0.8 → 2, 1.0 → 1. Calibration plus quantization took 6.49 s.
 
 This is a simplified AWQ search: it scales input channels and picks alpha from layer reconstruction error. It does not clip weights, and it is not the AutoAWQ or LLM-AWQ implementation.
+
+## Fused AWQ input scale
+
+Previously, an AWQ `W4A16Linear` ran `x = x * input_scale` in PyTorch before calling the W4A16 kernel. That is one extra elementwise kernel launch and one extra read/write of the activation per linear layer.
+
+The optional scale is now an argument of the custom op, `torch.ops.w4a16_triton.linear(x, qweight, scales, zeros, group_size, input_scale=None)`, and both decode kernels apply it in registers:
+
+- **M=1 grouped GEMV:** inside the K loop, `xv = xv * load(in_scale_ptr + kidx)` in fp32 before the grouped reduction. Because the weight scale and zero are constant inside a tile, `s * (sum(x*q) - z * sum(x))` stays exact with the scaled `x`.
+- **M>1 `tl.dot` kernel:** inside the K loop, `x = x * ins[None, :]` in the activation dtype before `tl.dot`.
+
+`HAS_INPUT_SCALE: tl.constexpr` selects the scaled variant, so the plain W4A16 path compiles without the extra load. `W4A16Linear.fuse_input_scale = False` restores the separate multiply, which is used as the unfused baseline below.
+
+`group_size=64`: the grouped M=1 kernel needs `BLOCK_K` to divide the group size, so `BLOCK_K=128` is reduced to 64. With that shorter tile the default 4-warp configuration was slow, especially with a fused scale, so `group_size=64` uses `BLOCK_N=64, BLOCK_K=64, SPLIT_K=8, num_warps=2` unless the caller passes a config. `group_size=128` keeps its previous configurations.
+
+Checks on RTX 4060: 64/64 correctness cases passed (`M` in 1, 4, 8, 16, 32; group size 64 and 128; six shapes including the Qwen2.5-0.5B and Llama-3-8B projections), comparing the fused op and the module with fp32 `(x * input_scale) @ dequant(W)` at `rtol=atol=2e-2`. The largest relative error was 6.4e-4. For M>1 the fused result is bit-identical to the unfused result; for M=1 it differs by at most 0.0156 because the GEMV multiplies the scale in fp32 while the unfused path rounds the product to fp16. `torch.library.opcheck` passed all four checks with `input_scale` omitted, `None`, and a tensor. `torch._dynamo.explain` reported 0 graph breaks for RTN and for fused AWQ at group size 128 and 64, and whole-model `torch.compile(fullgraph=True)` succeeded for both fused AWQ models.
+
+Synthetic Llama-3-8B projection shapes, fp16, cold L2 (weights rotated across copies), median ms of CUDA-event timings:
+
+| group | M | K x N | plain W4A16 | AWQ fused | AWQ unfused | unfused / fused |
+|---|---:|---|---:|---:|---:|---:|
+| 128 | 1 | 4096x4096 | 0.0645 | 0.0635 | 0.0635 | 1.000 |
+| 128 | 4 | 4096x4096 | 0.1106 | 0.1126 | 0.1167 | 1.036 |
+| 128 | 8 | 4096x4096 | 0.1198 | 0.1208 | 0.1239 | 1.025 |
+| 128 | 1 | 4096x1024 | 0.0379 | 0.0369 | 0.0358 | 0.972 |
+| 128 | 4 | 4096x1024 | 0.0481 | 0.0476 | 0.0543 | 1.140 |
+| 128 | 8 | 4096x1024 | 0.0481 | 0.0492 | 0.0543 | 1.104 |
+| 128 | 1 | 4096x14336 | 0.1526 | 0.1536 | 0.1567 | 1.020 |
+| 128 | 4 | 4096x14336 | 0.3389 | 0.3441 | 0.3471 | 1.009 |
+| 128 | 8 | 4096x14336 | 0.3574 | 0.3625 | 0.3615 | 0.997 |
+| 128 | 1 | 14336x4096 | 0.1802 | 0.1638 | 0.1659 | 1.013 |
+| 128 | 4 | 14336x4096 | 0.3277 | 0.3318 | 0.3400 | 1.025 |
+| 128 | 8 | 14336x4096 | 0.3430 | 0.3471 | 0.3502 | 1.009 |
+| 64 | 1 | 4096x4096 | 0.0645 | 0.0645 | 0.0635 | 0.984 |
+| 64 | 4 | 4096x4096 | 0.1126 | 0.1147 | 0.1208 | 1.054 |
+| 64 | 8 | 4096x4096 | 0.1178 | 0.1188 | 0.1239 | 1.043 |
+| 64 | 1 | 4096x1024 | 0.0379 | 0.0348 | 0.0358 | 1.029 |
+| 64 | 4 | 4096x1024 | 0.0471 | 0.0481 | 0.0532 | 1.106 |
+| 64 | 8 | 4096x1024 | 0.0492 | 0.0492 | 0.0553 | 1.125 |
+| 64 | 1 | 4096x14336 | 0.1587 | 0.1597 | 0.1577 | 0.987 |
+| 64 | 4 | 4096x14336 | 0.3379 | 0.3410 | 0.3451 | 1.012 |
+| 64 | 8 | 4096x14336 | 0.3579 | 0.3625 | 0.3666 | 1.011 |
+| 64 | 1 | 14336x4096 | 0.1659 | 0.1649 | 0.1618 | 0.981 |
+| 64 | 4 | 14336x4096 | 0.3364 | 0.3410 | 0.3420 | 1.003 |
+| 64 | 8 | 14336x4096 | 0.3492 | 0.3533 | 0.3564 | 1.009 |
+
+At M=4 and M=8 the fused kernel is within about 2% of plain W4A16 and removes most of the unfused multiply overhead, which is largest on the narrow `4096x1024` shape (11-14%). At M=1 the separate multiply costs little, and fused and unfused are within about 3% of each other, with unfused slightly ahead on some shapes.
+
+`Qwen/Qwen2.5-0.5B-Instruct`, fp16, RTX 4060, `lm_head` left in fp16, same 1,149-token calibration and 644-token evaluation sample as above. Eager rows were measured back to back in one run.
+
+| variant | weight MB | peak inference MB | tok/s B=1 | tok/s B=4 | tok/s B=8 | PPL |
+|---|---:|---:|---:|---:|---:|---:|
+| fp16 | 942.3 | 1116.1 | 58.12 | 224.31 | 426.44 | 29.73 |
+| W4A16 RTN, g=128 | 441.1 | 607.4 | 27.74 | 103.92 | 204.87 | 36.20 |
+| W4A16 AWQ unfused, g=128 | 441.6 | 609.3 | 26.62 | 98.44 | 192.40 | 33.95 |
+| W4A16 AWQ fused, g=128 | 441.6 | 609.3 | 27.96 | 103.46 | 202.60 | 33.95 |
+| W4A16 AWQ fused, g=128, compile fullgraph | 441.6 | 618.4 | 42.75 | 151.82 | 299.85 | 33.95 |
+| W4A16 RTN, g=64 | 451.8 | 618.1 | 27.95 | 104.18 | 204.97 | 35.88 |
+| W4A16 AWQ fused, g=64 | 452.2 | 619.1 | 27.90 | 102.51 | 200.71 | 32.47 |
+| W4A16 AWQ fused, g=64, compile fullgraph | 452.2 | 629.3 | 42.58 | 151.84 | 296.04 | 32.48 |
+
+Fusing the scale brings eager AWQ decode back to about RTN speed (B=1 27.96 vs 26.62 unfused and 27.74 RTN; B=8 202.60 vs 192.40 unfused and 204.87 RTN) while keeping the AWQ perplexity of 33.95.
+
+Group size 64 with AWQ lowers out-of-sample perplexity from 33.95 to 32.47, which is 2.74 above fp16 instead of 4.22. It costs about 10.7 MB more weight memory (452.2 vs 441.6 MB) and about 10 MB more peak inference memory, and eager decode speed is within about 1% of fused AWQ at group size 128. Group size 64 alone, without AWQ, barely changes RTN perplexity (35.88 vs 36.20).
+
+Scripts: `check_fused.py` (correctness and opcheck), `bench_fused_synth.py` (synthetic shapes), `bench_fused_eager.py` (eager real-model rows). Raw numbers are in `bench_fused_results.json`.
 
 ## Limitations
 
