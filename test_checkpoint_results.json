@@ -1,0 +1,155 @@
+{
+ "model": "Qwen/Qwen2.5-0.5B-Instruct",
+ "gpu": "NVIDIA GeForce RTX 4060",
+ "torch": "2.9.1+cu128",
+ "cases": [
+  {
+   "model": "Qwen/Qwen2.5-0.5B-Instruct",
+   "group_size": 128,
+   "awq": true,
+   "skeleton": "meta",
+   "n_replaced": 168,
+   "decode_step_rerun_diff_same_model": 0.021484375,
+   "save_s": 0.5208207180257887,
+   "checkpoint_bytes": 463167677,
+   "checkpoint_mb": 441.7111177444458,
+   "weights_file": "w4a16_weights.safetensors",
+   "manifest": {
+    "version": 1,
+    "group_size": 128,
+    "dtype": "float16",
+    "has_input_scale": true,
+    "n_quantized": 168,
+    "tied_tensors": {
+     "lm_head.weight": "model.embed_tokens.weight"
+    }
+   },
+   "weight_mb": 441.55078125,
+   "tied_before": true,
+   "skeleton_build_s": 0.030768453027121723,
+   "load_s": 1.6334241469739936,
+   "reload_total_s": 1.6641926000011154,
+   "loaded_weight_mb": 701.20703125,
+   "tensors": {
+    "n_tensors": 797,
+    "missing_names": [],
+    "mismatched": [],
+    "ok": true
+   },
+   "tied_after": true,
+   "devices_after_load": [
+    "cuda:0"
+   ],
+   "meta_tensors_left": [],
+   "max_abs_diff": 0.0,
+   "max_abs_diff_decode_step": 0.01953125,
+   "graph": {
+    "graph_break_count": 0,
+    "graph_count": 1,
+    "reasons": []
+   },
+   "compiled_fullgraph_ok": true,
+   "max_abs_diff_compiled": 0.228515625,
+   "ok": true
+  },
+  {
+   "model": "Qwen/Qwen2.5-0.5B-Instruct",
+   "group_size": 64,
+   "awq": true,
+   "skeleton": "cpu",
+   "n_replaced": 168,
+   "decode_step_rerun_diff_same_model": 0.01953125,
+   "save_s": 0.5051999719580635,
+   "checkpoint_bytes": 474349876,
+   "checkpoint_mb": 452.37529373168945,
+   "weights_file": "w4a16_weights.safetensors",
+   "manifest": {
+    "version": 1,
+    "group_size": 64,
+    "dtype": "float16",
+    "has_input_scale": true,
+    "n_quantized": 168,
+    "tied_tensors": {
+     "lm_head.weight": "model.embed_tokens.weight"
+    }
+   },
+   "weight_mb": 452.21484375,
+   "tied_before": true,
+   "skeleton_build_s": 0.5743169430061243,
+   "load_s": 1.2982331069651991,
+   "reload_total_s": 1.8725500499713235,
+   "loaded_weight_mb": 711.87109375,
+   "tensors": {
+    "n_tensors": 797,
+    "missing_names": [],
+    "mismatched": [],
+    "ok": true
+   },
+   "tied_after": true,
+   "devices_after_load": [
+    "cuda:0"
+   ],
+   "meta_tensors_left": [],
+   "max_abs_diff": 0.0,
+   "max_abs_diff_decode_step": 0.03125,
+   "graph": {
+    "graph_break_count": 0,
+    "graph_count": 1,
+    "reasons": []
+   },
+   "compiled_fullgraph_ok": true,
+   "max_abs_diff_compiled": 0.22265625,
+   "ok": true
+  },
+  {
+   "model": "Qwen/Qwen2.5-0.5B-Instruct",
+   "group_size": 128,
+   "awq": false,
+   "skeleton": "meta",
+   "n_replaced": 168,
+   "decode_step_rerun_diff_same_model": 0.01953125,
+   "save_s": 0.5031828740029596,
+   "checkpoint_bytes": 462647732,
+   "checkpoint_mb": 441.21525955200195,
+   "weights_file": "w4a16_weights.safetensors",
+   "manifest": {
+    "version": 1,
+    "group_size": 128,
+    "dtype": "float16",
+    "has_input_scale": false,
+    "n_quantized": 168,
+    "tied_tensors": {
+     "lm_head.weight": "model.embed_tokens.weight"
+    }
+   },
+   "weight_mb": 441.08203125,
+   "tied_before": true,
+   "skeleton_build_s": 0.03127555100945756,
+   "load_s": 1.0755399389890954,
+   "reload_total_s": 1.106815489998553,
+   "loaded_weight_mb": 700.73828125,
+   "tensors": {
+    "n_tensors": 629,
+    "missing_names": [],
+    "mismatched": [],
+    "ok": true
+   },
+   "tied_after": true,
+   "devices_after_load": [
+    "cuda:0"
+   ],
+   "meta_tensors_left": [],
+   "max_abs_diff": 0.0,
+   "max_abs_diff_decode_step": 0.0,
+   "graph": {
+    "graph_break_count": 0,
+    "graph_count": 1,
+    "reasons": []
+   },
+   "compiled_fullgraph_ok": true,
+   "max_abs_diff_compiled": 0.13818359375,
+   "ok": true
+  }
+ ],
+ "all_ok": true
+}

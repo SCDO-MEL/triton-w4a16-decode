@@ -228,6 +228,66 @@ Group size 64 with AWQ lowers out-of-sample perplexity from 33.95 to 32.47, whic
 
 Scripts: `check_fused.py` (correctness and opcheck), `bench_fused_synth.py` (synthetic shapes), `bench_fused_eager.py` (eager real-model rows). Raw numbers are in `bench_fused_results.json`.
 
+## Install and checkpoints
+
+The repository is a single-module package (`w4a16_triton`, version 0.3.0):
+
+```bash
+pip install git+https://github.com/SCDO-MEL/triton-w4a16-decode.git
+pip install "w4a16-triton[safetensors,transformers] @ git+https://github.com/SCDO-MEL/triton-w4a16-decode.git"   # optional extras
+```
+
+`torch` and `triton` are required. `safetensors` is used for checkpoint files when installed (otherwise `torch.save`), and `transformers` is needed for `build_model_skeleton` and the model helpers. On the test machine, both `pip install -e .` and installing the built wheel `w4a16_triton-0.3.0-py3-none-any.whl` into clean virtual environments succeeded, and `import w4a16_triton` worked from each.
+
+Calibrate and quantize once, then save the packed weights and reload them later without repeating calibration:
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+import w4a16_triton as W
+
+name = "Qwen/Qwen2.5-0.5B-Instruct"
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float16)
+calib_ids = tok("some calibration text", return_tensors="pt").input_ids
+model, report = W.quantize_model_w4a16_awq(model, calib_ids, group_size=64, skip_modules=("lm_head",))
+W.save_w4a16_checkpoint(model, "qwen05b-awq-g64", meta={"base_model": name})
+
+# Later: build an empty model on the meta device and load the packed checkpoint straight onto the GPU.
+fresh = W.build_model_skeleton(name)
+fresh = W.load_w4a16_checkpoint(fresh, "qwen05b-awq-g64", device="cuda")
+```
+
+A checkpoint directory holds `w4a16_config.json` (group size, dtype, each quantized layer, tied tensors, optional metadata) and `w4a16_weights.safetensors`. Tied weights such as `lm_head` and the embedding are stored once and re-tied on load. `load_w4a16_checkpoint` also accepts the original fp16 model instead of a meta skeleton; it replaces each recorded `nn.Linear` with a `W4A16Linear` and releases that layer's dense weight as it goes.
+
+Round trip on RTX 4060, `python test_checkpoint.py` (`test_checkpoint_results.json`):
+
+| model | checkpoint | skeleton | disk MB | reload s | tensors bit-exact | prefill logit max diff | graph breaks | fullgraph compile |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| Qwen2.5-0.5B-Instruct | AWQ g=128 | meta | 441.7 | 1.66 | 797/797 | 0.0 | 0 | ok |
+| Qwen2.5-0.5B-Instruct | AWQ g=64 | CPU fp16 | 452.4 | 1.87 | 797/797 | 0.0 | 0 | ok |
+| Qwen2.5-0.5B-Instruct | RTN g=128 | meta | 441.2 | 1.11 | 629/629 | 0.0 | 0 | ok |
+| Qwen2.5-1.5B-Instruct | AWQ g=64 | meta | 1149.4 | 2.12 | 929/929 | 0.0 | 0 | ok |
+
+Reload time is skeleton construction plus loading. For 1.5B the checkpoint was saved in 1.24 s, the reloaded model reproduced the reference perplexity exactly (21.414), the tied `lm_head` stayed tied, and no tensor was left on the meta device. The 1.5B logit comparison was done on CPU because two full-vocabulary logit tensors did not fit in GPU memory next to the weights. The 0.5B fused-kernel regression (`check_fused.py`) still passed 64/64 correctness cases and all `torch.library.opcheck` checks.
+
+## Qwen2.5-1.5B-Instruct
+
+`python bench_qwen1p5b.py --step ...` (`bench_qwen1p5b_results.json`), RTX 4060, fp16, `lm_head` left in fp16, 196 linear layers replaced. Same 1,149-token calibration text and 644-token evaluation sample as the 0.5B runs; they share no sentence and no word 8-gram.
+
+The fp16 weights are 2,944 MB, more than the 2,425 MB of GPU memory that was free while the GPU was shared with another process. The fp16 reference perplexity was therefore measured on CPU, and each quantized model was quantized on CPU before only the compact model was moved to the GPU. There is no fp16 GPU speed or peak-memory row for this model.
+
+| variant | weight MB | peak inference MB | tok/s B=1 | tok/s B=4 | tok/s B=8 | out-of-sample PPL |
+|---|---:|---:|---:|---:|---:|---:|
+| fp16 (CPU reference) | 2944.4 | n/a | n/a | n/a | n/a | 19.48 |
+| W4A16 RTN, g=128 | 1109.2 | 1292.0 | 20.62 | 76.24 | 144.98 | 22.39 |
+| W4A16 AWQ fused, g=128 | 1110.2 | 1293.0 | 20.31 | 75.08 | 141.47 | 21.98 |
+| W4A16 AWQ fused, g=128, compile fullgraph | 1110.2 | 1317.8 | 35.36 | 122.31 | 229.76 | 21.97 |
+| W4A16 AWQ fused, g=64 | 1149.2 | 1332.0 | 20.33 | 75.45 | 143.90 | 21.41 |
+| W4A16 AWQ fused, g=64, compile fullgraph | 1149.2 | 1356.9 | 35.69 | 122.98 | 229.40 | 21.43 |
+
+The quantized models use about 1.11-1.15 GB of weights and 1.29-1.36 GB peak inference memory, so they fit where fp16 did not. AWQ lowers out-of-sample perplexity from 22.39 (RTN) to 21.98 at group size 128 and to 21.41 at group size 64, which is 1.94 above the fp16 CPU reference instead of 2.91 for RTN. Eager AWQ decode is within about 2.5% of RTN. Whole-model `torch.compile(fullgraph=True)` succeeded for both AWQ models with 0 graph breaks and raised decode throughput by about 1.6-1.7x. Each variant ran as a separate process, so speed differences of a few percent between eager rows are within run-to-run variation. The g=64 compile step took about 630 s of wall time end to end, mostly CPU-side compilation and warm-up on this 8-core machine; the g=128 compile step took about 400 s.
+
 ## Limitations
 
 - One GPU and one PyTorch/Triton version were tested. M=1 launch configs are hand-picked for the listed shapes; other shapes use the `4096×14336` choice.

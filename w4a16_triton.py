@@ -24,6 +24,8 @@ Model integration:
   quantize_model_w4a16          layer-by-layer conversion of a model
   quantize_int4_awq             activation-aware per-channel scaling + INT4
   quantize_model_w4a16_awq      calibrate, then replace linears with AWQ W4A16Linear
+  save_w4a16_checkpoint         save packed weights + manifest (calibrate once)
+  load_w4a16_checkpoint         rebuild W4A16Linear modules and load packed weights
 """
 from __future__ import annotations
 
@@ -916,3 +918,239 @@ def quantize_model_w4a16_awq(model: nn.Module, calib_input_ids: torch.Tensor, gr
         calib_rows={k: int(v.shape[0]) for k, v in captured.items()},
     )
     return model, report
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint save / load
+# ---------------------------------------------------------------------------
+import json
+import os
+import time
+
+CHECKPOINT_VERSION = 1
+CHECKPOINT_CONFIG_NAME = "w4a16_config.json"
+
+
+def _named_tensors_with_aliases(model: nn.Module):
+    """Yield (name, tensor, kind) for every parameter and buffer, keeping tied names.
+
+    kind is "parameter" or "buffer". Tied tensors (for example a tied lm_head and
+    embedding) appear once per name so the alias can be recorded.
+    """
+    for name, p in model.named_parameters(remove_duplicate=False):
+        yield name, p, "parameter"
+    for name, b in model.named_buffers(remove_duplicate=False):
+        if b is not None:
+            yield name, b, "buffer"
+
+
+def _storage_key(t: torch.Tensor):
+    try:
+        ptr = t.untyped_storage().data_ptr()
+    except Exception:  # pragma: no cover
+        ptr = t.data_ptr()
+    return (str(t.device), ptr, t.storage_offset() if hasattr(t, "storage_offset") else 0,
+            tuple(t.shape), str(t.dtype))
+
+
+def _resolve_parent(model: nn.Module, full: str):
+    if "." not in full:
+        return model, full
+    parent_name, child = full.rsplit(".", 1)
+    return model.get_submodule(parent_name), child
+
+
+def _dtype_name(dtype) -> str:
+    return str(dtype).replace("torch.", "")
+
+
+def save_w4a16_checkpoint(model: nn.Module, path: str, meta: dict | None = None) -> dict:
+    """Save a quantized model so it can be reloaded without re-quantizing or re-calibrating.
+
+    path is a directory. It receives w4a16_config.json (manifest) and either
+    w4a16_weights.safetensors (when safetensors is installed) or w4a16_weights.pt
+    (torch.save, loadable with weights_only=True).
+
+    The manifest records the checkpoint version, group size, dtype, every
+    W4A16Linear module (name, shapes, bias, group size, input_scale presence),
+    and tied tensors. Tied tensors are stored once. Tensors are saved on CPU.
+    Returns the manifest dict, with "path", "weights_file" and "bytes" added.
+    """
+    os.makedirs(path, exist_ok=True)
+    quant = {}
+    for name, mod in model.named_modules():
+        if isinstance(mod, W4A16Linear):
+            quant[name] = dict(
+                in_features=int(mod.in_features),
+                out_features=int(mod.out_features),
+                group_size=int(mod.group_size),
+                bias=mod.bias is not None,
+                has_input_scale=mod.input_scale is not None,
+                dtype=_dtype_name(mod.scales.dtype),
+                prefill_threshold=int(mod.prefill_threshold),
+            )
+    if not quant:
+        raise ValueError("model has no W4A16Linear modules; quantize it before saving")
+
+    tensors, aliases, kinds = {}, {}, {}
+    first_by_storage = {}
+    for name, t, kind in _named_tensors_with_aliases(model):
+        key = _storage_key(t)
+        if key in first_by_storage and t.numel() > 0:
+            aliases[name] = first_by_storage[key]
+            kinds[name] = kind
+            continue
+        first_by_storage[key] = name
+        tensors[name] = t.detach().to("cpu").contiguous().clone()
+        kinds[name] = kind
+
+    group_sizes = sorted({q["group_size"] for q in quant.values()})
+    dtypes = sorted({q["dtype"] for q in quant.values()})
+    manifest = dict(
+        format="w4a16_triton",
+        version=CHECKPOINT_VERSION,
+        group_size=group_sizes[0] if len(group_sizes) == 1 else group_sizes,
+        dtype=dtypes[0] if len(dtypes) == 1 else dtypes,
+        has_input_scale=any(q["has_input_scale"] for q in quant.values()),
+        quantized_modules=quant,
+        tensor_kinds=kinds,
+        tied_tensors=aliases,
+        model_class=type(model).__name__,
+    )
+    cfg = getattr(model, "config", None)
+    if cfg is not None and hasattr(cfg, "to_dict"):
+        try:
+            manifest["model_config"] = cfg.to_dict()
+        except Exception:  # pragma: no cover
+            pass
+    if meta:
+        manifest["meta"] = dict(meta)
+
+    weights_file = None
+    try:
+        from safetensors.torch import save_file
+        weights_file = "w4a16_weights.safetensors"
+        save_file(tensors, os.path.join(path, weights_file), metadata={"format": "w4a16_triton"})
+    except ImportError:
+        weights_file = "w4a16_weights.pt"
+        torch.save(tensors, os.path.join(path, weights_file))
+    manifest["weights_file"] = weights_file
+    with open(os.path.join(path, CHECKPOINT_CONFIG_NAME), "w") as f:
+        json.dump(manifest, f, indent=1)
+    total = sum(os.path.getsize(os.path.join(path, fn)) for fn in os.listdir(path)
+                if fn in (weights_file, CHECKPOINT_CONFIG_NAME))
+    out = dict(manifest)
+    out.update(path=os.path.abspath(path), bytes=total,
+               weights_bytes=os.path.getsize(os.path.join(path, weights_file)))
+    return out
+
+
+def _read_checkpoint(path: str, device):
+    with open(os.path.join(path, CHECKPOINT_CONFIG_NAME)) as f:
+        manifest = json.load(f)
+    if manifest.get("format") != "w4a16_triton":
+        raise ValueError(f"{path} is not a w4a16_triton checkpoint")
+    if int(manifest.get("version", 0)) > CHECKPOINT_VERSION:
+        raise ValueError(f"checkpoint version {manifest.get('version')} is newer than supported {CHECKPOINT_VERSION}")
+    wf = manifest.get("weights_file", "w4a16_weights.safetensors")
+    fp = os.path.join(path, wf)
+    dev = "cpu" if device is None else str(device)
+    if wf.endswith(".safetensors"):
+        from safetensors.torch import load_file
+        tensors = load_file(fp, device=dev)
+    else:
+        tensors = torch.load(fp, map_location=dev, weights_only=True)
+    return manifest, tensors
+
+
+def _assign_tensor(model: nn.Module, name: str, tensor: torch.Tensor, kind: str | None):
+    parent, leaf = _resolve_parent(model, name)
+    if kind == "buffer" or (kind is None and leaf in parent._buffers):
+        parent._buffers[leaf] = tensor
+    elif kind == "parameter" or leaf in parent._parameters:
+        old = parent._parameters.get(leaf)
+        requires_grad = bool(old.requires_grad) if isinstance(old, nn.Parameter) else False
+        parent._parameters[leaf] = nn.Parameter(tensor, requires_grad=requires_grad)
+    elif leaf in parent._buffers:
+        parent._buffers[leaf] = tensor
+    else:
+        raise KeyError(f"checkpoint tensor {name} has no matching parameter or buffer in the model")
+
+
+def load_w4a16_checkpoint(model: nn.Module, path: str, device=None) -> nn.Module:
+    """Load a checkpoint written by save_w4a16_checkpoint into a model with the same architecture.
+
+    model may be the original fp16 model (for example loaded on CPU) or a model
+    already converted to W4A16Linear. Each recorded nn.Linear is replaced by a
+    W4A16Linear with the recorded group size, bias and input_scale presence, and
+    the dense fp16 weight of that layer is released immediately. Packed qweight,
+    scales, zeros, input_scale, bias and all non-quantized tensors (embeddings,
+    norms, lm_head) are read straight onto device (CPU when device is None).
+    Tied tensors are re-tied. Returns model.
+    """
+    manifest, tensors = _read_checkpoint(path, device)
+    target = torch.device("cpu") if device is None else torch.device(device)
+
+    for full, spec in manifest["quantized_modules"].items():
+        parent, child = _resolve_parent(model, full)
+        old = getattr(parent, child)
+        dtype = getattr(torch, spec["dtype"])
+        if isinstance(old, W4A16Linear):
+            if (old.in_features, old.out_features, old.group_size) != (spec["in_features"], spec["out_features"], spec["group_size"]):
+                raise ValueError(f"{full}: checkpoint shape/group size does not match the existing W4A16Linear")
+            mod = old
+            if spec["has_input_scale"] and mod.input_scale is None:
+                mod.register_buffer("input_scale", torch.empty(spec["in_features"], dtype=dtype, device=target))
+        elif isinstance(old, nn.Linear):
+            if (old.in_features, old.out_features) != (spec["in_features"], spec["out_features"]):
+                raise ValueError(f"{full}: checkpoint expects Linear {spec['in_features']}->{spec['out_features']}, "
+                                 f"model has {old.in_features}->{old.out_features}")
+            mod = W4A16Linear(spec["in_features"], spec["out_features"], bias=spec["bias"],
+                              group_size=spec["group_size"], dtype=dtype, device=target,
+                              prefill_threshold=spec.get("prefill_threshold", PREFILL_M_THRESHOLD),
+                              input_scale=(torch.empty(spec["in_features"], dtype=dtype, device=target)
+                                           if spec["has_input_scale"] else None))
+            setattr(parent, child, mod)
+        else:
+            raise TypeError(f"{full}: expected nn.Linear or W4A16Linear, found {type(old).__name__}")
+        del old
+
+    kinds = manifest.get("tensor_kinds", {})
+    loaded = {}
+    for name, t in tensors.items():
+        t = t.to(target)
+        _assign_tensor(model, name, t, kinds.get(name))
+        loaded[name] = t
+    for alias, primary in manifest.get("tied_tensors", {}).items():
+        if primary not in loaded:
+            raise KeyError(f"tied tensor {alias} refers to missing {primary}")
+        _assign_tensor(model, alias, loaded[primary], kinds.get(alias))
+
+    # Anything still on meta or on another device (for example buffers that were
+    # not part of the checkpoint) is left alone; move remaining real tensors.
+    for name, t, kind in list(_named_tensors_with_aliases(model)):
+        if not t.is_meta and t.device != target:
+            _assign_tensor(model, name, t.to(target), kind)
+    model.eval()
+    return model
+
+
+def build_model_skeleton(model_name_or_config, dtype=torch.float16):
+    """Create a causal LM on the meta device (no weight allocation, no download of weights).
+
+    Use with load_w4a16_checkpoint to reload a quantized checkpoint without ever
+    materializing the dense fp16 weights. Non-persistent buffers are real; any
+    persistent buffer missing from the checkpoint is re-initialized afterwards by
+    load_w4a16_checkpoint only if it was saved, so prefer a CPU fp16 model when
+    the architecture computes persistent buffers at construction.
+    """
+    from transformers import AutoConfig, AutoModelForCausalLM
+    cfg = model_name_or_config
+    if isinstance(cfg, str):
+        cfg = AutoConfig.from_pretrained(cfg)
+    with torch.device("meta"):
+        try:
+            model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
+        except TypeError:
+            model = AutoModelForCausalLM.from_config(cfg, torch_dtype=dtype)
+    return model

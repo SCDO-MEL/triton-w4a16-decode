@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "w4a16-triton"
+version = "0.3.0"
+description = "Fused W4A16 (INT4 weight, FP16/BF16 activation) Triton decode kernels with AWQ scaling, a torch.compile-friendly drop-in nn.Linear, and checkpoint save/load"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Ying Zhang (SCDO Laboratory)" }]
+keywords = ["triton", "quantization", "int4", "w4a16", "awq", "llm", "inference"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["torch>=2.4", "triton>=3.0"]
+
+[project.optional-dependencies]
+safetensors = ["safetensors>=0.4"]
+transformers = ["transformers>=4.40"]
+
+[project.urls]
+Homepage = "https://github.com/SCDO-MEL/triton-w4a16-decode"
+Repository = "https://github.com/SCDO-MEL/triton-w4a16-decode"
+
+[tool.setuptools]
+py-modules = ["w4a16_triton"]
