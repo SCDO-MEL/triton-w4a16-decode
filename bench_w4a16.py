@@ -190,7 +190,7 @@ def llama_stack(benches):
         fp16_bytes += n * b["stored_MB"]["fp16_weights_MB"]
         per.append(dict(proj=name, K=K, N=N, count=n, ms={m: b["ms"].get(m) for m in methods}))
     return dict(model="Llama-3-8B", M=1, layers=32, n_linears=7 * 32,
-                method="sum of per-projection median latencies; the full fp16 projection stack does not fit on the 8 GB RTX 4060, and the W4 stack does not fit in free VRAM while the GPU is shared with another workload",
+                method="sum of per-projection median latencies; the full fp16 projection stack does not fit on the 8 GB RTX 4060,",
                 ms=total, tok_s={m: 1000.0 / v for m, v in total.items() if v > 0},
                 w4_weight_GB=w4_bytes / 1000, fp16_weight_GB=fp16_bytes / 1000, per_proj=per,
                 speedup_vs_eager=total["eager_w4a16"] / total["triton_w4a16"],
