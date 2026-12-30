@@ -4,6 +4,46 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v0.7.0: High-Accuracy Asymmetric / Groupwise `Int8StaticCache` & OpenAI-Compatible `w4a16-serve`
+
+v0.7.0 upgrades `Int8StaticCache` with **asymmetric affine INT8** (`kv_quant_mode="asymmetric"`, default) and optional **head-dim groupwise quantization** (`kv_group_size=16`/`32`) backed by bit-exact fused Triton dequant kernels (`max_diff = 0.0`), and ships a zero-extra-dependency OpenAI-compatible local streaming server (`w4a16-serve`).
+
+### One-Liner Local Server (`w4a16-serve`)
+
+```bash
+w4a16-serve --model Qwen/Qwen2.5-0.5B-Instruct --group-size 128 --kv-cache-dtype int8 --kv-quant-mode asymmetric --port 8000
+```
+
+Query `/health`, `/v1/models`, or stream `/v1/chat/completions` with `curl` or any OpenAI SDK:
+
+```bash
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen2.5-0.5B-Instruct",
+    "messages": [{"role": "user", "content": "What is INT4 weight quantization for LLMs?"}],
+    "max_tokens": 64,
+    "temperature": 0.0,
+    "stream": true
+  }'
+```
+
+### Verified RTX 4060 Results (`Qwen/Qwen2.5-0.5B-Instruct`, `w4a16 g=128`, `bench_v070_kv_server.json`)
+
+- **Triton KV dequant kernels**: `max_diff = 0.0` vs FP32 reference across `D=64/128`, `g=None/32`, symmetric & asymmetric.
+- **Live HTTP + SSE server (`w4a16-serve`, `127.0.0.1`)**: `/health` and `/v1/models` return `200 OK`; `/v1/chat/completions` (`stream: true`) streams 33 OpenAI SSE chunks + `data: [DONE]` at **52.7 ms HTTP TTFT** and **46.7 tok/s** (37 prompt / 31 completion tokens), byte-for-byte identical to `stream: false`.
+- **KV cache accuracy & throughput** (224-token PPL after 32-token prefill; speed/VRAM at `L=2048, P=256`):
+
+| KV Mode | 224-tok PPL (vs fp16) | Teacher-Forced Top-1 | KV VRAM @ B=8, L=2048 | Peak VRAM @ B=8 | Decode @ B=1 / B=4 / B=8 (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `fp16` | 34.23 (+0.00) | 100.0% (224/224) | 192.0 MB | 857.7 MB | 65.8 / 239.8 / 476.0 |
+| `int8-sym` (v0.6.0) | 34.86 (+0.63) | 89.7% (201/224) | 99.0 MB (-48.4%) | 773.6 MB | 59.9 / 198.3 / 355.4 |
+| `int8-asym` (default) | **34.01 (-0.22)** | 85.7% (192/224) | 102.0 MB (-46.9%) | 792.9 MB | 57.4 / 192.2 / 346.0 |
+| `int8-sym-g16` | **34.17 (-0.06)** | **92.9% (208/224)** | 108.0 MB (-43.8%) | 790.7 MB | 54.4 / 147.6 / 219.8 |
+| `int8-asym-g32` | 35.12 (+0.89) | 87.5% (196/224) | 108.0 MB (-43.8%) | 807.0 MB | 55.8 / 172.9 / 289.0 |
+
+*Tip:* Use `kv_quant_mode="asymmetric"` for lowest PPL and ~47% KV savings at near-`int8-sym` speed (`346 tok/s` @ B=8), or `kv_quant_mode="symmetric", kv_group_size=16` for highest top-1 token fidelity (`92.9%`) on models with per-channel key outliers.
+
 ## Summary of the current release: v0.5.0
 
 v0.5.0 adds `CUDAGraphDecoder` (drop-in `transformers.StaticCache` + `torch.cuda.CUDAGraph` single-token decode runner) and a single-pass fused Triton `fast_dequant` kernel for eager prefill (~6x-10x faster dequant, bit-exact `max_diff = 0.0`). Both work directly on eager `W4A16Linear` models with ~0.24-0.26 s capture time and zero `torch.compile` startup wait.
@@ -14,7 +54,7 @@ v0.5.0 adds `CUDAGraphDecoder` (drop-in `transformers.StaticCache` + `torch.cuda
 
 ## v0.6.0: Streaming / Sampling CUDAGraphDecoder, logits_to_keep=1 Prefill & Int8StaticCache
 
-0.6.0 extends CUDAGraphDecoder with a production streaming/sampling API, cuts long-prompt prefill peak VRAM via logits_to_keep=1, and adds a CUDA-Graph-compatible Int8StaticCache (kv_cache_dtype=int8) that halves KV-cache memory at long context.
+v0.6.0 extends CUDAGraphDecoder with a production streaming/sampling API, cuts long-prompt prefill peak VRAM via logits_to_keep=1, and adds a CUDA-Graph-compatible Int8StaticCache (kv_cache_dtype=int8) that halves KV-cache memory at long context.
 
 `python
 import torch
@@ -33,13 +73,13 @@ with CUDAGraphDecoder(model, batch_size=1, max_cache_len=2048, kv_cache_dtype=in
         print(tokenizer.decode([token_id]), end=", flush=True)
 `
 
-### Verified RTX 4060 Results (Qwen/Qwen2.5-0.5B-Instruct, w4a16 g=128, ench_v060_kv_stream.json)
+### Verified RTX 4060 Results (Qwen/Qwen2.5-0.5B-Instruct, w4a16 g=128, `bench_v060_kv_stream.json`)
 
-- **Streaming & sampling regression**: 1_greedy_exact, 1_stream_exact, 1_sampling_reproducible, 1_sampling_diverse, 1/4 eos_token_id early-stop, int8_stream_exact, and int8_sampling_passed all passed.
-- **Prefill logits_to_keep=1**: reduced B=4, L=2048, P=512 peak VRAM from 1,819.6 MB to **727.9 MB** (p16) / **689.5 MB** (int8), unlocking B=8, L=2048 and B=4, L=4096 within ~2.4 GB free VRAM.
+- **Streaming & sampling regression**: `b1_greedy_exact, `b1_stream_exact, `b1_sampling_reproducible, `b1_sampling_diverse, `b1`/`b4` eos_token_id early-stop, int8_stream_exact, and int8_sampling_passed all passed.
+- **Prefill logits_to_keep=1**: reduced B=4, L=2048, P=512 peak VRAM from 1,819.6 MB to **727.9 MB** (`fp16`) / **689.5 MB** (int8), unlocking B=8, L=2048 and B=4, L=4096 within ~2.4 GB free VRAM.
 - **Int8StaticCache (dequant max_diff = 0.0)**: cuts KV-cache buffers by **48.4%** (192.0 -> 99.0 MB at B=8, L=2048 and B=4, L=4096), with 128-token PPL 28.99 -> 30.23 (+1.24) and teacher-forced top-1 match 87.5%-90.6% (trading ~10-25% decode throughput for lower VRAM on memory-bound long-context batches):
 
-| Config (B, max_cache_len, prompt_len) | p16 KV (MB) | int8 KV (MB) | p16 Peak (MB) | int8 Peak (MB) | p16 Decode (tok/s) | int8 Decode (tok/s) | Teacher-Forced Top-1 |
+| Config (B, max_cache_len, prompt_len) | `fp16` KV (MB) | int8 KV (MB) | `fp16` Peak (MB) | int8 Peak (MB) | `fp16` Decode (tok/s) | int8 Decode (tok/s) | Teacher-Forced Top-1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | B=1, L=256, P=32 | 3.0 | 1.55 (-48.3%) | 519.2 | 525.9 | 101.0 | 88.4 | 90.6% |
 | B=4, L=256, P=32 | 12.0 | 6.19 (-48.4%) | 549.0 | 551.3 | 351.8 | 303.0 | 90.6% |

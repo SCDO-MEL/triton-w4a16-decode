@@ -1360,7 +1360,7 @@ def build_model_skeleton(model_name_or_config, dtype=torch.float16):
     return model
 
 # ---------------------------------------------------------------------------
-# CUDA-Graph-compatible INT8 StaticCache (per-token / per-head symmetric INT8)
+# CUDA-Graph-compatible INT8 StaticCache (symmetric & asymmetric / groupwise)
 # ---------------------------------------------------------------------------
 import time as _time
 from collections.abc import Iterator, Sequence
@@ -1369,7 +1369,7 @@ if _HAS_TRITON:
     @triton.jit
     def _dequant_kv_int8_kernel(
         q_ptr, s_ptr, out_ptr,
-        D,
+        GD,
         stride_qn, stride_qd,
         stride_sn,
         stride_on, stride_od,
@@ -1377,30 +1377,92 @@ if _HAS_TRITON:
     ):
         pid = tl.program_id(0)
         offs_d = tl.arange(0, BLOCK_D)
-        mask = offs_d < D
+        mask = offs_d < GD
         q = tl.load(q_ptr + pid * stride_qn + offs_d * stride_qd, mask=mask, other=0).to(tl.float32)
         s = tl.load(s_ptr + pid * stride_sn).to(tl.float32)
         tl.store(out_ptr + pid * stride_on + offs_d * stride_od, q * s, mask=mask)
 
+    @triton.jit
+    def _dequant_kv_uint8_asym_kernel(
+        q_ptr, s_ptr, z_ptr, out_ptr,
+        GD,
+        stride_qn, stride_qd,
+        stride_sn,
+        stride_zn,
+        stride_on, stride_od,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask = offs_d < GD
+        q = tl.load(q_ptr + pid * stride_qn + offs_d * stride_qd, mask=mask, other=0).to(tl.float32)
+        s = tl.load(s_ptr + pid * stride_sn).to(tl.float32)
+        z = tl.load(z_ptr + pid * stride_zn).to(tl.float32)
+        tl.store(out_ptr + pid * stride_on + offs_d * stride_od, q * s + z, mask=mask)
+
 
 def _dequant_kv_int8(q_int8: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    """Dequantize [B, H, T, D] int8 KV tensor with [B, H, T, 1] scales -> [B, H, T, D] float."""
+    """Dequantize [B, H, T, D] int8 KV tensor with [B, H, T, G] scales -> [B, H, T, D] float."""
+    B, H, T, D = q_int8.shape
+    G = scales.shape[-1]
+    GD = D // G
     if _HAS_TRITON and q_int8.is_cuda and q_int8.is_contiguous() and scales.is_contiguous():
-        B, H, T, D = q_int8.shape
-        N = B * H * T
+        N = B * H * T * G
         out = torch.empty((B, H, T, D), dtype=scales.dtype, device=q_int8.device)
-        BLOCK_D = triton.next_power_of_2(D)
+        BLOCK_D = triton.next_power_of_2(GD)
         _dequant_kv_int8_kernel[(N,)](
             q_int8, scales, out,
-            D,
-            D, 1,
+            GD,
+            GD, 1,
             1,
-            D, 1,
+            GD, 1,
             BLOCK_D=BLOCK_D,
             num_warps=2 if BLOCK_D <= 64 else 4,
         )
         return out
-    return q_int8.to(scales.dtype) * scales
+    if G == 1:
+        return (q_int8.float() * scales.float()).to(scales.dtype)
+    return (
+        q_int8.view(B, H, T, G, GD).float() * scales.unsqueeze(-1).float()
+    ).to(scales.dtype).view(B, H, T, D)
+
+
+def _dequant_kv_uint8_asym(
+    q_uint8: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+) -> torch.Tensor:
+    """Dequantize [B, H, T, D] uint8 KV tensor with [B, H, T, G] scales & zeros -> [B, H, T, D] float."""
+    B, H, T, D = q_uint8.shape
+    G = scales.shape[-1]
+    GD = D // G
+    if (
+        _HAS_TRITON
+        and q_uint8.is_cuda
+        and q_uint8.is_contiguous()
+        and scales.is_contiguous()
+        and zeros.is_contiguous()
+    ):
+        N = B * H * T * G
+        out = torch.empty((B, H, T, D), dtype=scales.dtype, device=q_uint8.device)
+        BLOCK_D = triton.next_power_of_2(GD)
+        _dequant_kv_uint8_asym_kernel[(N,)](
+            q_uint8, scales, zeros, out,
+            GD,
+            GD, 1,
+            1,
+            1,
+            GD, 1,
+            BLOCK_D=BLOCK_D,
+            num_warps=2 if BLOCK_D <= 64 else 4,
+        )
+        return out
+    if G == 1:
+        return (q_uint8.float() * scales.float() + zeros.float()).to(scales.dtype)
+    return (
+        q_uint8.view(B, H, T, G, GD).float() * scales.unsqueeze(-1).float()
+        + zeros.unsqueeze(-1).float()
+    ).to(scales.dtype).view(B, H, T, D)
 
 
 try:
@@ -1451,23 +1513,35 @@ def _is_dynamo_compiling() -> bool:
 
 
 class Int8StaticLayer(_HFCacheLayerMixinBase):
-    """Fixed-shape INT8 static KV cache layer with per-token, per-head symmetric scales.
+    """Fixed-shape INT8 static KV cache layer (asymmetric affine or symmetric, optional head-dim grouping).
 
-    Preallocates static int8 key/value buffers and fp16/bf16 scales of shape
-    [B, num_kv_heads, max_cache_len, head_dim] and [B, num_kv_heads, max_cache_len, 1],
-    updated in-place via index_copy_ so torch.cuda.CUDAGraph capture works with
-    zero dynamic allocation.
+    Preallocates static 8-bit key/value buffers and fp16/bf16 scales (and zero-points
+    in asymmetric mode) of shape [B, num_kv_heads, max_cache_len, head_dim] and
+    [B, num_kv_heads, max_cache_len, num_groups], updated in-place via index_copy_
+    so torch.cuda.CUDAGraph capture works with zero dynamic allocation.
     """
 
     is_compileable = True
     is_croppable = True
     is_sliding = False
 
-    def __init__(self, max_cache_len: int, **kwargs):
+    def __init__(
+        self,
+        max_cache_len: int,
+        quant_mode: str = "asymmetric",
+        group_size: int | None = None,
+        **kwargs,
+    ):
         super().__init__()
         if int(max_cache_len) <= 0:
             raise ValueError(f"max_cache_len must be positive, got {max_cache_len}")
+        if quant_mode not in ("symmetric", "asymmetric"):
+            raise ValueError(f"quant_mode must be 'symmetric' or 'asymmetric', got {quant_mode!r}")
+        if group_size is not None and int(group_size) <= 0:
+            raise ValueError(f"group_size must be positive or None, got {group_size}")
         self.max_cache_len = int(max_cache_len)
+        self.quant_mode = quant_mode
+        self.group_size = int(group_size) if group_size is not None else None
         self.is_initialized = False
         self.cumulative_length = torch.tensor(0, dtype=torch.long)
         self.device = torch.device("cpu")
@@ -1476,6 +1550,10 @@ class Int8StaticLayer(_HFCacheLayerMixinBase):
         self.num_heads = 0
         self.k_head_dim = 0
         self.v_head_dim = 0
+        self.k_num_groups = 1
+        self.v_num_groups = 1
+        self.key_zeros = None
+        self.value_zeros = None
 
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
         self.device = key_states.device
@@ -1484,44 +1562,97 @@ class Int8StaticLayer(_HFCacheLayerMixinBase):
         self.k_head_dim = int(key_states.shape[-1])
         self.v_head_dim = int(value_states.shape[-1])
 
+        if self.group_size is None:
+            self.k_num_groups = 1
+            self.v_num_groups = 1
+        else:
+            if self.k_head_dim % self.group_size != 0 or self.v_head_dim % self.group_size != 0:
+                raise ValueError(
+                    f"group_size={self.group_size} must divide head_dims "
+                    f"({self.k_head_dim}, {self.v_head_dim})"
+                )
+            self.k_num_groups = self.k_head_dim // self.group_size
+            self.v_num_groups = self.v_head_dim // self.group_size
+
+        q_dtype = torch.uint8 if self.quant_mode == "asymmetric" else torch.int8
         self.keys_int8 = torch.zeros(
             (self.batch_size, self.num_heads, self.max_cache_len, self.k_head_dim),
-            dtype=torch.int8,
+            dtype=q_dtype,
             device=self.device,
         )
         self.values_int8 = torch.zeros(
             (self.batch_size, self.num_heads, self.max_cache_len, self.v_head_dim),
-            dtype=torch.int8,
+            dtype=q_dtype,
             device=self.device,
         )
         self.key_scales = torch.zeros(
-            (self.batch_size, self.num_heads, self.max_cache_len, 1),
+            (self.batch_size, self.num_heads, self.max_cache_len, self.k_num_groups),
             dtype=self.dtype,
             device=self.device,
         )
         self.value_scales = torch.zeros(
-            (self.batch_size, self.num_heads, self.max_cache_len, 1),
+            (self.batch_size, self.num_heads, self.max_cache_len, self.v_num_groups),
             dtype=self.dtype,
             device=self.device,
         )
+        if self.quant_mode == "asymmetric":
+            self.key_zeros = torch.zeros(
+                (self.batch_size, self.num_heads, self.max_cache_len, self.k_num_groups),
+                dtype=self.dtype,
+                device=self.device,
+            )
+            self.value_zeros = torch.zeros(
+                (self.batch_size, self.num_heads, self.max_cache_len, self.v_num_groups),
+                dtype=self.dtype,
+                device=self.device,
+            )
+        else:
+            self.key_zeros = None
+            self.value_zeros = None
+
         self.cumulative_length = self.cumulative_length.to(self.device)
         if not _is_dynamo_compiling() and hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "mark_static_address"):
             torch._dynamo.mark_static_address(self.keys_int8)
             torch._dynamo.mark_static_address(self.values_int8)
             torch._dynamo.mark_static_address(self.key_scales)
             torch._dynamo.mark_static_address(self.value_scales)
+            if self.key_zeros is not None:
+                torch._dynamo.mark_static_address(self.key_zeros)
+            if self.value_zeros is not None:
+                torch._dynamo.mark_static_address(self.value_zeros)
             torch._dynamo.mark_static_address(self.cumulative_length)
         self.is_initialized = True
 
-    def _quantize_kv(self, states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # Symmetric per-token, per-head INT8 quantization along head_dim.
-        # Clamp min to 1e-6 (representable as a nonzero fp16 subnormal) so all-zero
-        # rows never divide by zero when cast to fp16.
+    def _quantize_kv(
+        self, states: torch.Tensor, num_groups: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        B, H, T, D = states.shape
         x_f = states.float()
-        absmax = x_f.abs().amax(dim=-1, keepdim=True)
+        x_g = x_f.view(B, H, T, num_groups, D // num_groups) if num_groups > 1 else x_f.unsqueeze(-2)
+        if self.quant_mode == "asymmetric":
+            xmin = x_g.amin(dim=-1)
+            xmax = x_g.amax(dim=-1)
+            # Clamp min to 1e-6 (representable as a nonzero fp16 subnormal) so constant/zero
+            # rows never divide by zero when cast to fp16.
+            scale = ((xmax - xmin) / 255.0).clamp_min(1e-6).to(self.dtype)
+            zero = xmin.to(self.dtype)
+            q = (
+                torch.round((x_g - zero.float().unsqueeze(-1)) / scale.float().unsqueeze(-1))
+                .clamp_(0.0, 255.0)
+                .to(torch.uint8)
+                .view(B, H, T, D)
+            )
+            return q, scale, zero
+
+        absmax = x_g.abs().amax(dim=-1)
         scale = (absmax / 127.0).clamp_min(1e-6).to(self.dtype)
-        q = torch.round(x_f / scale.float()).clamp_(-127.0, 127.0).to(torch.int8)
-        return q, scale
+        q = (
+            torch.round(x_g / scale.float().unsqueeze(-1))
+            .clamp_(-127.0, 127.0)
+            .to(torch.int8)
+            .view(B, H, T, D)
+        )
+        return q, scale, None
 
     def update(
         self,
@@ -1555,13 +1686,20 @@ class Int8StaticLayer(_HFCacheLayerMixinBase):
             pos = torch.arange(kv_length, device=self.device, dtype=torch.long) + self.cumulative_length
             self.cumulative_length.add_(kv_length)
 
-        kq, ks = self._quantize_kv(key_states)
-        vq, vs = self._quantize_kv(value_states)
+        kq, ks, kz = self._quantize_kv(key_states, self.k_num_groups)
+        vq, vs, vz = self._quantize_kv(value_states, self.v_num_groups)
 
         self.keys_int8.index_copy_(2, pos, kq)
         self.key_scales.index_copy_(2, pos, ks)
         self.values_int8.index_copy_(2, pos, vq)
         self.value_scales.index_copy_(2, pos, vs)
+        if self.quant_mode == "asymmetric":
+            self.key_zeros.index_copy_(2, pos, kz)
+            self.value_zeros.index_copy_(2, pos, vz)
+            return (
+                _dequant_kv_uint8_asym(self.keys_int8, self.key_scales, self.key_zeros),
+                _dequant_kv_uint8_asym(self.values_int8, self.value_scales, self.value_zeros),
+            )
 
         return (
             _dequant_kv_int8(self.keys_int8, self.key_scales),
@@ -1574,6 +1712,10 @@ class Int8StaticLayer(_HFCacheLayerMixinBase):
             self.values_int8.zero_()
             self.key_scales.zero_()
             self.value_scales.zero_()
+            if self.key_zeros is not None:
+                self.key_zeros.zero_()
+            if self.value_zeros is not None:
+                self.value_zeros.zero_()
         self.cumulative_length.zero_()
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
@@ -1595,10 +1737,15 @@ class Int8StaticLayer(_HFCacheLayerMixinBase):
     def memory_bytes(self) -> int:
         if not self.is_initialized:
             return 0
-        return sum(
-            t.numel() * t.element_size()
-            for t in (self.keys_int8, self.values_int8, self.key_scales, self.value_scales)
+        tensors = (
+            self.keys_int8,
+            self.values_int8,
+            self.key_scales,
+            self.value_scales,
+            self.key_zeros,
+            self.value_zeros,
         )
+        return sum(t.numel() * t.element_size() for t in tensors if t is not None)
 
     def fp16_equivalent_bytes(self) -> int:
         if not self.is_initialized:
@@ -1609,9 +1756,10 @@ class Int8StaticLayer(_HFCacheLayerMixinBase):
 class Int8StaticCache(_HFCacheBase):
     """CUDA-Graph-compatible INT8 StaticCache for Hugging Face transformers CausalLMs.
 
-    Stores preallocated static INT8 K/V buffers with per-token, per-head fp16/bf16
-    scales across all transformer layers, reducing KV cache memory by ~48-49%
-    (head_dim=64/128) while remaining compatible with torch.cuda.CUDAGraph capture.
+    Supports asymmetric affine INT8 (default, uint8 + scale + zero_point) and
+    symmetric INT8 (int8 + scale), with optional head-dim grouping (group_size),
+    reducing KV cache memory by ~44-49% while remaining compatible with
+    torch.cuda.CUDAGraph capture.
     """
 
     def __init__(
@@ -1619,6 +1767,8 @@ class Int8StaticCache(_HFCacheBase):
         config=None,
         max_cache_len: int = 256,
         num_hidden_layers: int | None = None,
+        quant_mode: str = "asymmetric",
+        group_size: int | None = None,
         offloading: bool = False,
         offload_only_non_sliding: bool = True,
         **kwargs,
@@ -1628,13 +1778,22 @@ class Int8StaticCache(_HFCacheBase):
                 raise ValueError("Int8StaticCache requires either config or num_hidden_layers")
             text_cfg = config.get_text_config(decoder=True) if hasattr(config, "get_text_config") else config
             num_hidden_layers = int(text_cfg.num_hidden_layers)
-        layers = [Int8StaticLayer(max_cache_len=max_cache_len) for _ in range(int(num_hidden_layers))]
+        layers = [
+            Int8StaticLayer(
+                max_cache_len=max_cache_len,
+                quant_mode=quant_mode,
+                group_size=group_size,
+            )
+            for _ in range(int(num_hidden_layers))
+        ]
         super().__init__(
             layers=layers,
             offloading=offloading,
             offload_only_non_sliding=offload_only_non_sliding,
         )
         self.max_cache_len = int(max_cache_len)
+        self.quant_mode = quant_mode
+        self.group_size = int(group_size) if group_size is not None else None
 
     def memory_bytes(self) -> int:
         return sum(layer.memory_bytes() for layer in self.layers)
@@ -1649,7 +1808,16 @@ def _cache_memory_bytes(cache) -> int:
         return int(cache.memory_bytes())
     total = 0
     for layer in getattr(cache, "layers", []):
-        for attr in ("keys", "values", "keys_int8", "values_int8", "key_scales", "value_scales"):
+        for attr in (
+            "keys",
+            "values",
+            "keys_int8",
+            "values_int8",
+            "key_scales",
+            "value_scales",
+            "key_zeros",
+            "value_zeros",
+        ):
             t = getattr(layer, attr, None)
             if isinstance(t, torch.Tensor):
                 total += t.numel() * t.element_size()
@@ -1756,11 +1924,15 @@ class CUDAGraphDecoder:
         warmup_steps: int = 3,
         device: str | torch.device | None = None,
         kv_cache_dtype: str = "fp16",
+        kv_quant_mode: str = "asymmetric",
+        kv_group_size: int | None = None,
     ):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDAGraphDecoder requires a CUDA device")
         if kv_cache_dtype not in ("fp16", "int8"):
             raise ValueError(f"kv_cache_dtype must be 'fp16' or 'int8', got {kv_cache_dtype!r}")
+        if kv_quant_mode not in ("symmetric", "asymmetric"):
+            raise ValueError(f"kv_quant_mode must be 'symmetric' or 'asymmetric', got {kv_quant_mode!r}")
         has_w4a16 = any(isinstance(m, W4A16Linear) for m in model.modules())
         if (has_w4a16 or kv_cache_dtype == "int8") and torch.cuda.get_allocator_backend() == "cudaMallocAsync":
             raise RuntimeError(
@@ -1773,6 +1945,8 @@ class CUDAGraphDecoder:
         self.batch_size = int(batch_size)
         self.max_cache_len = int(max_cache_len)
         self.kv_cache_dtype = kv_cache_dtype
+        self.kv_quant_mode = kv_quant_mode
+        self.kv_group_size = int(kv_group_size) if kv_group_size is not None else None
         if device is None:
             try:
                 device = next(model.parameters()).device
@@ -1791,7 +1965,12 @@ class CUDAGraphDecoder:
         t0 = _time.perf_counter()
         with torch.inference_mode():
             if kv_cache_dtype == "int8":
-                self.cache = Int8StaticCache(config=model.config, max_cache_len=self.max_cache_len)
+                self.cache = Int8StaticCache(
+                    config=model.config,
+                    max_cache_len=self.max_cache_len,
+                    quant_mode=self.kv_quant_mode,
+                    group_size=self.kv_group_size,
+                )
             else:
                 from transformers import StaticCache
                 self.cache = StaticCache(config=model.config, max_cache_len=self.max_cache_len)

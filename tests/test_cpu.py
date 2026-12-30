@@ -354,3 +354,222 @@ def test_normalize_eos_token_ids():
     assert w4._normalize_eos_token_ids(2) == (2,)
     assert w4._normalize_eos_token_ids([2, 151645]) == (2, 151645)
     assert w4._normalize_eos_token_ids(torch.tensor([2, 3])) == (2, 3)
+
+
+# ---------------------------------------------------------------------------
+# v0.7.0: Asymmetric & groupwise Int8StaticCache + w4a16_serve HTTP/SSE (CPU)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("quant_mode", ["symmetric", "asymmetric"])
+@pytest.mark.parametrize("group_size", [None, 32, 16])
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_int8_static_cache_modes_and_groups(quant_mode, group_size, head_dim):
+    cache = w4.Int8StaticCache(
+        num_hidden_layers=2,
+        max_cache_len=16,
+        quant_mode=quant_mode,
+        group_size=group_size,
+    )
+    B, H = 2, 4
+    torch.manual_seed(123)
+    # Skewed distribution (positive offset) exercises asymmetric zero-point path.
+    k = torch.randn(B, H, 6, head_dim, dtype=torch.float16) * 0.5 + 3.0
+    v = torch.randn(B, H, 6, head_dim, dtype=torch.float16) * 0.5 - 2.0
+    k[0, 0, 1, :] = 0
+    v[1, 2, 3, :] = 0
+
+    pos = torch.arange(6, dtype=torch.long)
+    k_out, v_out = cache.update(k, v, layer_idx=0, cache_kwargs={"cache_position": pos})
+    assert k_out.shape == (B, H, 16, head_dim)
+    assert v_out.shape == (B, H, 16, head_dim)
+    assert torch.isfinite(k_out).all() and torch.isfinite(v_out).all()
+    assert k_out[0, 0, 1, :].abs().max().item() == 0.0
+    assert v_out[1, 2, 3, :].abs().max().item() == 0.0
+    assert k_out[:, :, 6:, :].abs().max().item() == 0.0
+
+    k_err = (k_out[:, :, :6, :].float() - k.float()).abs().max().item()
+    v_err = (v_out[:, :, :6, :].float() - v.float()).abs().max().item()
+    assert k_err < 0.06
+    assert v_err < 0.06
+
+    # Memory reduction vs FP16 is always substantial (~37-49%).
+    cache.update(k, v, layer_idx=1, cache_kwargs={"cache_position": pos})
+    assert cache.memory_bytes() < cache.fp16_equivalent_bytes() * 0.65
+
+    # Reset preserves static storage pointers and clears all buffers.
+    ptr_q = cache.layers[0].keys_int8.data_ptr()
+    cache.reset()
+    assert cache.layers[0].keys_int8.data_ptr() == ptr_q
+    assert cache.layers[0].keys_int8.sum().item() == 0
+    if quant_mode == "asymmetric":
+        assert cache.layers[0].key_zeros is not None
+        assert cache.layers[0].key_zeros.abs().sum().item() == 0
+    else:
+        assert cache.layers[0].key_zeros is None
+
+
+def test_int8_static_cache_asymmetric_beats_symmetric_on_skewed_tensor():
+    torch.manual_seed(0)
+    k = torch.rand(1, 2, 8, 64, dtype=torch.float16) * 2.0 + 10.0  # strictly in [10, 12]
+    v = k.clone()
+    pos = torch.arange(8, dtype=torch.long)
+
+    c_sym = w4.Int8StaticCache(num_hidden_layers=1, max_cache_len=16, quant_mode="symmetric")
+    c_asym = w4.Int8StaticCache(num_hidden_layers=1, max_cache_len=16, quant_mode="asymmetric")
+    ks, _ = c_sym.update(k, v, layer_idx=0, cache_kwargs={"cache_position": pos})
+    ka, _ = c_asym.update(k, v, layer_idx=0, cache_kwargs={"cache_position": pos})
+
+    err_sym = (ks[:, :, :8, :].float() - k.float()).abs().mean().item()
+    err_asym = (ka[:, :, :8, :].float() - k.float()).abs().mean().item()
+    assert err_asym < err_sym * 0.25
+
+
+def test_int8_static_cache_validation():
+    with pytest.raises(ValueError):
+        w4.Int8StaticLayer(max_cache_len=16, quant_mode="invalid")
+    with pytest.raises(ValueError):
+        w4.Int8StaticLayer(max_cache_len=16, group_size=0)
+    layer = w4.Int8StaticLayer(max_cache_len=16, group_size=24)
+    k = torch.zeros(1, 1, 2, 64, dtype=torch.float16)
+    with pytest.raises(ValueError):
+        layer.update(k, k)
+
+
+def test_w4a16_serve_helpers_and_http_sse():
+    import threading
+    import urllib.error
+    import urllib.request
+    import w4a16_serve as srv
+
+    # Request parsing & validation
+    req = srv.parse_chat_completion_request(
+        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16, "temperature": 0.0, "stream": True},
+        default_model="demo-model",
+    )
+    assert req["model"] == "demo-model"
+    assert req["max_tokens"] == 16 and req["temperature"] == 0.0 and req["stream"] is True
+
+    for bad in (
+        {},
+        {"messages": []},
+        {"messages": [{"role": "user"}]},
+        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 0},
+        {"messages": [{"role": "user", "content": "hi"}], "temperature": -1},
+        {"messages": [{"role": "user", "content": "hi"}], "top_p": 0.0},
+    ):
+        with pytest.raises(ValueError):
+            srv.parse_chat_completion_request(bad, default_model="demo-model")
+
+    # Prompt formatting fallback
+    prompt = srv.format_chat_prompt([{"role": "user", "content": "hello"}])
+    assert "user: hello" in prompt and prompt.endswith("assistant: ")
+
+    # SSE chunk formatting
+    frame = srv.format_sse_chunk(
+        completion_id="chatcmpl-1",
+        created=12345,
+        model="demo-model",
+        delta={"content": "world"},
+    )
+    assert frame.startswith("data: ") and frame.endswith("\n\n")
+    parsed_frame = json.loads(frame[6:])
+    assert parsed_frame["object"] == "chat.completion.chunk"
+    assert parsed_frame["choices"][0]["delta"]["content"] == "world"
+
+    # End-to-end HTTP + SSE test with a tiny CPU mock engine
+    class _MockTokenizer:
+        eos_token_id = 99
+        chat_template = None
+        vocab = {1: "Hello", 2: ", ", 3: "world", 4: "!"}
+
+        def __call__(self, text, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[10, 11, 12]], dtype=torch.long)}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "".join(self.vocab.get(i, "") for i in ids)
+
+    class _MockDecoder:
+        max_cache_len = 64
+        kv_cache_dtype = "int8"
+        kv_quant_mode = "asymmetric"
+        kv_group_size = None
+        device = torch.device("cpu")
+
+        def stream_generate(self, input_ids, max_new_tokens, **kwargs):
+            for tid in (1, 2, 3, 4, 99)[:max_new_tokens]:
+                yield torch.tensor([[tid]], dtype=torch.long)
+
+    engine = srv.W4A16ServerEngine(
+        decoder=_MockDecoder(),
+        tokenizer=_MockTokenizer(),
+        model_name="mock-qwen",
+        group_size=128,
+    )
+    server = srv.create_server(engine, host="127.0.0.1", port=0, quiet=True)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+            health = json.loads(r.read().decode("utf-8"))
+        assert health["status"] == "ok" and health["model"] == "mock-qwen"
+
+        with urllib.request.urlopen(f"{base}/v1/models", timeout=5) as r:
+            models = json.loads(r.read().decode("utf-8"))
+        assert models["data"][0]["id"] == "mock-qwen"
+
+        # Non-streaming completion
+        req_ns = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({
+                "messages": [{"role": "user", "content": "greet"}],
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "stream": False,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ns, timeout=5) as r:
+            ns = json.loads(r.read().decode("utf-8"))
+        assert ns["choices"][0]["message"]["content"] == "Hello, world!"
+        assert ns["choices"][0]["finish_reason"] == "stop"
+        assert ns["usage"] == {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+
+        # Streaming SSE completion
+        req_s = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({
+                "messages": [{"role": "user", "content": "greet"}],
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "stream": True,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        pieces = []
+        saw_done = False
+        with urllib.request.urlopen(req_s, timeout=5) as r:
+            assert "text/event-stream" in r.headers.get("Content-Type", "")
+            for raw in r:
+                line = raw.decode("utf-8").strip()
+                if not line.startswith("data: "):
+                    continue
+                if line == "data: [DONE]":
+                    saw_done = True
+                    break
+                ev = json.loads(line[6:])
+                c = ev["choices"][0]["delta"].get("content", "")
+                if c:
+                    pieces.append(c)
+        assert saw_done and "".join(pieces) == "Hello, world!"
+
+        # 404 on unknown route
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"{base}/v1/unknown", timeout=5)
+        assert exc_info.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=5)

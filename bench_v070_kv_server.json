@@ -1,0 +1,266 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "torch": "2.9.1+cu128",
+  "triton": "3.5.1",
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "weight_quant": "w4a16_g128",
+  "dequant_check": {
+    "asym_D64_gNone_max_diff": 0.0,
+    "sym_D64_gNone_max_diff": 0.0,
+    "asym_D64_g32_max_diff": 0.0,
+    "sym_D64_g32_max_diff": 0.0,
+    "asym_D128_gNone_max_diff": 0.0,
+    "sym_D128_gNone_max_diff": 0.0,
+    "asym_D128_g32_max_diff": 0.0,
+    "sym_D128_g32_max_diff": 0.0
+  },
+  "kv_accuracy": {
+    "fp16": {
+      "ppl_224": 34.2298,
+      "tf_top1_match": "224/224",
+      "tf_top1_pct": 100.0,
+      "greedy_match": "64/64",
+      "greedy_match_pct": 100.0,
+      "greedy_prefix_exact": 64,
+      "kv_mb_L512": 6.0
+    },
+    "int8-sym": {
+      "ppl_224": 34.8623,
+      "tf_top1_match": "201/224",
+      "tf_top1_pct": 89.73,
+      "greedy_match": "16/64",
+      "greedy_match_pct": 25.0,
+      "greedy_prefix_exact": 14,
+      "kv_mb_L512": 3.094
+    },
+    "int8-sym-g16": {
+      "ppl_224": 34.1661,
+      "tf_top1_match": "208/224",
+      "tf_top1_pct": 92.86,
+      "greedy_match": "16/64",
+      "greedy_match_pct": 25.0,
+      "greedy_prefix_exact": 16,
+      "kv_mb_L512": 3.375
+    },
+    "int8-asym": {
+      "ppl_224": 34.0119,
+      "tf_top1_match": "192/224",
+      "tf_top1_pct": 85.71,
+      "greedy_match": "6/64",
+      "greedy_match_pct": 9.38,
+      "greedy_prefix_exact": 3,
+      "kv_mb_L512": 3.188
+    },
+    "int8-asym-g32": {
+      "ppl_224": 35.1216,
+      "tf_top1_match": "196/224",
+      "tf_top1_pct": 87.5,
+      "greedy_match": "11/64",
+      "greedy_match_pct": 17.19,
+      "greedy_prefix_exact": 10,
+      "kv_mb_L512": 3.375
+    }
+  },
+  "kv_perf": [
+    {
+      "batch": 1,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "fp16",
+      "kv_mb": 24.0,
+      "peak_vram_mb": 545.7,
+      "decode_tok_s": 65.8,
+      "capture_s": 0.16
+    },
+    {
+      "batch": 1,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-sym",
+      "kv_mb": 12.38,
+      "peak_vram_mb": 542.5,
+      "decode_tok_s": 59.9,
+      "capture_s": 0.19
+    },
+    {
+      "batch": 1,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-sym-g16",
+      "kv_mb": 13.5,
+      "peak_vram_mb": 551.7,
+      "decode_tok_s": 54.4,
+      "capture_s": 0.19
+    },
+    {
+      "batch": 1,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-asym",
+      "kv_mb": 12.75,
+      "peak_vram_mb": 559.1,
+      "decode_tok_s": 57.4,
+      "capture_s": 0.2
+    },
+    {
+      "batch": 1,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-asym-g32",
+      "kv_mb": 13.5,
+      "peak_vram_mb": 568.0,
+      "decode_tok_s": 55.8,
+      "capture_s": 0.2
+    },
+    {
+      "batch": 4,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "fp16",
+      "kv_mb": 96.0,
+      "peak_vram_mb": 681.3,
+      "decode_tok_s": 239.8,
+      "capture_s": 0.18
+    },
+    {
+      "batch": 4,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-sym",
+      "kv_mb": 49.5,
+      "peak_vram_mb": 645.0,
+      "decode_tok_s": 198.3,
+      "capture_s": 0.19
+    },
+    {
+      "batch": 4,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-sym-g16",
+      "kv_mb": 54.0,
+      "peak_vram_mb": 657.7,
+      "decode_tok_s": 147.6,
+      "capture_s": 0.2
+    },
+    {
+      "batch": 4,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-asym",
+      "kv_mb": 51.0,
+      "peak_vram_mb": 662.8,
+      "decode_tok_s": 192.2,
+      "capture_s": 0.2
+    },
+    {
+      "batch": 4,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-asym-g32",
+      "kv_mb": 54.0,
+      "peak_vram_mb": 673.9,
+      "decode_tok_s": 172.9,
+      "capture_s": 0.2
+    },
+    {
+      "batch": 8,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "fp16",
+      "kv_mb": 192.0,
+      "peak_vram_mb": 857.7,
+      "decode_tok_s": 476.0,
+      "capture_s": 0.17
+    },
+    {
+      "batch": 8,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-sym",
+      "kv_mb": 99.0,
+      "peak_vram_mb": 773.6,
+      "decode_tok_s": 355.4,
+      "capture_s": 0.2
+    },
+    {
+      "batch": 8,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-sym-g16",
+      "kv_mb": 108.0,
+      "peak_vram_mb": 790.7,
+      "decode_tok_s": 219.8,
+      "capture_s": 0.2
+    },
+    {
+      "batch": 8,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-asym",
+      "kv_mb": 102.0,
+      "peak_vram_mb": 792.9,
+      "decode_tok_s": 346.0,
+      "capture_s": 0.2
+    },
+    {
+      "batch": 8,
+      "max_cache_len": 2048,
+      "prompt_len": 256,
+      "kv_mode": "int8-asym-g32",
+      "kv_mb": 108.0,
+      "peak_vram_mb": 807.0,
+      "decode_tok_s": 289.0,
+      "capture_s": 0.21
+    }
+  ],
+  "live_server": {
+    "health": {
+      "status": "ok",
+      "model": "Qwen/Qwen2.5-0.5B-Instruct",
+      "kv_cache_dtype": "int8",
+      "kv_quant_mode": "asymmetric",
+      "kv_group_size": null,
+      "group_size": 128,
+      "max_cache_len": 2048
+    },
+    "models": {
+      "object": "list",
+      "data": [
+        {
+          "id": "Qwen/Qwen2.5-0.5B-Instruct",
+          "object": "model",
+          "created": 1798626657,
+          "owned_by": "w4a16-triton"
+        }
+      ]
+    },
+    "non_stream": {
+      "wall_ms": 691.6,
+      "usage": {
+        "prompt_tokens": 37,
+        "completion_tokens": 31,
+        "total_tokens": 68
+      },
+      "timings": {
+        "ttft_ms": 71.28,
+        "total_ms": 681.93,
+        "tok_per_s": 45.46
+      },
+      "finish_reason": "stop",
+      "text": "INT4 weight quantization is a technique used in large language models to reduce the model's size and improve training efficiency by quantifying the model's weights."
+    },
+    "stream_sse": {
+      "chunks": 33,
+      "saw_done": true,
+      "matches_non_stream": true,
+      "http_ttft_ms": 52.74,
+      "http_total_ms": 663.42,
+      "http_tok_per_s": 46.7,
+      "usage": {
+        "prompt_tokens": 37,
+        "completion_tokens": 31,
+        "total_tokens": 68
+      }
+    }
+  }
+}

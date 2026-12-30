@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "w4a16-triton"
-version = "0.6.0"
-description = "Fused W4A16 (INT4 weight, FP16/BF16 activation) Triton decode kernels with AWQ scaling, a torch.compile-friendly drop-in nn.Linear, and checkpoint save/load"
+version = "0.7.0"
+description = "Fused W4A16 (INT4 weight, FP16/BF16 activation) Triton decode kernels with AWQ scaling, CUDA-Graph INT8 KV cache, and an OpenAI-compatible local streaming server"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -22,9 +22,12 @@ dependencies = ["torch>=2.4", "triton>=3.0"]
 safetensors = ["safetensors>=0.4"]
 transformers = ["transformers>=4.40"]
 
+[project.scripts]
+w4a16-serve = "w4a16_serve:main"
+
 [project.urls]
 Homepage = "https://github.com/SCDO-MEL/triton-w4a16-decode"
 Repository = "https://github.com/SCDO-MEL/triton-w4a16-decode"
 
 [tool.setuptools]
-py-modules = ["w4a16_triton"]
+py-modules = ["w4a16_triton", "w4a16_serve"]
