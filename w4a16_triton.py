@@ -1896,6 +1896,69 @@ def sample_next_token(
 # ---------------------------------------------------------------------------
 # StaticCache / Int8StaticCache + CUDA Graph single-token decode runner
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Prefix KV-cache reuse helpers (v0.8.0)
+# ---------------------------------------------------------------------------
+def longest_common_prefix(a: Sequence[int], b: Sequence[int]) -> int:
+    """Return the length of the longest common prefix of two token-id sequences."""
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and int(a[i]) == int(b[i]):
+        i += 1
+    return i
+
+
+def prefix_reuse_length(cached: Sequence[int], new_ids: Sequence[int]) -> int:
+    """Reusable prefix length for prefix KV-cache reuse.
+
+    Equals the longest common prefix of the cached token ids and the new prompt,
+    clamped to len(new_ids) - 1 so that at least one token is always fed
+    through the model to produce fresh last-token logits. Returns 0 when nothing
+    can be reused.
+    """
+    if len(new_ids) == 0:
+        return 0
+    lcp = longest_common_prefix(cached, new_ids)
+    return max(0, min(lcp, len(new_ids) - 1))
+
+
+_CACHE_BUFFER_ATTRS = (
+    "keys",
+    "values",
+    "keys_int8",
+    "values_int8",
+    "key_scales",
+    "value_scales",
+    "key_zeros",
+    "value_zeros",
+)
+
+
+def rewind_static_cache(cache, length: int, zero_from: int | None = None) -> None:
+    """Rewind a StaticCache / Int8StaticCache logical length to length without clearing the prefix.
+
+    Sets every layer's cumulative_length to length so the next update overwrites
+    positions length... When zero_from is given, all KV buffers (fp16 keys/values or
+    INT8 quantized values, scales and zero-points) are zeroed at positions >= zero_from so
+    stale entries from a longer previous sequence can never leak into attention.
+    """
+    length = int(length)
+    for layer in getattr(cache, "layers", []):
+        cl = getattr(layer, "cumulative_length", None)
+        if isinstance(cl, torch.Tensor):
+            cl.fill_(length)
+        elif cl is not None:
+            layer.cumulative_length = length
+        if zero_from is None or not getattr(layer, "is_initialized", False):
+            continue
+        start = max(0, int(zero_from))
+        for attr in _CACHE_BUFFER_ATTRS:
+            t = getattr(layer, attr, None)
+            if isinstance(t, torch.Tensor) and t.dim() >= 3 and start < t.shape[2]:
+                t[:, :, start:, ...].zero_()
+
+
 class CUDAGraphDecoder:
     """Drop-in StaticCache + CUDA Graph single-token decode runner for CausalLMs.
 
@@ -1955,6 +2018,8 @@ class CUDAGraphDecoder:
         self.device = torch.device(device)
         self._pos = 0
         self._closed = False
+        self._cached_tokens: list[int] = []
+        self._last_cached_tokens = 0
         import inspect
         try:
             params = inspect.signature(model.forward).parameters
@@ -2018,30 +2083,77 @@ class CUDAGraphDecoder:
         self._check_open()
         return _cache_memory_bytes(self.cache)
 
+    @property
+    def last_cached_tokens(self) -> int:
+        """Number of prompt tokens reused from the prefix KV cache by the most recent prefill()."""
+        return int(self._last_cached_tokens)
+
+    @property
+    def cached_tokens(self) -> list[int]:
+        """Copy of the B=1 token ids currently represented in the KV cache (prompt + fed-back tokens)."""
+        return list(self._cached_tokens)
+
     @torch.inference_mode()
-    def prefill(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Prefill input_ids [B, prompt_len] into the static cache and return last-token logits [B, 1, V]."""
+    def reset_prefix_cache(self) -> None:
+        """Forget the cached prefix tokens and clear the static KV cache."""
+        self._check_open()
+        self._cached_tokens = []
+        self._last_cached_tokens = 0
+        self.cache.reset()
+        self._pos = 0
+
+    @torch.inference_mode()
+    def prefill(self, input_ids: torch.Tensor, reuse_prefix: bool = False) -> torch.Tensor:
+        """Prefill input_ids [B, prompt_len] into the static cache and return last-token logits [B, 1, V].
+
+        With reuse_prefix=True and B == 1, the longest common prefix between the tokens
+        already in the KV cache (from the previous call) and the new prompt is reused: the cache is
+        rewound to that prefix (clamped to prompt_len - 1) and only the remaining suffix is run
+        through the model with cache_position = arange(lcp, prompt_len). KV entries at positions
+        >= prompt_len are zeroed so stale entries from a longer previous sequence never leak
+        into attention. last_cached_tokens reports how many prompt tokens were reused.
+        """
         self._check_open()
         if input_ids.dim() != 2 or input_ids.shape[0] != self.batch_size:
             raise ValueError(
                 f"expected input_ids of shape [{self.batch_size}, seq_len], got {tuple(input_ids.shape)}"
             )
         seq_len = input_ids.shape[1]
+        if seq_len <= 0:
+            raise ValueError("prompt length must be positive")
         if seq_len >= self.max_cache_len:
             raise ValueError(f"prompt length {seq_len} must be < max_cache_len {self.max_cache_len}")
         if input_ids.device != self.device:
             input_ids = input_ids.to(self.device)
-        self.cache.reset()
-        prefill_pos = torch.arange(seq_len, device=self.device, dtype=torch.long)
+
+        lcp = 0
+        if reuse_prefix and self.batch_size == 1 and self._cached_tokens:
+            lcp = prefix_reuse_length(self._cached_tokens, input_ids[0].tolist())
+        self._last_cached_tokens = lcp
+
         extra = {"logits_to_keep": 1} if self._prefill_last_logits else {}
+        if lcp > 0:
+            # Keep positions [0, lcp) and drop everything from lcp on (including stale tail entries).
+            rewind_static_cache(self.cache, lcp, zero_from=lcp)
+            run_ids = input_ids[:, lcp:]
+            prefill_pos = torch.arange(lcp, seq_len, device=self.device, dtype=torch.long)
+        else:
+            self.cache.reset()
+            run_ids = input_ids
+            prefill_pos = torch.arange(seq_len, device=self.device, dtype=torch.long)
         out = self.model(
-            input_ids=input_ids,
+            input_ids=run_ids,
             past_key_values=self.cache,
             cache_position=prefill_pos,
+            position_ids=prefill_pos.unsqueeze(0),
             use_cache=True,
             **extra,
         )
         self._pos = seq_len
+        if self.batch_size == 1:
+            self._cached_tokens = [int(t) for t in input_ids[0].tolist()]
+        else:
+            self._cached_tokens = []
         return out.logits[:, -1:, :]
 
     @torch.inference_mode()
@@ -2055,14 +2167,18 @@ class CUDAGraphDecoder:
         self._static_cache_position.fill_(pos)
         self._graph.replay()
         self._pos = pos + 1
+        if self.batch_size == 1:
+            self._cached_tokens.append(int(token_ids.reshape(-1)[0].item()))
         return self._static_logits
 
     @torch.inference_mode()
-    def generate_greedy(self, input_ids: torch.Tensor, max_new_tokens: int) -> torch.Tensor:
+    def generate_greedy(
+        self, input_ids: torch.Tensor, max_new_tokens: int, reuse_prefix: bool = False
+    ) -> torch.Tensor:
         """Prefill input_ids [B, prompt_len] and greedily decode max_new_tokens tokens [B, max_new_tokens]."""
         if max_new_tokens <= 0:
             raise ValueError(f"max_new_tokens must be positive, got {max_new_tokens}")
-        logits = self.prefill(input_ids)
+        logits = self.prefill(input_ids, reuse_prefix=reuse_prefix)
         nxt = logits[:, -1:].argmax(-1)
         tokens = [nxt.clone()]
         for _ in range(max_new_tokens - 1):
@@ -2083,6 +2199,7 @@ class CUDAGraphDecoder:
         top_p: float = 1.0,
         eos_token_id: int | Sequence[int] | None = None,
         generator: torch.Generator | None = None,
+        reuse_prefix: bool = False,
     ) -> Iterator[torch.Tensor]:
         """Prefill input_ids [B, prompt_len] and yield generated tokens [B, 1] step by step.
 
@@ -2105,7 +2222,7 @@ class CUDAGraphDecoder:
             else None
         )
 
-        logits = self.prefill(input_ids)
+        logits = self.prefill(input_ids, reuse_prefix=reuse_prefix)
         for step in range(max_new_tokens):
             if step > 0:
                 if self._pos >= self.max_cache_len:
@@ -2142,6 +2259,7 @@ class CUDAGraphDecoder:
         top_p: float = 1.0,
         eos_token_id: int | Sequence[int] | None = None,
         generator: torch.Generator | None = None,
+        reuse_prefix: bool = False,
     ) -> torch.Tensor:
         """Prefill input_ids [B, prompt_len] and decode up to max_new_tokens [B, T_gen].
 
@@ -2149,7 +2267,7 @@ class CUDAGraphDecoder:
         generate_greedy() with zero added overhead.
         """
         if not do_sample and eos_token_id is None:
-            return self.generate_greedy(input_ids, max_new_tokens)
+            return self.generate_greedy(input_ids, max_new_tokens, reuse_prefix=reuse_prefix)
         tokens = list(
             self.stream_generate(
                 input_ids,
@@ -2160,6 +2278,7 @@ class CUDAGraphDecoder:
                 top_p=top_p,
                 eos_token_id=eos_token_id,
                 generator=generator,
+                reuse_prefix=reuse_prefix,
             )
         )
         return torch.cat(tokens, dim=1)

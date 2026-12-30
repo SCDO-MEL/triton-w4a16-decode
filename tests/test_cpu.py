@@ -534,7 +534,7 @@ def test_w4a16_serve_helpers_and_http_sse():
             ns = json.loads(r.read().decode("utf-8"))
         assert ns["choices"][0]["message"]["content"] == "Hello, world!"
         assert ns["choices"][0]["finish_reason"] == "stop"
-        assert ns["usage"] == {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+        assert ns["usage"] == {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7, "prompt_tokens_details": {"cached_tokens": 0}}
 
         # Streaming SSE completion
         req_s = urllib.request.Request(
@@ -573,3 +573,257 @@ def test_w4a16_serve_helpers_and_http_sse():
         server.shutdown()
         server.server_close()
         th.join(timeout=5)
+
+
+
+# ---------------------------------------------------------------------------
+# v0.8.0: prefix KV-cache reuse, stop sequences, /v1/completions
+# ---------------------------------------------------------------------------
+def test_prefix_lcp_and_reuse_length():
+    assert w4.longest_common_prefix([], [1, 2]) == 0
+    assert w4.longest_common_prefix([1, 2, 3], [1, 2, 4]) == 2
+    assert w4.longest_common_prefix([1, 2], [1, 2]) == 2
+    # identical prompt: clamp to len - 1 so one token is always recomputed
+    assert w4.prefix_reuse_length([1, 2, 3], [1, 2, 3]) == 2
+    # cached longer than new prompt (longer previous turn)
+    assert w4.prefix_reuse_length(list(range(300)), list(range(272))) == 271
+    # cached shorter prefix
+    assert w4.prefix_reuse_length([5, 6], [5, 6, 7, 8]) == 2
+    # divergence
+    assert w4.prefix_reuse_length([1, 2, 9], [1, 3, 9]) == 1
+    assert w4.prefix_reuse_length([1, 2, 9], [7, 3, 9]) == 0
+    assert w4.prefix_reuse_length([1, 2], []) == 0
+
+
+class _FakeLayer:
+    def __init__(self, int8=False, asym=False):
+        self.is_initialized = True
+        self.cumulative_length = torch.tensor(0, dtype=torch.long)
+        if int8:
+            self.keys_int8 = torch.ones(1, 2, 16, 4, dtype=torch.uint8 if asym else torch.int8)
+            self.values_int8 = torch.ones(1, 2, 16, 4, dtype=torch.uint8 if asym else torch.int8)
+            self.key_scales = torch.ones(1, 2, 16, 1)
+            self.value_scales = torch.ones(1, 2, 16, 1)
+            self.key_zeros = torch.ones(1, 2, 16, 1) if asym else None
+            self.value_zeros = torch.ones(1, 2, 16, 1) if asym else None
+        else:
+            self.keys = torch.ones(1, 2, 16, 4)
+            self.values = torch.ones(1, 2, 16, 4)
+
+
+class _FakeCache:
+    def __init__(self, layers):
+        self.layers = layers
+
+
+@pytest.mark.parametrize("int8,asym", [(False, False), (True, False), (True, True)])
+def test_rewind_static_cache_truncates_and_zeroes_tail(int8, asym):
+    layer = _FakeLayer(int8=int8, asym=asym)
+    layer.cumulative_length.fill_(12)
+    cache = _FakeCache([layer])
+    w4.rewind_static_cache(cache, 5, zero_from=5)
+    assert int(layer.cumulative_length.item()) == 5
+    for attr in w4._CACHE_BUFFER_ATTRS:
+        t = getattr(layer, attr, None)
+        if isinstance(t, torch.Tensor):
+            assert t[:, :, :5].ne(0).all(), attr
+            assert t[:, :, 5:].eq(0).all(), attr
+
+
+def test_stop_sequence_filter_non_streaming():
+    import w4a16_serve as srv
+
+    assert srv.StopSequenceFilter.trim("Hello world\nUser: next", "\nUser:") == ("Hello world", True)
+    assert srv.StopSequenceFilter.trim("abc END xyz STOP", ["STOP", "END"]) == ("abc ", True)
+    assert srv.StopSequenceFilter.trim("no stop here", ["zzz"]) == ("no stop here", False)
+    assert srv.StopSequenceFilter.trim("unchanged", None) == ("unchanged", False)
+    assert srv.normalize_stop_sequences("a") == ["a"]
+    assert srv.normalize_stop_sequences(["a", ""]) == ["a"]
+    for bad in (5, [1], ["a", "b", "c", "d", "e"]):
+        with pytest.raises(ValueError):
+            srv.normalize_stop_sequences(bad)
+    req = srv.parse_chat_completion_request(
+        {"messages": [{"role": "user", "content": "hi"}], "stop": "END"}, default_model="m"
+    )
+    assert req["stop"] == ["END"]
+
+
+def test_stop_sequence_filter_streaming_never_leaks():
+    import w4a16_serve as srv
+
+    f = srv.StopSequenceFilter(["<END>"])
+    emitted = []
+    for chunk in ["Hello ", "wor", "ld <", "EN", "D> trailing"]:
+        emitted.append(f.push(chunk))
+        if f.stopped:
+            break
+    emitted.append(f.flush())
+    assert "".join(emitted) == "Hello world "
+    assert f.stopped and f.matched == "<END>"
+    assert all("<" not in e for e in emitted)
+
+    # No match: held-back tail is flushed at the end, full text preserved.
+    f2 = srv.StopSequenceFilter("STOP")
+    out = "".join(f2.push(c) for c in ["ab", "cS", "TO", "x"]) + f2.flush()
+    assert out == "abcSTOx" and not f2.stopped
+
+    # Partial stop prefix at the very end is emitted by flush.
+    f3 = srv.StopSequenceFilter("STOP")
+    parts = [f3.push("hello ST")]
+    parts.append(f3.flush())
+    assert "".join(parts) == "hello ST"
+
+    # Single-character stop holds nothing back.
+    f4 = srv.StopSequenceFilter("\n")
+    assert f4.push("abc") == "abc"
+    assert f4.push("\ndef") == "" and f4.stopped
+
+
+def _serve_mock_engine(srv, prefix=True):
+    class _MockTokenizer:
+        eos_token_id = 99
+        chat_template = None
+        vocab = {1: "Hello", 2: ", ", 3: "world", 4: "!", 5: "\nUser:", 6: " more"}
+
+        def __call__(self, text, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[10, 11, 12]], dtype=torch.long)}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "".join(self.vocab.get(i, "") for i in ids)
+
+    class _MockDecoder:
+        max_cache_len = 64
+        kv_cache_dtype = "int8"
+        kv_quant_mode = "asymmetric"
+        kv_group_size = None
+        device = torch.device("cpu")
+
+        def __init__(self):
+            self.cached = []
+            self.last_cached_tokens = 0
+            self.calls = []
+
+        def stream_generate(self, input_ids, max_new_tokens, reuse_prefix=False, **kwargs):
+            ids = [int(x) for x in input_ids[0].tolist()]
+            self.calls.append(reuse_prefix)
+            lcp = w4.prefix_reuse_length(self.cached, ids) if reuse_prefix and self.cached else 0
+            self.last_cached_tokens = lcp
+            self.cached = ids
+            for tid in (1, 2, 3, 4, 5, 6, 99)[:max_new_tokens]:
+                yield torch.tensor([[tid]], dtype=torch.long)
+
+    dec = _MockDecoder()
+    engine = srv.W4A16ServerEngine(
+        decoder=dec, tokenizer=_MockTokenizer(), model_name="mock-qwen", group_size=128, prefix_cache=prefix
+    )
+    return engine, dec
+
+
+def _post(url, body):
+    import urllib.request
+
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _post_sse(url, body):
+    import urllib.request
+
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST"
+    )
+    pieces, finish, usage = [], None, None
+    with urllib.request.urlopen(req, timeout=5) as r:
+        for raw in r:
+            line = raw.decode("utf-8").strip()
+            if not line.startswith("data: "):
+                continue
+            if line == "data: [DONE]":
+                break
+            ev = json.loads(line[6:])
+            ch = ev["choices"][0]
+            text = ch.get("text") if "text" in ch else ch["delta"].get("content", "")
+            if text:
+                pieces.append(text)
+            if ch.get("finish_reason"):
+                finish = ch["finish_reason"]
+            if ev.get("usage"):
+                usage = ev["usage"]
+    return "".join(pieces), finish, usage
+
+
+def test_serve_stop_completions_and_cached_tokens():
+    import threading
+    import w4a16_serve as srv
+
+    engine, dec = _serve_mock_engine(srv)
+    server = srv.create_server(engine, host="127.0.0.1", port=0, quiet=True)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    msgs = {"messages": [{"role": "user", "content": "greet"}], "max_tokens": 16, "temperature": 0.0}
+    try:
+        # Full output without stop: "Hello, world!\nUser: more"
+        full = _post(f"{base}/v1/chat/completions", msgs)
+        assert full["choices"][0]["message"]["content"] == "Hello, world!\nUser: more"
+        assert full["usage"]["prompt_tokens_details"] == {"cached_tokens": 0}
+
+        # Second identical request reuses the prefix (mock reports clamped lcp = 2 of 3 prompt tokens).
+        again = _post(f"{base}/v1/chat/completions", msgs)
+        assert again["usage"]["prompt_tokens_details"]["cached_tokens"] == 2
+        assert dec.calls[-1] is True
+
+        # stop, non-streaming
+        st = _post(f"{base}/v1/chat/completions", {**msgs, "stop": "\nUser:"})
+        assert st["choices"][0]["message"]["content"] == "Hello, world!"
+        assert st["choices"][0]["finish_reason"] == "stop"
+
+        # stop, streaming
+        text, finish, usage = _post_sse(f"{base}/v1/chat/completions", {**msgs, "stream": True, "stop": ["world"]})
+        assert text == "Hello, " and finish == "stop"
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 2
+
+        # /v1/completions non-streaming
+        c = _post(f"{base}/v1/completions", {"prompt": "once upon", "max_tokens": 16, "temperature": 0.0})
+        assert c["object"] == "text_completion"
+        assert c["choices"][0]["text"] == "Hello, world!\nUser: more"
+        assert "prompt_tokens_details" in c["usage"]
+
+        # /v1/completions streaming + stop
+        text, finish, usage = _post_sse(
+            f"{base}/v1/completions", {"prompt": "once upon", "max_tokens": 16, "temperature": 0.0, "stream": True, "stop": "!"}
+        )
+        assert text == "Hello, world" and finish == "stop"
+
+        with pytest.raises(ValueError):
+            srv.parse_completion_request({}, default_model="m")
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=5)
+
+
+def test_serve_prefix_cache_disabled():
+    import threading
+    import w4a16_serve as srv
+
+    engine, dec = _serve_mock_engine(srv, prefix=False)
+    server = srv.create_server(engine, host="127.0.0.1", port=0, quiet=True)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        body = {"messages": [{"role": "user", "content": "greet"}], "max_tokens": 4, "temperature": 0.0}
+        _post(f"{base}/v1/chat/completions", body)
+        r = _post(f"{base}/v1/chat/completions", body)
+        assert dec.calls == [False, False]
+        assert r["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+        assert engine.health_info()["prefix_cache"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=5)
+

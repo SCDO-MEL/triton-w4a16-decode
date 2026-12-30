@@ -5,6 +5,11 @@ pure-stdlib ThreadingHTTPServer exposing:
   GET  /health
   GET  /v1/models
   POST /v1/chat/completions   (stream: false JSON & stream: true OpenAI SSE)
+  POST /v1/completions        (stream: false JSON & stream: true OpenAI SSE)
+
+v0.8.0: multi-turn prefix KV-cache reuse (enabled by default, disable with
+--no-prefix-cache) reported as usage.prompt_tokens_details.cached_tokens, and
+OpenAI-style "stop" sequences for streaming and non-streaming responses.
 
 Example:
   w4a16-serve --model Qwen/Qwen2.5-0.5B-Instruct --group-size 128 --kv-cache-dtype int8
@@ -62,6 +67,91 @@ def format_chat_prompt(messages: list[dict], tokenizer=None) -> str:
     return "\n".join(lines)
 
 
+
+def normalize_stop_sequences(stop) -> list[str]:
+    """Normalize an OpenAI-style 'stop' field (None | str | list[str]) into a list of non-empty strings."""
+    if stop is None:
+        return []
+    if isinstance(stop, str):
+        return [stop] if stop else []
+    if isinstance(stop, (list, tuple)):
+        if len(stop) > 4:
+            raise ValueError("'stop' supports at most 4 sequences")
+        out = []
+        for item in stop:
+            if not isinstance(item, str):
+                raise ValueError("'stop' must be a string or a list of strings")
+            if item:
+                out.append(item)
+        return out
+    raise ValueError("'stop' must be a string, a list of strings, or null")
+
+
+class StopSequenceFilter:
+    """Incrementally trim generated text at the first occurrence of any stop sequence.
+
+    Works for both non-streaming (push the full text once, then flush) and streaming
+    output. During streaming it holds back up to max(len(stop)) - 1 trailing characters
+    so that a stop sequence split across chunks is never leaked to the client.
+    Once a stop sequence is matched, stopped is True and all later text is dropped.
+    """
+
+    def __init__(self, stop=None):
+        self.stops = normalize_stop_sequences(stop)
+        self.hold = max((len(x) for x in self.stops), default=1) - 1
+        self.buffer = ""
+        self.stopped = False
+        self.matched: str | None = None
+
+    def _find(self):
+        best = None
+        for seq in self.stops:
+            idx = self.buffer.find(seq)
+            if idx >= 0 and (best is None or idx < best[0] or (idx == best[0] and len(seq) > len(best[1]))):
+                best = (idx, seq)
+        return best
+
+    def push(self, text: str) -> str:
+        """Add newly generated text and return the portion that is safe to emit."""
+        if self.stopped or not text:
+            return ""
+        self.buffer += text
+        if not self.stops:
+            out, self.buffer = self.buffer, ""
+            return out
+        hit = self._find()
+        if hit is not None:
+            out = self.buffer[: hit[0]]
+            self.buffer = ""
+            self.stopped = True
+            self.matched = hit[1]
+            return out
+        if len(self.buffer) <= self.hold:
+            return ""
+        if self.hold == 0:
+            out, self.buffer = self.buffer, ""
+            return out
+        out = self.buffer[: -self.hold]
+        self.buffer = self.buffer[-self.hold :]
+        return out
+
+    def flush(self) -> str:
+        """Return any held-back text at end of generation (empty if a stop sequence matched)."""
+        if self.stopped:
+            self.buffer = ""
+            return ""
+        out, self.buffer = self.buffer, ""
+        return out
+
+    @staticmethod
+    def trim(text: str, stop=None) -> tuple[str, bool]:
+        """Non-streaming helper: return (text trimmed before the earliest stop sequence, matched?)."""
+        f = StopSequenceFilter(stop)
+        out = f.push(text)
+        out += f.flush()
+        return out, f.stopped
+
+
 def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
     """Validate and normalize a POST /v1/chat/completions JSON body."""
     if not isinstance(payload, dict):
@@ -113,9 +203,12 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
         except (TypeError, ValueError) as exc:
             raise ValueError("'seed' must be an integer or null") from exc
 
+    stop = normalize_stop_sequences(payload.get("stop"))
+
     return {
         "model": model,
         "messages": messages,
+        "stop": stop,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "top_p": top_p,
@@ -123,6 +216,30 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
         "stream": stream,
         "seed": seed,
     }
+
+
+def parse_completion_request(payload: dict, default_model: str) -> dict:
+    """Validate and normalize a POST /v1/completions JSON body into chat-style request fields."""
+    if not isinstance(payload, dict):
+        raise ValueError("Request body must be a JSON object")
+    prompt = payload.get("prompt")
+    if isinstance(prompt, list):
+        if len(prompt) == 1 and isinstance(prompt[0], str):
+            prompt = prompt[0]
+        elif prompt and all(isinstance(t, int) for t in prompt):
+            prompt = [int(t) for t in prompt]
+        else:
+            raise ValueError("'prompt' must be a string, a single-element string list, or a list of token ids")
+    if not isinstance(prompt, (str, list)) or (isinstance(prompt, str) and prompt == ""):
+        raise ValueError("'prompt' must be a non-empty string or a list of token ids")
+
+    base = dict(payload)
+    base["messages"] = [{"role": "user", "content": ""}]
+    req = parse_chat_completion_request(base, default_model)
+    req.pop("messages", None)
+    req["prompt"] = prompt
+    req["endpoint"] = "completions"
+    return req
 
 
 def build_completion_response(
@@ -137,24 +254,29 @@ def build_completion_response(
     ttft_ms: float | None = None,
     total_ms: float | None = None,
     tok_per_s: float | None = None,
+    cached_tokens: int = 0,
+    completion: bool = False,
 ) -> dict:
-    """Build a standard OpenAI chat.completion JSON response dict."""
+    """Build a standard OpenAI chat.completion (or text_completion) JSON response dict."""
+    if completion:
+        choice = {"index": 0, "text": content, "logprobs": None, "finish_reason": finish_reason}
+    else:
+        choice = {
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": finish_reason,
+        }
     resp = {
         "id": completion_id,
-        "object": "chat.completion",
+        "object": "text_completion" if completion else "chat.completion",
         "created": int(created),
         "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": content},
-                "finish_reason": finish_reason,
-            }
-        ],
+        "choices": [choice],
         "usage": {
             "prompt_tokens": int(prompt_tokens),
             "completion_tokens": int(completion_tokens),
             "total_tokens": int(prompt_tokens) + int(completion_tokens),
+            "prompt_tokens_details": {"cached_tokens": int(cached_tokens)},
         },
     }
     if ttft_ms is not None or total_ms is not None or tok_per_s is not None:
@@ -174,20 +296,24 @@ def format_sse_chunk(
     delta: dict,
     finish_reason: str | None = None,
     usage: dict | None = None,
+    completion: bool = False,
+    text: str | None = None,
 ) -> str:
-    """Format one OpenAI chat.completion.chunk SSE frame."""
+    """Format one OpenAI chat.completion.chunk (or text_completion) SSE frame."""
+    if completion:
+        choice = {"index": 0, "text": text or "", "logprobs": None, "finish_reason": finish_reason}
+    else:
+        choice = {
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }
     chunk = {
         "id": completion_id,
-        "object": "chat.completion.chunk",
+        "object": "text_completion" if completion else "chat.completion.chunk",
         "created": int(created),
         "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "delta": delta,
-                "finish_reason": finish_reason,
-            }
-        ],
+        "choices": [choice],
     }
     if usage is not None:
         chunk["usage"] = usage
@@ -205,8 +331,10 @@ class W4A16ServerEngine:
         model_name: str,
         group_size: int | None = 128,
         eos_token_ids: tuple[int, ...] | None = None,
+        prefix_cache: bool = True,
     ):
         self.decoder = decoder
+        self.prefix_cache = bool(prefix_cache)
         self.tokenizer = tokenizer
         self.model_name = model_name
         self.group_size = group_size
@@ -237,6 +365,7 @@ class W4A16ServerEngine:
         dtype: str = "fp16",
         checkpoint: str | None = None,
         device: str = "cuda",
+        prefix_cache: bool = True,
     ) -> "W4A16ServerEngine":
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -293,6 +422,7 @@ class W4A16ServerEngine:
             model_name=model_name,
             group_size=effective_group_size,
             eos_token_ids=tuple(eos_set),
+            prefix_cache=prefix_cache,
         )
 
     def health_info(self) -> dict:
@@ -304,6 +434,7 @@ class W4A16ServerEngine:
             "kv_group_size": getattr(self.decoder, "kv_group_size", None),
             "group_size": self.group_size,
             "max_cache_len": getattr(self.decoder, "max_cache_len", 0),
+            "prefix_cache": self.prefix_cache,
         }
 
     def models_info(self) -> dict:
@@ -323,10 +454,15 @@ class W4A16ServerEngine:
         """Yield incremental text deltas and a final summary event."""
         import torch
 
-        prompt = format_chat_prompt(req["messages"], self.tokenizer)
-        encoded = self.tokenizer(prompt, return_tensors="pt")
-        input_ids = encoded["input_ids"]
+        if isinstance(req.get("prompt"), list):
+            input_ids = torch.tensor([[int(t) for t in req["prompt"]]], dtype=torch.long)
+        elif isinstance(req.get("prompt"), str):
+            input_ids = self.tokenizer(req["prompt"], return_tensors="pt")["input_ids"]
+        else:
+            prompt = format_chat_prompt(req["messages"], self.tokenizer)
+            input_ids = self.tokenizer(prompt, return_tensors="pt")["input_ids"]
         prompt_tokens = int(input_ids.shape[1])
+        stop_filter = StopSequenceFilter(req.get("stop"))
 
         max_cache_len = int(self.decoder.max_cache_len)
         if prompt_tokens >= max_cache_len:
@@ -350,6 +486,7 @@ class W4A16ServerEngine:
             t_start = time.perf_counter()
             ttft_ms: float | None = None
 
+            reuse = bool(self.prefix_cache)
             for tok_tensor in self.decoder.stream_generate(
                 input_ids,
                 max_new_tokens=max_new,
@@ -359,6 +496,7 @@ class W4A16ServerEngine:
                 top_p=float(req["top_p"]),
                 eos_token_id=self.eos_token_ids or None,
                 generator=generator,
+                **({"reuse_prefix": reuse} if hasattr(self.decoder, "last_cached_tokens") else {}),
             ):
                 tok_id = int(tok_tensor[0, 0].item())
                 if ttft_ms is None:
@@ -376,13 +514,27 @@ class W4A16ServerEngine:
                 if len(decoded) > len(emitted_text):
                     delta = decoded[len(emitted_text):]
                     emitted_text = decoded
-                    yield {"type": "delta", "text": delta}
+                    safe = stop_filter.push(delta)
+                    if safe:
+                        yield {"type": "delta", "text": safe}
+                    if stop_filter.stopped:
+                        finish_reason = "stop"
+                        break
 
-            # Flush any remaining text if loop ended while holding back a partial char.
-            if generated_ids:
+            cached_tokens = int(getattr(self.decoder, "last_cached_tokens", 0) or 0) if reuse else 0
+
+            # Flush any remaining text if loop ended while holding back a partial char or stop tail.
+            if generated_ids and not stop_filter.stopped:
                 final_decoded = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
                 if len(final_decoded) > len(emitted_text):
-                    yield {"type": "delta", "text": final_decoded[len(emitted_text):]}
+                    safe = stop_filter.push(final_decoded[len(emitted_text):])
+                    if safe:
+                        yield {"type": "delta", "text": safe}
+                    if stop_filter.stopped:
+                        finish_reason = "stop"
+                tail = stop_filter.flush()
+                if tail:
+                    yield {"type": "delta", "text": tail}
 
             total_s = time.perf_counter() - t_start
             total_ms = total_s * 1000.0
@@ -394,6 +546,7 @@ class W4A16ServerEngine:
             "finish_reason": finish_reason,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": n_comp,
+            "cached_tokens": cached_tokens,
             "ttft_ms": ttft_ms if ttft_ms is not None else total_ms,
             "total_ms": total_ms,
             "tok_per_s": tok_per_s,
@@ -459,9 +612,10 @@ def create_server(
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
-            if path != "/v1/chat/completions":
+            if path not in ("/v1/chat/completions", "/v1/completions"):
                 self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}", "not_found")
                 return
+            is_completion = path == "/v1/completions"
 
             try:
                 content_length = int(self.headers.get("Content-Length", "0"))
@@ -477,12 +631,15 @@ def create_server(
                 return
 
             try:
-                req = parse_chat_completion_request(payload, default_model=engine.model_name)
+                if is_completion:
+                    req = parse_completion_request(payload, default_model=engine.model_name)
+                else:
+                    req = parse_chat_completion_request(payload, default_model=engine.model_name)
             except ValueError as exc:
                 self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
                 return
 
-            completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+            completion_id = f"{'cmpl' if is_completion else 'chatcmpl'}-{uuid.uuid4().hex[:24]}"
             created = int(time.time())
             model_id = req["model"]
 
@@ -513,6 +670,8 @@ def create_server(
                     ttft_ms=done_ev.get("ttft_ms"),
                     total_ms=done_ev.get("total_ms"),
                     tok_per_s=done_ev.get("tok_per_s"),
+                    cached_tokens=done_ev.get("cached_tokens", 0),
+                    completion=is_completion,
                 )
                 self._send_json(HTTPStatus.OK, resp)
                 return
@@ -540,14 +699,15 @@ def create_server(
                 self.wfile.flush()
 
             try:
-                _write_sse(
-                    format_sse_chunk(
-                        completion_id=completion_id,
-                        created=created,
-                        model=model_id,
-                        delta={"role": "assistant", "content": ""},
+                if not is_completion:
+                    _write_sse(
+                        format_sse_chunk(
+                            completion_id=completion_id,
+                            created=created,
+                            model=model_id,
+                            delta={"role": "assistant", "content": ""},
+                        )
                     )
-                )
 
                 def _handle_event(ev: dict) -> None:
                     if ev["type"] == "delta" and ev["text"]:
@@ -557,6 +717,8 @@ def create_server(
                                 created=created,
                                 model=model_id,
                                 delta={"content": ev["text"]},
+                                completion=is_completion,
+                                text=ev["text"],
                             )
                         )
                     elif ev["type"] == "done":
@@ -564,6 +726,7 @@ def create_server(
                             "prompt_tokens": int(ev.get("prompt_tokens", 0)),
                             "completion_tokens": int(ev.get("completion_tokens", 0)),
                             "total_tokens": int(ev.get("prompt_tokens", 0)) + int(ev.get("completion_tokens", 0)),
+                            "prompt_tokens_details": {"cached_tokens": int(ev.get("cached_tokens", 0))},
                         }
                         _write_sse(
                             format_sse_chunk(
@@ -573,6 +736,8 @@ def create_server(
                                 delta={},
                                 finish_reason=ev.get("finish_reason", "stop"),
                                 usage=usage,
+                                completion=is_completion,
+                                text="",
                             )
                         )
 
@@ -618,6 +783,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint", default=None, help="Optional saved W4A16 checkpoint directory")
     p.add_argument("--device", default="cuda", help="Target device (default: cuda)")
     p.add_argument("--quiet", action="store_true", help="Suppress per-request access logs")
+    p.add_argument(
+        "--no-prefix-cache",
+        action="store_true",
+        help="Disable multi-turn prefix KV-cache reuse (enabled by default)",
+    )
     return p
 
 
@@ -640,6 +810,7 @@ def main(argv: list[str] | None = None) -> int:
         dtype=args.dtype,
         checkpoint=args.checkpoint,
         device=args.device,
+        prefix_cache=not args.no_prefix_cache,
     )
     server = create_server(engine, host=args.host, port=args.port, quiet=args.quiet)
     actual_host, actual_port = server.server_address[:2]

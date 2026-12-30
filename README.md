@@ -4,6 +4,34 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v0.8.0: Multi-Turn Prefix KV-Cache Reuse, Stop Sequences & /v1/completions
+
+v0.8.0 adds **prefix KV-cache reuse** to CUDAGraphDecoder: with reuse_prefix=True (B=1), the longest common prefix between the tokens already in the static KV cache and the new prompt is kept, the cache is rewound to that prefix, and only the new suffix is prefilled (at least one token is always recomputed so the last-token logits are fresh). KV entries at positions >= prompt_len are zeroed on reuse, so a longer previous turn can never leak stale keys/values into attention (verified with a shorter-turn-after-longer-turn case and by poisoning the stale tail). Works with both fp16 StaticCache and int8 Int8StaticCache.
+
+w4a16-serve now reuses prefixes across requests by default (disable with --no-prefix-cache), reports usage.prompt_tokens_details.cached_tokens, supports OpenAI-style stop (string or list) for stream: false and stream: true (streaming holds back up to max(len(stop)) - 1 characters so a stop sequence split across chunks is never sent), and adds POST /v1/completions.
+
+```python
+out = decoder.generate(turn2_ids, 64, reuse_prefix=True)
+print(decoder.last_cached_tokens)  # prompt tokens reused from the previous turn
+```
+
+### Verified RTX 4060 Prefix-Cache TTFT (Qwen/Qwen2.5-0.5B-Instruct, w4a16 g=128, bench_v080_prefix_cache.json)
+
+System prompt of 256 / 512 / 1024 tokens + 32-token new user turn; median prefill TTFT over 10 runs.
+
+| KV cache | System prompt | Reused tokens | Cold TTFT (ms) | Warm TTFT (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| fp16 | 256 | 256 | 45.74 | 39.84 | 1.15x |
+| fp16 | 512 | 512 | 68.16 | 39.71 | 1.72x |
+| fp16 | 1024 | 1024 | 120.59 | 42.02 | 2.87x |
+| int8-asym | 256 | 256 | 52.95 | 51.22 | 1.03x |
+| int8-asym | 512 | 512 | 72.61 | 52.24 | 1.39x |
+| int8-asym | 1024 | 1024 | 125.50 | 52.30 | 2.40x |
+
+Exactness: warm prefix-reuse prefill vs cold full prefill gives 32/32 greedy token matches in every case, including turn 1 = 300 tokens followed by turn 2 = 272 tokens (256 shared + 16 new), and a divergence after 150 shared tokens. Logits max_diff is 0.024-0.055 (fp16) and 0.047-0.289 (int8-asym); this is fp16 kernel-shape rounding from running a shorter suffix, not stale-cache leakage (poisoning the stale tail leaves the warm logits unchanged).
+
+Live w4a16-serve (int8-asym): multi-turn /v1/chat/completions turn 2 reused 516-530 of 531 prompt tokens, HTTP TTFT 58.6-76.2 ms warm vs 97.4-99.4 ms cold, identical output text. Stop sequences were trimmed identically for stream: false and stream: true with finish_reason "stop"; /v1/completions streaming and non-streaming outputs matched byte for byte.
+
 ## v0.7.0: High-Accuracy Asymmetric / Groupwise `Int8StaticCache` & OpenAI-Compatible `w4a16-serve`
 
 v0.7.0 upgrades `Int8StaticCache` with **asymmetric affine INT8** (`kv_quant_mode="asymmetric"`, default) and optional **head-dim groupwise quantization** (`kv_group_size=16`/`32`) backed by bit-exact fused Triton dequant kernels (`max_diff = 0.0`), and ships a zero-extra-dependency OpenAI-compatible local streaming server (`w4a16-serve`).

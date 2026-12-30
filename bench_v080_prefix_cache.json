@@ -1,0 +1,317 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "quant": "w4a16 g=128",
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "exactness": [
+    {
+      "kv": "fp16",
+      "case": "grow_200_to_232",
+      "turn1_len": 200,
+      "turn1_cached_after_gen": 239,
+      "turn2_len": 232,
+      "reused_prefix_tokens": 231,
+      "logits_max_diff": 0.0546875,
+      "greedy32_match": "32/32",
+      "cold_argmax": 27572,
+      "warm_argmax": 27572
+    },
+    {
+      "kv": "fp16",
+      "case": "shrink_300_to_272",
+      "turn1_len": 300,
+      "turn1_cached_after_gen": 339,
+      "turn2_len": 272,
+      "reused_prefix_tokens": 271,
+      "logits_max_diff": 0.029296875,
+      "greedy32_match": "32/32",
+      "cold_argmax": 31441,
+      "warm_argmax": 31441
+    },
+    {
+      "kv": "fp16",
+      "case": "identical_256",
+      "turn1_len": 256,
+      "turn1_cached_after_gen": 295,
+      "turn2_len": 256,
+      "reused_prefix_tokens": 255,
+      "logits_max_diff": 0.0390625,
+      "greedy32_match": "32/32",
+      "cold_argmax": 2022,
+      "warm_argmax": 2022
+    },
+    {
+      "kv": "fp16",
+      "case": "diverge_after_150_turn1_300",
+      "turn1_len": 300,
+      "turn2_len": 190,
+      "reused_prefix_tokens": 150,
+      "logits_max_diff": 0.0322265625,
+      "greedy32_match": "32/32"
+    },
+    {
+      "kv": "int8",
+      "case": "grow_200_to_232",
+      "turn1_len": 200,
+      "turn1_cached_after_gen": 239,
+      "turn2_len": 232,
+      "reused_prefix_tokens": 231,
+      "logits_max_diff": 0.26171875,
+      "greedy32_match": "32/32",
+      "cold_argmax": 27572,
+      "warm_argmax": 27572
+    },
+    {
+      "kv": "int8",
+      "case": "shrink_300_to_272",
+      "turn1_len": 300,
+      "turn1_cached_after_gen": 339,
+      "turn2_len": 272,
+      "reused_prefix_tokens": 271,
+      "logits_max_diff": 0.05859375,
+      "greedy32_match": "32/32",
+      "cold_argmax": 31441,
+      "warm_argmax": 31441
+    },
+    {
+      "kv": "int8",
+      "case": "identical_256",
+      "turn1_len": 256,
+      "turn1_cached_after_gen": 295,
+      "turn2_len": 256,
+      "reused_prefix_tokens": 255,
+      "logits_max_diff": 0.06640625,
+      "greedy32_match": "32/32",
+      "cold_argmax": 2022,
+      "warm_argmax": 2022
+    },
+    {
+      "kv": "int8",
+      "case": "diverge_after_150_turn1_300",
+      "turn1_len": 300,
+      "turn2_len": 190,
+      "reused_prefix_tokens": 150,
+      "logits_max_diff": 0.2890625,
+      "greedy32_match": "32/32"
+    }
+  ],
+  "ttft": [
+    {
+      "kv": "fp16",
+      "system_prompt_tokens": 256,
+      "new_user_tokens": 32,
+      "prompt_tokens": 288,
+      "reused_prefix_tokens": 256,
+      "cold_ttft_ms": 45.74,
+      "warm_ttft_ms": 39.84,
+      "speedup_x": 1.15,
+      "cold_min_ms": 45.69,
+      "warm_min_ms": 39.75,
+      "logits_max_diff": 0.0390625,
+      "greedy32_match": "32/32"
+    },
+    {
+      "kv": "fp16",
+      "system_prompt_tokens": 512,
+      "new_user_tokens": 32,
+      "prompt_tokens": 544,
+      "reused_prefix_tokens": 512,
+      "cold_ttft_ms": 68.16,
+      "warm_ttft_ms": 39.71,
+      "speedup_x": 1.72,
+      "cold_min_ms": 67.95,
+      "warm_min_ms": 39.66,
+      "logits_max_diff": 0.03125,
+      "greedy32_match": "32/32"
+    },
+    {
+      "kv": "fp16",
+      "system_prompt_tokens": 1024,
+      "new_user_tokens": 32,
+      "prompt_tokens": 1056,
+      "reused_prefix_tokens": 1024,
+      "cold_ttft_ms": 120.59,
+      "warm_ttft_ms": 42.02,
+      "speedup_x": 2.87,
+      "cold_min_ms": 120.18,
+      "warm_min_ms": 41.9,
+      "logits_max_diff": 0.04180908203125,
+      "greedy32_match": "32/32"
+    },
+    {
+      "kv": "int8",
+      "system_prompt_tokens": 256,
+      "new_user_tokens": 32,
+      "prompt_tokens": 288,
+      "reused_prefix_tokens": 256,
+      "cold_ttft_ms": 52.95,
+      "warm_ttft_ms": 51.22,
+      "speedup_x": 1.03,
+      "cold_min_ms": 52.66,
+      "warm_min_ms": 51.16,
+      "logits_max_diff": 0.275390625,
+      "greedy32_match": "32/32"
+    },
+    {
+      "kv": "int8",
+      "system_prompt_tokens": 512,
+      "new_user_tokens": 32,
+      "prompt_tokens": 544,
+      "reused_prefix_tokens": 512,
+      "cold_ttft_ms": 72.61,
+      "warm_ttft_ms": 52.24,
+      "speedup_x": 1.39,
+      "cold_min_ms": 72.23,
+      "warm_min_ms": 51.02,
+      "logits_max_diff": 0.1533203125,
+      "greedy32_match": "32/32"
+    },
+    {
+      "kv": "int8",
+      "system_prompt_tokens": 1024,
+      "new_user_tokens": 32,
+      "prompt_tokens": 1056,
+      "reused_prefix_tokens": 1024,
+      "cold_ttft_ms": 125.5,
+      "warm_ttft_ms": 52.3,
+      "speedup_x": 2.4,
+      "cold_min_ms": 125.18,
+      "warm_min_ms": 51.09,
+      "logits_max_diff": 0.08984375,
+      "greedy32_match": "32/32"
+    }
+  ],
+  "stale_tail_poison_test": {
+    "description": "Turn 1 = 300 tokens + 40 generated; turn 2 = 272 tokens sharing the first 272. Tail positions >= 272 poisoned (fp16: 50.0, int8: max code). Warm prefix-reuse logits unchanged by poisoning => stale tail does not leak.",
+    "fp16": {
+      "warm_vs_cold_max_diff": 0.0244140625,
+      "poisoned_tail_warm_vs_cold_max_diff": 0.0244140625,
+      "cold_vs_nocache_max_diff": 0.0
+    },
+    "int8-asym": {
+      "warm_vs_cold_max_diff": 0.046875,
+      "poisoned_tail_warm_vs_cold_max_diff": 0.046875,
+      "cold_vs_nocache_max_diff": 1.103515625
+    }
+  },
+  "server_smoke": {
+    "health": {
+      "status": "ok",
+      "model": "Qwen/Qwen2.5-0.5B-Instruct",
+      "kv_cache_dtype": "int8",
+      "kv_quant_mode": "asymmetric",
+      "kv_group_size": null,
+      "group_size": 128,
+      "max_cache_len": 2048,
+      "prefix_cache": true
+    },
+    "turn1": {
+      "content": "Three primary colors are red, blue, and yellow.",
+      "usage": {
+        "prompt_tokens": 505,
+        "completion_tokens": 11,
+        "total_tokens": 516,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "ttft_ms": 116.78,
+        "total_ms": 358.78,
+        "tok_per_s": 30.66
+      }
+    },
+    "turn2_warm": [
+      {
+        "http_ttft_ms": 76.22,
+        "cached_tokens": 516,
+        "prompt_tokens": 531,
+        "text": "Three secondary colors are magenta, cyan, and magenta."
+      },
+      {
+        "http_ttft_ms": 60.59,
+        "cached_tokens": 530,
+        "prompt_tokens": 531,
+        "text": "Three secondary colors are magenta, cyan, and magenta."
+      },
+      {
+        "http_ttft_ms": 58.61,
+        "cached_tokens": 530,
+        "prompt_tokens": 531,
+        "text": "Three secondary colors are magenta, cyan, and magenta."
+      }
+    ],
+    "turn2_cold": [
+      {
+        "http_ttft_ms": 99.36,
+        "cached_tokens": 5,
+        "prompt_tokens": 531,
+        "text": "Three secondary colors are magenta, cyan, and magenta."
+      },
+      {
+        "http_ttft_ms": 99.35,
+        "cached_tokens": 5,
+        "prompt_tokens": 531,
+        "text": "Three secondary colors are magenta, cyan, and magenta."
+      },
+      {
+        "http_ttft_ms": 97.36,
+        "cached_tokens": 5,
+        "prompt_tokens": 531,
+        "text": "Three secondary colors are magenta, cyan, and magenta."
+      }
+    ],
+    "turn2_text_equal": true,
+    "baseline": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 1",
+    "stop": {
+      "5": {
+        "nonstream": "1, 2, 3, 4, ",
+        "nonstream_finish": "stop",
+        "stream": "1, 2, 3, 4, ",
+        "stream_finish": "stop",
+        "equal": true,
+        "stop_leaked": false
+      },
+      "10,": {
+        "nonstream": "1, 2, 3, 4, 5, 6, 7, 8, 9, ",
+        "nonstream_finish": "stop",
+        "stream": "1, 2, 3, 4, 5, 6, 7, 8, 9, ",
+        "stream_finish": "stop",
+        "equal": true,
+        "stop_leaked": false
+      },
+      ", 7": {
+        "nonstream": "1, 2, 3, 4, 5, 6",
+        "nonstream_finish": "stop",
+        "stream": "1, 2, 3, 4, 5, 6",
+        "stream_finish": "stop",
+        "equal": true,
+        "stop_leaked": false
+      }
+    },
+    "completions": {
+      "nonstream_object": "text_completion",
+      "nonstream_text": " Paris. It is the largest city in the world and the capital of Europe. It is the seat of the government of",
+      "nonstream_usage": {
+        "prompt_tokens": 5,
+        "completion_tokens": 24,
+        "total_tokens": 29,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "stream_text": " Paris. It is the largest city in the world and the capital of Europe. It is the seat of the government of",
+      "stream_usage": {
+        "prompt_tokens": 5,
+        "completion_tokens": 24,
+        "total_tokens": 29,
+        "prompt_tokens_details": {
+          "cached_tokens": 4
+        }
+      },
+      "stream_http_ttft_ms": 56.13,
+      "equal": true,
+      "stream_stop_dot": " Paris",
+      "stream_stop_finish": "stop"
+    }
+  }
+}
