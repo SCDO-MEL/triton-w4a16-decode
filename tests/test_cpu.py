@@ -827,3 +827,148 @@ def test_serve_prefix_cache_disabled():
         server.server_close()
         th.join(timeout=5)
 
+
+
+
+def test_resolve_prefill_chunk_sizes_and_plan():
+    assert w4.resolve_prefill_chunk_sizes(None, 1, 2048) == ()
+    assert w4.resolve_prefill_chunk_sizes(0, 1, 2048) == ()
+    assert w4.resolve_prefill_chunk_sizes(32, 1, 2048) == (32, 16, 8, 4, 2)
+    assert w4.resolve_prefill_chunk_sizes(32, 4, 2048) == ()
+    assert w4.resolve_prefill_chunk_sizes([8, 32, 8], 1, 2048) == (32, 8)
+    with pytest.raises(ValueError):
+        w4.resolve_prefill_chunk_sizes(-1, 1, 2048)
+    with pytest.raises(ValueError):
+        w4.resolve_prefill_chunk_sizes(4096, 1, 2048)
+    sizes = (32, 16, 8, 4, 2, 1)
+    assert w4.plan_prefill_steps(1, sizes) == [1]
+    assert w4.plan_prefill_steps(3, sizes) == [2, 1]
+    assert w4.plan_prefill_steps(18, sizes) == [16, 2]
+    assert w4.plan_prefill_steps(32, sizes) == [32]
+    assert w4.plan_prefill_steps(36, sizes) == [32, 4]
+    assert w4.plan_prefill_steps(64, sizes) == [32, 32]
+    assert w4.plan_prefill_steps(14, sizes) is None
+    assert w4.plan_prefill_steps(65, sizes) is None
+    assert w4.plan_prefill_steps(288, sizes) is None
+    assert w4.plan_prefill_steps(5, ()) is None
+
+
+def test_parse_tool_calls_single_multiple_and_malformed():
+    import w4a16_serve as srv
+
+    calls, content = srv.parse_tool_calls('<tool_call>\n{"name": "get_weather", "arguments": {"city": "Sydney"}}\n</tool_call>')
+    assert content is None and len(calls) == 1
+    assert calls[0]["id"].startswith("call_") and calls[0]["type"] == "function"
+    assert calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Sydney"}
+
+    text = (
+        'Let me check.\n<tool_call>{"name": "a", "arguments": {"x": 1}}</tool_call>\n'
+        '<tool_call>{"name": "b", "arguments": "{\\"y\\": 2}"}</tool_call>'
+    )
+    calls, content = srv.parse_tool_calls(text)
+    assert [c["function"]["name"] for c in calls] == ["a", "b"]
+    assert json.loads(calls[1]["function"]["arguments"]) == {"y": 2}
+    assert content == "Let me check."
+
+    bad = '<tool_call>\n{"name": "get_weather", "arguments": {"city": }\n</tool_call>'
+    assert srv.parse_tool_calls(bad) == ([], bad)
+    assert srv.parse_tool_calls("plain answer") == ([], "plain answer")
+
+    calls, content = srv.parse_tool_calls('<tool_call>\n{"name": "a", "arguments": {}}')
+    assert len(calls) == 1 and calls[0]["function"]["name"] == "a" and content is None
+
+
+def test_response_format_and_tool_request_parsing():
+    import w4a16_serve as srv
+
+    base = {"messages": [{"role": "user", "content": "hi"}]}
+    assert srv.parse_chat_completion_request(base, "m")["response_format"] == "text"
+    assert srv.parse_chat_completion_request({**base, "response_format": {"type": "json_object"}}, "m")["response_format"] == "json_object"
+    with pytest.raises(ValueError):
+        srv.parse_chat_completion_request({**base, "response_format": {"type": "xml"}}, "m")
+    tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+    req = srv.parse_chat_completion_request({**base, "tools": tools, "tool_choice": {"type": "function", "function": {"name": "get_weather"}}}, "m")
+    assert req["tools"][0]["function"]["name"] == "get_weather" and req["tool_choice"] == "get_weather"
+    assert srv.parse_chat_completion_request({**base, "tools": tools, "tool_choice": "none"}, "m")["tool_choice"] == "none"
+    with pytest.raises(ValueError):
+        srv.parse_chat_completion_request({**base, "tools": tools, "tool_choice": {"type": "function", "function": {"name": "missing"}}}, "m")
+    hist = {"messages": [{"role": "user", "content": "w?"}, {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "call_1", "content": "{}"}]}
+    assert len(srv.parse_chat_completion_request(hist, "m")["messages"]) == 3
+    fence = "\x60\x60\x60"
+    assert srv.extract_json_object(fence + 'json\n{"a": 1}\n' + fence) == ('{"a": 1}', True)
+    assert srv.extract_json_object('Sure: {"a": {"b": "}"}} done') == ('{"a": {"b": "}"}}', True)
+    assert srv.extract_json_object("not json")[1] is False
+    assert srv.build_arg_parser().parse_args(["--model", "m"]).prefill_chunk_size == 32
+
+
+def test_serve_tool_calls_streaming_and_json_object():
+    import threading
+    import urllib.request
+    import w4a16_serve as srv
+
+    engine, dec = _serve_mock_engine(srv)
+    fence = "\x60\x60\x60"
+    outputs = {
+        "tool": '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Sydney"}}\n</tool_call>',
+        "json": fence + 'json\n{"name": "Sydney"}\n' + fence,
+    }
+    state = {"mode": "tool"}
+
+    class Tok:
+        eos_token_id = 99
+        chat_template = None
+
+        def __call__(self, text, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[10, 11, 12]], dtype=torch.long)}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return outputs[state["mode"]]
+
+    engine.tokenizer = Tok()
+
+    def fake_stream(input_ids, max_new_tokens, reuse_prefix=False, **kwargs):
+        for tid in (1, 99)[:max_new_tokens]:
+            yield torch.tensor([[tid]], dtype=torch.long)
+
+    dec.stream_generate = fake_stream
+    server = srv.create_server(engine, host="127.0.0.1", port=0, quiet=True)
+    base = "http://127.0.0.1:%d" % server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+    try:
+        body = {"messages": [{"role": "user", "content": "weather?"}], "tools": tools, "max_tokens": 8, "temperature": 0.0}
+        r = _post(base + "/v1/chat/completions", body)
+        msg = r["choices"][0]["message"]
+        assert r["choices"][0]["finish_reason"] == "tool_calls"
+        assert msg["content"] is None
+        assert msg["tool_calls"][0]["function"]["name"] == "get_weather"
+        assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {"city": "Sydney"}
+
+        req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps({**body, "stream": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        deltas, finish = [], None
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            for raw in resp:
+                line = raw.decode().strip()
+                if line == "data: [DONE]":
+                    break
+                if line.startswith("data: "):
+                    ch = json.loads(line[6:])["choices"][0]
+                    deltas.append(ch["delta"])
+                    finish = ch.get("finish_reason") or finish
+        tc = [d for d in deltas if d.get("tool_calls")]
+        assert finish == "tool_calls" and len(tc) == 1
+        assert tc[0]["tool_calls"][0]["index"] == 0
+        assert tc[0]["tool_calls"][0]["function"]["name"] == "get_weather"
+
+        state["mode"] = "json"
+        jb = {"messages": [{"role": "user", "content": "json please"}], "response_format": {"type": "json_object"}, "max_tokens": 8, "temperature": 0.0}
+        j = _post(base + "/v1/chat/completions", jb)
+        assert json.loads(j["choices"][0]["message"]["content"]) == {"name": "Sydney"}
+        text, finish, _ = _post_sse(base + "/v1/chat/completions", {**jb, "stream": True})
+        assert json.loads(text) == {"name": "Sydney"}
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=5)

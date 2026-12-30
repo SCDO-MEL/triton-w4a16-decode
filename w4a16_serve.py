@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import sys
 import threading
 import time
@@ -51,21 +52,283 @@ def _extract_message_text(content) -> str:
     return str(content)
 
 
-def format_chat_prompt(messages: list[dict], tokenizer=None) -> str:
-    """Format OpenAI-style chat messages using tokenizer.apply_chat_template when available."""
-    normalized = [
-        {"role": str(m["role"]), "content": _extract_message_text(m.get("content", ""))}
-        for m in messages
+def _normalize_tools(tools) -> list[dict]:
+    """Validate OpenAI-style tools and return them as [{"type": "function", "function": {...}}]."""
+    if tools is None:
+        return []
+    if not isinstance(tools, list):
+        raise ValueError("'tools' must be a list of tool definitions")
+    out = []
+    for idx, tool in enumerate(tools):
+        if not isinstance(tool, dict):
+            raise ValueError(f"tools[{idx}] must be an object")
+        fn = tool.get("function", tool)
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn.get("name"):
+            raise ValueError(f"tools[{idx}] must define a function with a non-empty 'name'")
+        if tool.get("type", "function") != "function":
+            raise ValueError(f"tools[{idx}].type must be 'function'")
+        out.append({"type": "function", "function": dict(fn)})
+    return out
+
+
+def normalize_tool_choice(tool_choice, tools: list[dict]):
+    """Return 'auto', 'none', 'required', or a function name for a named tool_choice."""
+    if tool_choice is None:
+        return "auto"
+    if isinstance(tool_choice, str):
+        if tool_choice not in ("auto", "none", "required"):
+            raise ValueError("'tool_choice' must be 'auto', 'none', 'required', or a named function object")
+        return tool_choice
+    if isinstance(tool_choice, dict):
+        fn = tool_choice.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if tool_choice.get("type", "function") != "function" or not isinstance(name, str) or not name:
+            raise ValueError("'tool_choice' object must be {'type': 'function', 'function': {'name': ...}}")
+        if tools and name not in {t["function"]["name"] for t in tools}:
+            raise ValueError(f"'tool_choice' names unknown function {name!r}")
+        return name
+    raise ValueError("'tool_choice' must be a string or an object")
+
+
+def normalize_response_format(response_format) -> str:
+    """Return 'text' or 'json_object' for an OpenAI-style response_format."""
+    if response_format is None:
+        return "text"
+    if isinstance(response_format, str):
+        typ = response_format
+    elif isinstance(response_format, dict):
+        typ = response_format.get("type", "text")
+    else:
+        raise ValueError("'response_format' must be an object like {'type': 'json_object'}")
+    if typ not in ("text", "json_object"):
+        raise ValueError(f"'response_format.type' must be 'text' or 'json_object', got {typ!r}")
+    return typ
+
+
+def _prepare_template_messages(messages: list[dict]) -> list[dict]:
+    """Normalize messages for apply_chat_template, keeping assistant tool_calls and tool results."""
+    out = []
+    for m in messages:
+        role = str(m["role"])
+        item = {"role": role, "content": _extract_message_text(m.get("content", ""))}
+        if role == "assistant" and m.get("tool_calls"):
+            calls = []
+            for tc in m["tool_calls"]:
+                fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args) if args.strip() else {}
+                    except ValueError:
+                        pass
+                calls.append({"type": "function", "function": {"name": fn.get("name", ""), "arguments": args}})
+            item["tool_calls"] = calls
+        if role == "tool" and m.get("name"):
+            item["name"] = str(m["name"])
+        out.append(item)
+    return out
+
+
+def _tools_fallback_text(tools: list[dict], tool_choice) -> str:
+    lines = [
+        "# Tools",
+        "",
+        "You may call one or more functions to assist with the user query.",
+        "",
+        "You are provided with function signatures within <tools></tools> XML tags:",
+        "<tools>",
     ]
+    lines += [json.dumps(t, ensure_ascii=False) for t in tools]
+    lines += [
+        "</tools>",
+        "",
+        "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:",
+        "<tool_call>",
+        '{"name": <function-name>, "arguments": <args-json-object>}',
+        "</tool_call>",
+    ]
+    if isinstance(tool_choice, str) and tool_choice not in ("auto", "none", "required"):
+        lines.append(f"You must call the function {tool_choice}.")
+    elif tool_choice == "required":
+        lines.append("You must call one of the functions.")
+    return "\n".join(lines)
+
+
+JSON_OBJECT_INSTRUCTION = (
+    "Respond with a single valid JSON object and nothing else. "
+    "Do not include explanations or markdown code fences."
+)
+
+
+def _inject_system_text(messages: list[dict], text: str) -> list[dict]:
+    msgs = [dict(m) for m in messages]
+    if msgs and msgs[0]["role"] == "system":
+        msgs[0]["content"] = (msgs[0]["content"] + "\n\n" + text) if msgs[0]["content"] else text
+    else:
+        msgs.insert(0, {"role": "system", "content": text})
+    return msgs
+
+
+def format_chat_prompt(
+    messages: list[dict],
+    tokenizer=None,
+    tools: list[dict] | None = None,
+    tool_choice="auto",
+    response_format: str = "text",
+) -> str:
+    """Format OpenAI-style chat messages using tokenizer.apply_chat_template when available.
+
+    tools are passed to apply_chat_template(..., tools=tools) when the tokenizer supports it;
+    otherwise the Qwen2.5/Hermes-style tool instructions are injected into the system prompt.
+    """
+    normalized = _prepare_template_messages(messages)
+    use_tools = bool(tools) and tool_choice != "none"
+    if response_format == "json_object":
+        normalized = _inject_system_text(normalized, JSON_OBJECT_INSTRUCTION)
+    if isinstance(tool_choice, str) and tool_choice not in ("auto", "none", "required") and use_tools:
+        normalized = _inject_system_text(normalized, f"You must call the function {tool_choice}.")
+    elif tool_choice == "required" and use_tools:
+        normalized = _inject_system_text(normalized, "You must call one of the available functions.")
+
     if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
         if getattr(tokenizer, "chat_template", None):
-            return tokenizer.apply_chat_template(
-                normalized, tokenize=False, add_generation_prompt=True
-            )
+            if use_tools:
+                try:
+                    return tokenizer.apply_chat_template(
+                        normalized, tools=tools, tokenize=False, add_generation_prompt=True
+                    )
+                except (TypeError, ValueError, KeyError):
+                    pass
+            plain = [{"role": m["role"], "content": m["content"]} for m in normalized]
+            rendered = tokenizer.apply_chat_template(plain, tokenize=False, add_generation_prompt=True)
+            if use_tools:
+                rendered = _tools_fallback_text(tools, tool_choice) + "\n" + rendered
+            return rendered
+    if use_tools:
+        normalized = _inject_system_text(normalized, _tools_fallback_text(tools, tool_choice))
     lines = [f"{m['role']}: {m['content']}" for m in normalized]
     lines.append("assistant: ")
     return "\n".join(lines)
 
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_TOOL_CALL_OPEN = "<tool_call>"
+
+
+def _coerce_tool_call(obj) -> dict | None:
+    if not isinstance(obj, dict):
+        return None
+    if "name" not in obj and isinstance(obj.get("function"), dict):
+        obj = obj["function"]
+    name = obj.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    args = obj.get("arguments", obj.get("parameters", {}))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args) if args.strip() else {}
+        except ValueError:
+            return None
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return None
+    return {
+        "id": "call_" + uuid.uuid4().hex[:24],
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+    }
+
+
+def parse_tool_calls(text: str) -> tuple[list[dict], str | None]:
+    """Parse Qwen2.5/Hermes-style <tool_call>{...}</tool_call> blocks into OpenAI tool_calls.
+
+    Returns (tool_calls, content). content is the text outside the tool-call blocks (or None if
+    empty). If no block parses into a valid call, returns ([], original text) so malformed output
+    is returned to the client as plain assistant content instead of being dropped.
+    """
+    if not text or _TOOL_CALL_OPEN not in text:
+        return [], text
+    calls: list[dict] = []
+    spans: list[tuple[int, int]] = []
+    for m in _TOOL_CALL_RE.finditer(text):
+        body = m.group(1).strip()
+        if body.startswith("\x60\x60\x60"):
+            body = re.sub(r"^\x60\x60\x60(?:json)?\s*", "", body)
+            body = re.sub(r"\s*\x60\x60\x60$", "", body)
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            continue
+        objs = obj if isinstance(obj, list) else [obj]
+        parsed = [c for c in (_coerce_tool_call(o) for o in objs) if c is not None]
+        if parsed:
+            calls.extend(parsed)
+            spans.append((m.start(), m.end()))
+    if not calls:
+        tail_start = text.rfind(_TOOL_CALL_OPEN)
+        tail = text[tail_start + len(_TOOL_CALL_OPEN):].strip()
+        try:
+            obj = json.loads(tail)
+        except ValueError:
+            obj = None
+        call = _coerce_tool_call(obj) if obj is not None else None
+        if call is None:
+            return [], text
+        calls.append(call)
+        spans.append((tail_start, len(text)))
+    pieces = []
+    prev = 0
+    for s, e in spans:
+        pieces.append(text[prev:s])
+        prev = e
+    pieces.append(text[prev:])
+    content = "".join(pieces).strip()
+    return calls, (content or None)
+
+
+def extract_json_object(text: str) -> tuple[str, bool]:
+    """Return (text, valid). Strips markdown fences and extracts the first JSON object if needed."""
+    s = (text or "").strip()
+    if s.startswith("\x60\x60\x60"):
+        s = re.sub(r"^\x60\x60\x60(?:json)?\s*", "", s)
+        s = re.sub(r"\s*\x60\x60\x60\s*$", "", s).strip()
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return json.dumps(obj, ensure_ascii=False), True
+    except ValueError:
+        pass
+    start = s.find("{")
+    if start >= 0:
+        depth = 0
+        in_str = False
+        esc = False
+        for i in range(start, len(s)):
+            ch = s[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        obj = json.loads(s[start : i + 1])
+                    except ValueError:
+                        break
+                    if isinstance(obj, dict):
+                        return json.dumps(obj, ensure_ascii=False), True
+                    break
+    return text, False
 
 
 def normalize_stop_sequences(stop) -> list[str]:
@@ -160,7 +423,9 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
     if not isinstance(messages, list) or len(messages) == 0:
         raise ValueError("'messages' must be a non-empty list of chat message objects")
     for idx, msg in enumerate(messages):
-        if not isinstance(msg, dict) or "role" not in msg or "content" not in msg:
+        if not isinstance(msg, dict) or "role" not in msg:
+            raise ValueError(f"messages[{idx}] must be an object with 'role' and 'content'")
+        if "content" not in msg and not (msg.get("role") == "assistant" and msg.get("tool_calls")):
             raise ValueError(f"messages[{idx}] must be an object with 'role' and 'content'")
 
     model = str(payload.get("model") or default_model)
@@ -204,11 +469,17 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
             raise ValueError("'seed' must be an integer or null") from exc
 
     stop = normalize_stop_sequences(payload.get("stop"))
+    tools = _normalize_tools(payload.get("tools"))
+    tool_choice = normalize_tool_choice(payload.get("tool_choice"), tools)
+    response_format = normalize_response_format(payload.get("response_format"))
 
     return {
         "model": model,
         "messages": messages,
         "stop": stop,
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "response_format": response_format,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "top_p": top_p,
@@ -256,14 +527,18 @@ def build_completion_response(
     tok_per_s: float | None = None,
     cached_tokens: int = 0,
     completion: bool = False,
+    tool_calls: list[dict] | None = None,
 ) -> dict:
     """Build a standard OpenAI chat.completion (or text_completion) JSON response dict."""
     if completion:
         choice = {"index": 0, "text": content, "logprobs": None, "finish_reason": finish_reason}
     else:
+        message = {"role": "assistant", "content": content}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
         choice = {
             "index": 0,
-            "message": {"role": "assistant", "content": content},
+            "message": message,
             "finish_reason": finish_reason,
         }
     resp = {
@@ -366,6 +641,7 @@ class W4A16ServerEngine:
         checkpoint: str | None = None,
         device: str = "cuda",
         prefix_cache: bool = True,
+        prefill_chunk_size: int | None = 32,
     ) -> "W4A16ServerEngine":
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -398,6 +674,7 @@ class W4A16ServerEngine:
             kv_cache_dtype=kv_cache_dtype,
             kv_quant_mode=kv_quant_mode,
             kv_group_size=kv_group_size,
+            **({"prefill_chunk_size": prefill_chunk_size} if hasattr(w4, "plan_prefill_steps") else {}),
         )
         # Collect EOS ids from both tokenizer and model generation_config if present.
         eos_set: list[int] = []
@@ -435,6 +712,7 @@ class W4A16ServerEngine:
             "group_size": self.group_size,
             "max_cache_len": getattr(self.decoder, "max_cache_len", 0),
             "prefix_cache": self.prefix_cache,
+            "prefill_chunk_size": getattr(self.decoder, "prefill_chunk_size", None),
         }
 
     def models_info(self) -> dict:
@@ -459,10 +737,20 @@ class W4A16ServerEngine:
         elif isinstance(req.get("prompt"), str):
             input_ids = self.tokenizer(req["prompt"], return_tensors="pt")["input_ids"]
         else:
-            prompt = format_chat_prompt(req["messages"], self.tokenizer)
+            prompt = format_chat_prompt(
+                req["messages"],
+                self.tokenizer,
+                tools=req.get("tools"),
+                tool_choice=req.get("tool_choice", "auto"),
+                response_format=req.get("response_format", "text"),
+            )
             input_ids = self.tokenizer(prompt, return_tensors="pt")["input_ids"]
         prompt_tokens = int(input_ids.shape[1])
         stop_filter = StopSequenceFilter(req.get("stop"))
+        tools_active = bool(req.get("tools")) and req.get("tool_choice", "auto") != "none" and not isinstance(req.get("prompt"), (str, list))
+        json_mode = req.get("response_format", "text") == "json_object" and not isinstance(req.get("prompt"), (str, list))
+        buffered = tools_active or json_mode
+        buffered_parts: list[str] = []
 
         max_cache_len = int(self.decoder.max_cache_len)
         if prompt_tokens >= max_cache_len:
@@ -516,7 +804,10 @@ class W4A16ServerEngine:
                     emitted_text = decoded
                     safe = stop_filter.push(delta)
                     if safe:
-                        yield {"type": "delta", "text": safe}
+                        if buffered:
+                            buffered_parts.append(safe)
+                        else:
+                            yield {"type": "delta", "text": safe}
                     if stop_filter.stopped:
                         finish_reason = "stop"
                         break
@@ -529,12 +820,34 @@ class W4A16ServerEngine:
                 if len(final_decoded) > len(emitted_text):
                     safe = stop_filter.push(final_decoded[len(emitted_text):])
                     if safe:
-                        yield {"type": "delta", "text": safe}
+                        if buffered:
+                            buffered_parts.append(safe)
+                        else:
+                            yield {"type": "delta", "text": safe}
                     if stop_filter.stopped:
                         finish_reason = "stop"
                 tail = stop_filter.flush()
                 if tail:
-                    yield {"type": "delta", "text": tail}
+                    if buffered:
+                        buffered_parts.append(tail)
+                    else:
+                        yield {"type": "delta", "text": tail}
+
+            tool_calls: list[dict] = []
+            if buffered:
+                full_text = "".join(buffered_parts)
+                if tools_active:
+                    tool_calls, content = parse_tool_calls(full_text)
+                    if tool_calls:
+                        finish_reason = "tool_calls"
+                        if content:
+                            yield {"type": "delta", "text": content}
+                        yield {"type": "tool_calls", "tool_calls": tool_calls}
+                    elif full_text:
+                        yield {"type": "delta", "text": full_text}
+                elif full_text:
+                    cleaned, _valid = extract_json_object(full_text)
+                    yield {"type": "delta", "text": cleaned}
 
             total_s = time.perf_counter() - t_start
             total_ms = total_s * 1000.0
@@ -550,6 +863,7 @@ class W4A16ServerEngine:
             "ttft_ms": ttft_ms if ttft_ms is not None else total_ms,
             "total_ms": total_ms,
             "tok_per_s": tok_per_s,
+            "tool_calls": tool_calls,
         }
 
     def close(self) -> None:
@@ -646,10 +960,13 @@ def create_server(
             if not req["stream"]:
                 parts: list[str] = []
                 done_ev: dict = {}
+                tool_calls: list[dict] = []
                 try:
                     for ev in engine.stream_chat(req):
                         if ev["type"] == "delta":
                             parts.append(ev["text"])
+                        elif ev["type"] == "tool_calls":
+                            tool_calls = ev["tool_calls"]
                         elif ev["type"] == "done":
                             done_ev = ev
                 except ValueError as exc:
@@ -672,7 +989,10 @@ def create_server(
                     tok_per_s=done_ev.get("tok_per_s"),
                     cached_tokens=done_ev.get("cached_tokens", 0),
                     completion=is_completion,
+                    tool_calls=tool_calls or None,
                 )
+                if tool_calls and not parts:
+                    resp["choices"][0]["message"]["content"] = None
                 self._send_json(HTTPStatus.OK, resp)
                 return
 
@@ -710,7 +1030,25 @@ def create_server(
                     )
 
                 def _handle_event(ev: dict) -> None:
-                    if ev["type"] == "delta" and ev["text"]:
+                    if ev["type"] == "tool_calls":
+                        deltas = [
+                            {
+                                "index": i,
+                                "id": tc["id"],
+                                "type": "function",
+                                "function": {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]},
+                            }
+                            for i, tc in enumerate(ev["tool_calls"])
+                        ]
+                        _write_sse(
+                            format_sse_chunk(
+                                completion_id=completion_id,
+                                created=created,
+                                model=model_id,
+                                delta={"tool_calls": deltas},
+                            )
+                        )
+                    elif ev["type"] == "delta" and ev["text"]:
                         _write_sse(
                             format_sse_chunk(
                                 completion_id=completion_id,
@@ -784,6 +1122,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cuda", help="Target device (default: cuda)")
     p.add_argument("--quiet", action="store_true", help="Suppress per-request access logs")
     p.add_argument(
+        "--prefill-chunk-size",
+        type=int,
+        default=32,
+        help="CUDA-Graph chunked prefill size for B=1 short suffixes (default: 32; 0 disables)",
+    )
+    p.add_argument(
         "--no-prefix-cache",
         action="store_true",
         help="Disable multi-turn prefix KV-cache reuse (enabled by default)",
@@ -811,6 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint=args.checkpoint,
         device=args.device,
         prefix_cache=not args.no_prefix_cache,
+        prefill_chunk_size=args.prefill_chunk_size,
     )
     server = create_server(engine, host=args.host, port=args.port, quiet=args.quiet)
     actual_host, actual_port = server.server_address[:2]

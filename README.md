@@ -4,6 +4,45 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v0.9.0: CUDA-Graph Chunked Prefill, OpenAI Tool Calling & JSON Mode
+
+v0.9.0 adds an optional CUDA-Graphed short-suffix prefill to CUDAGraphDecoder (B=1). prefill_chunk_size=32 (the default) captures fixed-shape prefill graphs for 32, 16, 8, 4 and 2 tokens that share the decode graph's memory pool and the same static KV cache; prefill_chunk_size=0 or None keeps the v0.8.0 eager prefill. For a suffix that can be covered by at most two captured graph replays (including the existing 1-token decode graph), the suffix is replayed through those graphs; otherwise, and for long cold prefills, the eager path is used. Prefix KV-cache reuse, stale-tail zeroing, fp16 StaticCache and int8 Int8StaticCache all work unchanged.
+
+~~~python
+decoder = CUDAGraphDecoder(model, batch_size=1, max_cache_len=2048, prefill_chunk_size=32)
+logits = decoder.prefill(turn2_ids, reuse_prefix=True)
+~~~
+
+w4a16-serve enables prefill_chunk_size=32 by default (--prefill-chunk-size 0 disables it) and adds OpenAI tools / tool_choice ("auto", "none", "required", or a named function) to POST /v1/chat/completions. Tool definitions are passed to tokenizer.apply_chat_template(..., tools=tools), with a system-prompt fallback when a tokenizer does not accept tools. Qwen2.5/Hermes-style <tool_call> blocks are returned as message.tool_calls (id "call_...", type "function", arguments as a JSON string) with finish_reason "tool_calls", for stream: false and as delta.tool_calls for stream: true. Malformed tool-call text is returned as normal assistant content. response_format {"type": "json_object"} asks for a single JSON object and strips markdown fences or surrounding text when a valid object can be extracted.
+
+### Verified RTX 4060 CUDA-Graph Prefill TTFT (Qwen/Qwen2.5-0.5B-Instruct, w4a16 g=128, bench_v090_cg_prefill.json)
+
+Median prefill() time over 9 runs. Warm turns reuse the system prompt and prefill a 32-token or 4-token suffix.
+
+| KV cache | System prompt | Case | Eager TTFT (ms) | CUDA-Graph TTFT (ms) | Speedup |
+| --- | ---: | --- | ---: | ---: | ---: |
+| fp16 | 256 | cold | 45.65 | 45.68 | 1.00x |
+| fp16 | 256 | warm +32 | 38.59 | 21.37 | 1.81x |
+| fp16 | 256 | warm +4 | 38.83 | 16.94 | 2.29x |
+| fp16 | 512 | warm +32 | 38.65 | 21.36 | 1.81x |
+| fp16 | 512 | warm +4 | 38.87 | 16.96 | 2.29x |
+| fp16 | 1024 | cold | 120.46 | 120.45 | 1.00x |
+| fp16 | 1024 | warm +32 | 38.66 | 21.37 | 1.81x |
+| fp16 | 1024 | warm +4 | 38.86 | 17.04 | 2.28x |
+| int8-asym | 256 | warm +32 | 50.10 | 25.06 | 2.00x |
+| int8-asym | 256 | warm +4 | 50.09 | 20.87 | 2.40x |
+| int8-asym | 512 | warm +32 | 50.00 | 25.13 | 1.99x |
+| int8-asym | 512 | warm +4 | 50.08 | 20.82 | 2.41x |
+| int8-asym | 1024 | cold | 125.30 | 125.27 | 1.00x |
+| int8-asym | 1024 | warm +32 | 49.93 | 25.23 | 1.98x |
+| int8-asym | 1024 | warm +4 | 50.13 | 20.87 | 2.40x |
+
+Exactness: warm CUDA-Graph or eager prefix-reuse prefill vs cold eager prefill matched 32/32 greedy tokens for grow (200 -> 260), shrink (300 -> 272, 256 shared), identical prompts, and divergence after 150 shared tokens, for both fp16 and int8-asym. Logits max_diff was 0.016-0.036 (fp16) and 0.051-0.285 (int8-asym), from fp16 kernel-shape rounding on a shorter suffix.
+
+Capture and memory: the extra prefill graphs share the decode graph pool. Decoder peak allocation was 43.1 MB eager vs 35.4 MB with chunked graphs (fp16) and 18.4 MB vs 27.3 MB (int8-asym); capture time was 1.38 s vs 0.98 s (fp16) and 0.25 s vs 1.18 s (int8-asym), with the first decoder also paying one-time kernel startup.
+
+Live w4a16-serve multi-turn /v1/chat/completions (about 1100-token system prompt): int8-asym warm HTTP TTFT 52.62 ms with chunked prefill vs 60.34 ms eager on the turn whose suffix fit two graph replays; later turns with a 14-token suffix stayed on eager prefill (about 60 ms both). fp16 warm HTTP TTFT was 47.42-49.00 ms with chunked prefill vs 48.74-49.05 ms eager. Tool calls returned get_weather with arguments {"city": "Sydney"} and finish_reason "tool_calls" for stream: false and stream: true, including a named tool_choice; tool_choice "none" returned plain text. response_format json_object returned valid JSON such as {"name": "Sydney", "population": 3000000} for both streaming and non-streaming requests.
+
 ## v0.8.0: Multi-Turn Prefix KV-Cache Reuse, Stop Sequences & /v1/completions
 
 v0.8.0 adds **prefix KV-cache reuse** to CUDAGraphDecoder: with reuse_prefix=True (B=1), the longest common prefix between the tokens already in the static KV cache and the new prompt is kept, the cache is rewound to that prefix, and only the new suffix is prefilled (at least one token is always recomputed so the last-token logits are fresh). KV entries at positions >= prompt_len are zeroed on reuse, so a longer previous turn can never leak stale keys/values into attention (verified with a shorter-turn-after-longer-turn case and by poisoning the stale tail). Works with both fp16 StaticCache and int8 Int8StaticCache.

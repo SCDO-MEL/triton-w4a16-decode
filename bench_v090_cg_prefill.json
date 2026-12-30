@@ -1,0 +1,1067 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "quantization": "w4a16 g=128",
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "torch": "2.9.1+cu128",
+  "max_cache_len": 1400,
+  "reps": 9,
+  "timing": "median prefill() wall time in ms, CUDA synchronized, B=1",
+  "configs": {
+    "fp16": {
+      "eager": {
+        "prefill_chunk_size": null,
+        "prefill_graph_sizes": [],
+        "capture_s": 1.381,
+        "decoder_peak_alloc_mb": 43.1,
+        "kv_cache_mb": 17.2
+      },
+      "cudagraph": {
+        "prefill_chunk_size": 32,
+        "prefill_graph_sizes": [
+          32,
+          16,
+          8,
+          4,
+          2
+        ],
+        "capture_s": 0.98,
+        "decoder_peak_alloc_mb": 35.4,
+        "kv_cache_mb": 17.2
+      },
+      "rows": [
+        {
+          "system_tokens": 256,
+          "case": "cold",
+          "prompt_tokens": 288,
+          "eager_ttft_ms": 45.65,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 0,
+          "eager_suffix_tokens": 288,
+          "eager_prefill_peak_extra_mb": 16.5,
+          "cudagraph_ttft_ms": 45.68,
+          "cudagraph_mode": "eager",
+          "cudagraph_cached_tokens": 0,
+          "cudagraph_suffix_tokens": 288,
+          "cudagraph_prefill_peak_extra_mb": 16.5,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.0
+        },
+        {
+          "system_tokens": 256,
+          "case": "warm+32",
+          "prompt_tokens": 288,
+          "eager_ttft_ms": 38.59,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 256,
+          "eager_suffix_tokens": 32,
+          "eager_prefill_peak_extra_mb": 0.3,
+          "cudagraph_ttft_ms": 21.37,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 256,
+          "cudagraph_suffix_tokens": 32,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.81
+        },
+        {
+          "system_tokens": 256,
+          "case": "warm+4",
+          "prompt_tokens": 260,
+          "eager_ttft_ms": 38.83,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 256,
+          "eager_suffix_tokens": 4,
+          "eager_prefill_peak_extra_mb": 0.3,
+          "cudagraph_ttft_ms": 16.94,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 256,
+          "cudagraph_suffix_tokens": 4,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 2.29
+        },
+        {
+          "system_tokens": 512,
+          "case": "cold",
+          "prompt_tokens": 544,
+          "eager_ttft_ms": 68.01,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 0,
+          "eager_suffix_tokens": 544,
+          "eager_prefill_peak_extra_mb": 23.3,
+          "cudagraph_ttft_ms": 67.93,
+          "cudagraph_mode": "eager",
+          "cudagraph_cached_tokens": 0,
+          "cudagraph_suffix_tokens": 544,
+          "cudagraph_prefill_peak_extra_mb": 23.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.0
+        },
+        {
+          "system_tokens": 512,
+          "case": "warm+32",
+          "prompt_tokens": 544,
+          "eager_ttft_ms": 38.65,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 512,
+          "eager_suffix_tokens": 32,
+          "eager_prefill_peak_extra_mb": 0.3,
+          "cudagraph_ttft_ms": 21.36,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 512,
+          "cudagraph_suffix_tokens": 32,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.81
+        },
+        {
+          "system_tokens": 512,
+          "case": "warm+4",
+          "prompt_tokens": 516,
+          "eager_ttft_ms": 38.87,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 512,
+          "eager_suffix_tokens": 4,
+          "eager_prefill_peak_extra_mb": 0.3,
+          "cudagraph_ttft_ms": 16.96,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 512,
+          "cudagraph_suffix_tokens": 4,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0273,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 2.29
+        },
+        {
+          "system_tokens": 1024,
+          "case": "cold",
+          "prompt_tokens": 1056,
+          "eager_ttft_ms": 120.46,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 0,
+          "eager_suffix_tokens": 1056,
+          "eager_prefill_peak_extra_mb": 39.0,
+          "cudagraph_ttft_ms": 120.45,
+          "cudagraph_mode": "eager",
+          "cudagraph_cached_tokens": 0,
+          "cudagraph_suffix_tokens": 1056,
+          "cudagraph_prefill_peak_extra_mb": 39.0,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.0
+        },
+        {
+          "system_tokens": 1024,
+          "case": "warm+32",
+          "prompt_tokens": 1056,
+          "eager_ttft_ms": 38.66,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 1024,
+          "eager_suffix_tokens": 32,
+          "eager_prefill_peak_extra_mb": 0.3,
+          "cudagraph_ttft_ms": 21.37,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 1024,
+          "cudagraph_suffix_tokens": 32,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.81
+        },
+        {
+          "system_tokens": 1024,
+          "case": "warm+4",
+          "prompt_tokens": 1028,
+          "eager_ttft_ms": 38.86,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 1024,
+          "eager_suffix_tokens": 4,
+          "eager_prefill_peak_extra_mb": 0.3,
+          "cudagraph_ttft_ms": 17.04,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 1024,
+          "cudagraph_suffix_tokens": 4,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 2.28
+        }
+      ]
+    },
+    "int8-asym": {
+      "eager": {
+        "prefill_chunk_size": null,
+        "prefill_graph_sizes": [],
+        "capture_s": 0.245,
+        "decoder_peak_alloc_mb": 18.4,
+        "kv_cache_mb": 9.14
+      },
+      "cudagraph": {
+        "prefill_chunk_size": 32,
+        "prefill_graph_sizes": [
+          32,
+          16,
+          8,
+          4,
+          2
+        ],
+        "capture_s": 1.179,
+        "decoder_peak_alloc_mb": 27.3,
+        "kv_cache_mb": 9.14
+      },
+      "rows": [
+        {
+          "system_tokens": 256,
+          "case": "cold",
+          "prompt_tokens": 288,
+          "eager_ttft_ms": 52.68,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 0,
+          "eager_suffix_tokens": 288,
+          "eager_prefill_peak_extra_mb": 16.5,
+          "cudagraph_ttft_ms": 50.3,
+          "cudagraph_mode": "eager",
+          "cudagraph_cached_tokens": 0,
+          "cudagraph_suffix_tokens": 288,
+          "cudagraph_prefill_peak_extra_mb": 16.5,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.05
+        },
+        {
+          "system_tokens": 256,
+          "case": "warm+32",
+          "prompt_tokens": 288,
+          "eager_ttft_ms": 50.1,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 256,
+          "eager_suffix_tokens": 32,
+          "eager_prefill_peak_extra_mb": 0.7,
+          "cudagraph_ttft_ms": 25.06,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 256,
+          "cudagraph_suffix_tokens": 32,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 2.0
+        },
+        {
+          "system_tokens": 256,
+          "case": "warm+4",
+          "prompt_tokens": 260,
+          "eager_ttft_ms": 50.09,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 256,
+          "eager_suffix_tokens": 4,
+          "eager_prefill_peak_extra_mb": 0.7,
+          "cudagraph_ttft_ms": 20.87,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 256,
+          "cudagraph_suffix_tokens": 4,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 2.4
+        },
+        {
+          "system_tokens": 512,
+          "case": "cold",
+          "prompt_tokens": 544,
+          "eager_ttft_ms": 72.48,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 0,
+          "eager_suffix_tokens": 544,
+          "eager_prefill_peak_extra_mb": 23.3,
+          "cudagraph_ttft_ms": 72.54,
+          "cudagraph_mode": "eager",
+          "cudagraph_cached_tokens": 0,
+          "cudagraph_suffix_tokens": 544,
+          "cudagraph_prefill_peak_extra_mb": 23.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.0
+        },
+        {
+          "system_tokens": 512,
+          "case": "warm+32",
+          "prompt_tokens": 544,
+          "eager_ttft_ms": 50.0,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 512,
+          "eager_suffix_tokens": 32,
+          "eager_prefill_peak_extra_mb": 0.7,
+          "cudagraph_ttft_ms": 25.13,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 512,
+          "cudagraph_suffix_tokens": 32,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.99
+        },
+        {
+          "system_tokens": 512,
+          "case": "warm+4",
+          "prompt_tokens": 516,
+          "eager_ttft_ms": 50.08,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 512,
+          "eager_suffix_tokens": 4,
+          "eager_prefill_peak_extra_mb": 0.7,
+          "cudagraph_ttft_ms": 20.82,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 512,
+          "cudagraph_suffix_tokens": 4,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 2.41
+        },
+        {
+          "system_tokens": 1024,
+          "case": "cold",
+          "prompt_tokens": 1056,
+          "eager_ttft_ms": 125.3,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 0,
+          "eager_suffix_tokens": 1056,
+          "eager_prefill_peak_extra_mb": 39.0,
+          "cudagraph_ttft_ms": 125.27,
+          "cudagraph_mode": "eager",
+          "cudagraph_cached_tokens": 0,
+          "cudagraph_suffix_tokens": 1056,
+          "cudagraph_prefill_peak_extra_mb": 39.0,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.0
+        },
+        {
+          "system_tokens": 1024,
+          "case": "warm+32",
+          "prompt_tokens": 1056,
+          "eager_ttft_ms": 49.93,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 1024,
+          "eager_suffix_tokens": 32,
+          "eager_prefill_peak_extra_mb": 0.7,
+          "cudagraph_ttft_ms": 25.23,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 1024,
+          "cudagraph_suffix_tokens": 32,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 1.98
+        },
+        {
+          "system_tokens": 1024,
+          "case": "warm+4",
+          "prompt_tokens": 1028,
+          "eager_ttft_ms": 50.13,
+          "eager_mode": "eager",
+          "eager_cached_tokens": 1024,
+          "eager_suffix_tokens": 4,
+          "eager_prefill_peak_extra_mb": 0.7,
+          "cudagraph_ttft_ms": 20.87,
+          "cudagraph_mode": "cudagraph",
+          "cudagraph_cached_tokens": 1024,
+          "cudagraph_suffix_tokens": 4,
+          "cudagraph_prefill_peak_extra_mb": 0.3,
+          "logits_max_diff": 0.0439,
+          "greedy_match_vs_eager": "32/32",
+          "speedup": 2.4
+        }
+      ]
+    }
+  },
+  "exactness": [
+    {
+      "kv": "fp16",
+      "case": "grow",
+      "turn1_tokens": 200,
+      "turn2_tokens": 260,
+      "cached_tokens": 200,
+      "prefill_mode": "eager",
+      "greedy_match_vs_cold_eager": "32/32",
+      "logits_max_diff": 0.0352
+    },
+    {
+      "kv": "fp16",
+      "case": "shrink_300_to_272",
+      "turn1_tokens": 300,
+      "turn2_tokens": 272,
+      "cached_tokens": 256,
+      "prefill_mode": "cudagraph",
+      "greedy_match_vs_cold_eager": "32/32",
+      "logits_max_diff": 0.0156
+    },
+    {
+      "kv": "fp16",
+      "case": "identical",
+      "turn1_tokens": 300,
+      "turn2_tokens": 300,
+      "cached_tokens": 299,
+      "prefill_mode": "cudagraph",
+      "greedy_match_vs_cold_eager": "32/32",
+      "logits_max_diff": 0.0356
+    },
+    {
+      "kv": "fp16",
+      "case": "diverge_after_150",
+      "turn1_tokens": 300,
+      "turn2_tokens": 270,
+      "cached_tokens": 150,
+      "prefill_mode": "eager",
+      "greedy_match_vs_cold_eager": "32/32",
+      "logits_max_diff": 0.0254
+    },
+    {
+      "kv": "int8-asym",
+      "case": "grow",
+      "turn1_tokens": 200,
+      "turn2_tokens": 260,
+      "cached_tokens": 200,
+      "prefill_mode": "eager",
+      "greedy_match_vs_cold_eager": "32/32",
+      "logits_max_diff": 0.2432
+    },
+    {
+      "kv": "int8-asym",
+      "case": "shrink_300_to_272",
+      "turn1_tokens": 300,
+      "turn2_tokens": 272,
+      "cached_tokens": 256,
+      "prefill_mode": "cudagraph",
+      "greedy_match_vs_cold_eager": "32/32",
+      "logits_max_diff": 0.2578
+    },
+    {
+      "kv": "int8-asym",
+      "case": "identical",
+      "turn1_tokens": 300,
+      "turn2_tokens": 300,
+      "cached_tokens": 299,
+      "prefill_mode": "cudagraph",
+      "greedy_match_vs_cold_eager": "32/32",
+      "logits_max_diff": 0.0508
+    },
+    {
+      "kv": "int8-asym",
+      "case": "diverge_after_150",
+      "turn1_tokens": 300,
+      "turn2_tokens": 270,
+      "cached_tokens": 150,
+      "prefill_mode": "eager",
+      "greedy_match_vs_cold_eager": "32/32",
+      "logits_max_diff": 0.2852
+    }
+  ],
+  "tail_crossover": [
+    {
+      "kv": "fp16",
+      "suffix_tokens": 1,
+      "plan": [
+        1
+      ],
+      "eager": 98.1,
+      "eager_mode": "eager",
+      "cudagraph": 78.66,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 2,
+      "plan": [
+        2
+      ],
+      "eager": 101.58,
+      "eager_mode": "eager",
+      "cudagraph": 79.85,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 3,
+      "plan": [
+        2,
+        1
+      ],
+      "eager": 101.69,
+      "eager_mode": "eager",
+      "cudagraph": 92.96,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 4,
+      "plan": [
+        4
+      ],
+      "eager": 101.68,
+      "eager_mode": "eager",
+      "cudagraph": 79.72,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 5,
+      "plan": [
+        4,
+        1
+      ],
+      "eager": 101.62,
+      "eager_mode": "eager",
+      "cudagraph": 92.8,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 8,
+      "plan": [
+        8
+      ],
+      "eager": 101.71,
+      "eager_mode": "eager",
+      "cudagraph": 79.84,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 16,
+      "plan": [
+        16
+      ],
+      "eager": 101.75,
+      "eager_mode": "eager",
+      "cudagraph": 80.02,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 17,
+      "plan": [
+        16,
+        1
+      ],
+      "eager": 101.13,
+      "eager_mode": "eager",
+      "cudagraph": 93.28,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 32,
+      "plan": [
+        32
+      ],
+      "eager": 101.44,
+      "eager_mode": "eager",
+      "cudagraph": 84.32,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 33,
+      "plan": [
+        32,
+        1
+      ],
+      "eager": 102.35,
+      "eager_mode": "eager",
+      "cudagraph": 97.46,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 36,
+      "plan": [
+        32,
+        4
+      ],
+      "eager": 102.24,
+      "eager_mode": "eager",
+      "cudagraph": 101.07,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 48,
+      "plan": [
+        32,
+        16
+      ],
+      "eager": 100.19,
+      "eager_mode": "eager",
+      "cudagraph": 100.88,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 64,
+      "plan": [
+        32,
+        32
+      ],
+      "eager": 100.44,
+      "eager_mode": "eager",
+      "cudagraph": 105.29,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 65,
+      "plan": null,
+      "eager": 102.76,
+      "eager_mode": "eager",
+      "cudagraph": 102.6,
+      "cudagraph_mode": "eager"
+    },
+    {
+      "kv": "fp16",
+      "suffix_tokens": 96,
+      "plan": null,
+      "eager": 102.86,
+      "eager_mode": "eager",
+      "cudagraph": 102.83,
+      "cudagraph_mode": "eager"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 1,
+      "plan": [
+        1
+      ],
+      "eager": 113.74,
+      "eager_mode": "eager",
+      "cudagraph": 84.3,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 2,
+      "plan": [
+        2
+      ],
+      "eager": 117.22,
+      "eager_mode": "eager",
+      "cudagraph": 87.98,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 3,
+      "plan": [
+        2,
+        1
+      ],
+      "eager": 117.38,
+      "eager_mode": "eager",
+      "cudagraph": 102.13,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 4,
+      "plan": [
+        4
+      ],
+      "eager": 117.33,
+      "eager_mode": "eager",
+      "cudagraph": 88.27,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 5,
+      "plan": [
+        4,
+        1
+      ],
+      "eager": 117.49,
+      "eager_mode": "eager",
+      "cudagraph": 102.29,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 8,
+      "plan": [
+        8
+      ],
+      "eager": 117.51,
+      "eager_mode": "eager",
+      "cudagraph": 88.32,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 16,
+      "plan": [
+        16
+      ],
+      "eager": 117.64,
+      "eager_mode": "eager",
+      "cudagraph": 88.38,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 17,
+      "plan": [
+        16,
+        1
+      ],
+      "eager": 117.3,
+      "eager_mode": "eager",
+      "cudagraph": 102.54,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 32,
+      "plan": [
+        32
+      ],
+      "eager": 117.55,
+      "eager_mode": "eager",
+      "cudagraph": 92.47,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 33,
+      "plan": [
+        32,
+        1
+      ],
+      "eager": 115.94,
+      "eager_mode": "eager",
+      "cudagraph": 106.6,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 36,
+      "plan": [
+        32,
+        4
+      ],
+      "eager": 116.16,
+      "eager_mode": "eager",
+      "cudagraph": 110.5,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 48,
+      "plan": [
+        32,
+        16
+      ],
+      "eager": 116.21,
+      "eager_mode": "eager",
+      "cudagraph": 110.61,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 64,
+      "plan": [
+        32,
+        32
+      ],
+      "eager": 116.39,
+      "eager_mode": "eager",
+      "cudagraph": 114.62,
+      "cudagraph_mode": "cudagraph"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 65,
+      "plan": null,
+      "eager": 116.34,
+      "eager_mode": "eager",
+      "cudagraph": 118.52,
+      "cudagraph_mode": "eager"
+    },
+    {
+      "kv": "int8-asym",
+      "suffix_tokens": 96,
+      "plan": null,
+      "eager": 118.73,
+      "eager_mode": "eager",
+      "cudagraph": 118.87,
+      "cudagraph_mode": "eager"
+    }
+  ],
+  "server": {
+    "int8-asym_cg": {
+      "health_prefill_chunk_size": 32,
+      "turns": [
+        {
+          "turn": 1,
+          "http_ttft_ms": 143.38,
+          "cached_tokens": 0,
+          "prompt_tokens": 1096,
+          "text": "Hello! Welcome to our world."
+        },
+        {
+          "turn": 2,
+          "http_ttft_ms": 52.62,
+          "cached_tokens": 1103,
+          "prompt_tokens": 1121,
+          "text": "Goodbye! Have a great day!"
+        },
+        {
+          "turn": 3,
+          "http_ttft_ms": 60.47,
+          "cached_tokens": 1129,
+          "prompt_tokens": 1143,
+          "text": "Red."
+        },
+        {
+          "turn": 4,
+          "http_ttft_ms": 59.62,
+          "cached_tokens": 1145,
+          "prompt_tokens": 1159,
+          "text": "Cat."
+        }
+      ],
+      "tools": {
+        "non_stream": {
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_66fb77b01ad048718606649c",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Sydney\"}"
+                }
+              }
+            ]
+          },
+          "finish_reason": "tool_calls"
+        },
+        "stream": {
+          "text": "",
+          "tool_calls": [
+            {
+              "index": 0,
+              "id": "call_4728eb7dfedc4cbb97464767",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Sydney\"}"
+              }
+            }
+          ],
+          "finish_reason": "tool_calls"
+        },
+        "named_tool_choice": {
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_d33abb394b66420ead0c3cf4",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Sydney\"}"
+                }
+              }
+            ]
+          },
+          "finish_reason": "tool_calls"
+        },
+        "tool_choice_none": {
+          "message": {
+            "role": "assistant",
+            "content": "Based on the information provided, the weather in Sydney is described as \"sunny and warm with a few clouds.\""
+          },
+          "finish_reason": "stop"
+        }
+      },
+      "json_object": {
+        "non_stream_content": "{\"name\": \"Sydney\", \"population\": 4000000}",
+        "non_stream_valid_json": true,
+        "stream_content": "{\"name\": \"Sydney\", \"population\": 3000000}",
+        "stream_valid_json": true,
+        "finish_reason": "stop"
+      }
+    },
+    "int8-asym_eager": {
+      "health_prefill_chunk_size": null,
+      "turns": [
+        {
+          "turn": 1,
+          "http_ttft_ms": 134.45,
+          "cached_tokens": 0,
+          "prompt_tokens": 1096,
+          "text": "Hello! Welcome to our world."
+        },
+        {
+          "turn": 2,
+          "http_ttft_ms": 60.34,
+          "cached_tokens": 1103,
+          "prompt_tokens": 1121,
+          "text": "Goodbye! Have a great day!"
+        },
+        {
+          "turn": 3,
+          "http_ttft_ms": 60.29,
+          "cached_tokens": 1129,
+          "prompt_tokens": 1143,
+          "text": "Red."
+        },
+        {
+          "turn": 4,
+          "http_ttft_ms": 60.36,
+          "cached_tokens": 1145,
+          "prompt_tokens": 1159,
+          "text": "Cat."
+        }
+      ]
+    },
+    "fp16_cg": {
+      "health_prefill_chunk_size": 32,
+      "turns": [
+        {
+          "turn": 1,
+          "http_ttft_ms": 125.9,
+          "cached_tokens": 0,
+          "prompt_tokens": 1096,
+          "text": "Hello! How can I assist you today?"
+        },
+        {
+          "turn": 2,
+          "http_ttft_ms": 47.42,
+          "cached_tokens": 1105,
+          "prompt_tokens": 1123,
+          "text": "Goodbye! Take care."
+        },
+        {
+          "turn": 3,
+          "http_ttft_ms": 49.0,
+          "cached_tokens": 1129,
+          "prompt_tokens": 1143,
+          "text": "Blue."
+        },
+        {
+          "turn": 4,
+          "http_ttft_ms": 48.97,
+          "cached_tokens": 1145,
+          "prompt_tokens": 1159,
+          "text": "Cat."
+        }
+      ],
+      "tools": {
+        "non_stream": {
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_01376ebc1eec4ad5b9059e66",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Sydney\"}"
+                }
+              }
+            ]
+          },
+          "finish_reason": "tool_calls"
+        },
+        "stream": {
+          "text": "",
+          "tool_calls": [
+            {
+              "index": 0,
+              "id": "call_b0432a3b724843b288f44e8d",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Sydney\"}"
+              }
+            }
+          ],
+          "finish_reason": "tool_calls"
+        },
+        "named_tool_choice": {
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_49d66a51934a49549579d714",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Sydney\"}"
+                }
+              }
+            ]
+          },
+          "finish_reason": "tool_calls"
+        },
+        "tool_choice_none": {
+          "message": {
+            "role": "assistant",
+            "content": "Based on the tool, the weather in Sydney is sunny and warm with temperatures ranging from 20\u00b0C to 30\u00b0C. The sky is mostly clear"
+          },
+          "finish_reason": "length"
+        }
+      },
+      "json_object": {
+        "non_stream_content": "{\"name\": \"Sydney\", \"population\": 3000000}",
+        "non_stream_valid_json": true,
+        "stream_content": "{\"name\": \"Sydney\", \"population\": 3000000}",
+        "stream_valid_json": true,
+        "finish_reason": "stop"
+      }
+    },
+    "fp16_eager": {
+      "health_prefill_chunk_size": null,
+      "turns": [
+        {
+          "turn": 1,
+          "http_ttft_ms": 127.17,
+          "cached_tokens": 0,
+          "prompt_tokens": 1096,
+          "text": "Hello! How can I assist you today?"
+        },
+        {
+          "turn": 2,
+          "http_ttft_ms": 48.74,
+          "cached_tokens": 1105,
+          "prompt_tokens": 1123,
+          "text": "Goodbye! Take care."
+        },
+        {
+          "turn": 3,
+          "http_ttft_ms": 48.97,
+          "cached_tokens": 1129,
+          "prompt_tokens": 1143,
+          "text": "Blue."
+        },
+        {
+          "turn": 4,
+          "http_ttft_ms": 49.05,
+          "cached_tokens": 1145,
+          "prompt_tokens": 1159,
+          "text": "Cat."
+        }
+      ]
+    }
+  }
+}

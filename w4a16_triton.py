@@ -1959,6 +1959,88 @@ def rewind_static_cache(cache, length: int, zero_from: int | None = None) -> Non
                 t[:, :, start:, ...].zero_()
 
 
+def resolve_prefill_chunk_sizes(
+    prefill_chunk_size: int | Sequence[int] | None,
+    batch_size: int,
+    max_cache_len: int,
+) -> tuple[int, ...]:
+    """Resolve prefill_chunk_size into a descending tuple of CUDA-Graph chunk sizes (> 1) for B=1."""
+    if prefill_chunk_size is None or prefill_chunk_size is False:
+        return ()
+    if isinstance(prefill_chunk_size, bool):
+        raise ValueError("prefill_chunk_size must be an int, sequence of ints, or None")
+    if isinstance(prefill_chunk_size, int):
+        if prefill_chunk_size == 0:
+            return ()
+        if prefill_chunk_size < 0:
+            raise ValueError(f"prefill_chunk_size must be >= 0, got {prefill_chunk_size}")
+        if batch_size != 1:
+            return ()
+        if prefill_chunk_size >= max_cache_len:
+            raise ValueError(
+                f"prefill_chunk_size ({prefill_chunk_size}) must be < max_cache_len ({max_cache_len})"
+            )
+        if prefill_chunk_size == 1:
+            return ()
+        # Build a compact descending power-of-2 ladder down to 2 (all sharing one graph memory pool).
+        sizes: list[int] = [prefill_chunk_size]
+        cur = prefill_chunk_size
+        while cur >= 4:
+            nxt = cur // 2
+            if nxt >= 2 and nxt not in sizes:
+                sizes.append(nxt)
+            cur = nxt
+        return tuple(sizes)
+    if isinstance(prefill_chunk_size, (list, tuple)):
+        if batch_size != 1:
+            return ()
+        out: list[int] = []
+        for item in prefill_chunk_size:
+            if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+                raise ValueError(f"prefill_chunk_size entries must be positive ints, got {item!r}")
+            if item >= max_cache_len:
+                raise ValueError(f"prefill_chunk_size ({item}) must be < max_cache_len ({max_cache_len})")
+            if item > 1 and item not in out:
+                out.append(item)
+        out.sort(reverse=True)
+        return tuple(out)
+    raise ValueError(f"prefill_chunk_size must be int, sequence of ints, or None; got {prefill_chunk_size!r}")
+
+
+def plan_prefill_steps(
+    suffix_len: int,
+    graph_sizes: Sequence[int],
+    max_replays: int = 2,
+) -> list[int] | None:
+    """Decompose suffix_len into <= max_replays captured CUDA-Graph sizes, or None to use eager prefill.
+
+    Each CUDA-Graph replay reads model weights once with near-zero Python launch overhead,
+    whereas eager PyTorch reads weights once with ~20-30 ms fixed dispatch overhead.
+    Thus <= 2 graph replays beats eager for short/warm suffixes (1..64 tokens), while
+    longer cold prefills (e.g. 256-1024 tokens) remain faster in a single eager pass.
+    """
+    if suffix_len <= 0:
+        raise ValueError(f"suffix_len must be positive, got {suffix_len}")
+    if max_replays <= 0 or not graph_sizes:
+        return None
+    avail = sorted({int(s) for s in graph_sizes if int(s) > 0}, reverse=True)
+    if not avail:
+        return None
+    rem = int(suffix_len)
+    steps: list[int] = []
+    while rem > 0 and len(steps) < max_replays:
+        picked = None
+        for sz in avail:
+            if sz <= rem:
+                picked = sz
+                break
+        if picked is None:
+            return None
+        steps.append(picked)
+        rem -= picked
+    return steps if rem == 0 else None
+
+
 class CUDAGraphDecoder:
     """Drop-in StaticCache + CUDA Graph single-token decode runner for CausalLMs.
 
@@ -1989,6 +2071,7 @@ class CUDAGraphDecoder:
         kv_cache_dtype: str = "fp16",
         kv_quant_mode: str = "asymmetric",
         kv_group_size: int | None = None,
+        prefill_chunk_size: int | Sequence[int] | None = 32,
     ):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDAGraphDecoder requires a CUDA device")
@@ -2020,6 +2103,11 @@ class CUDAGraphDecoder:
         self._closed = False
         self._cached_tokens: list[int] = []
         self._last_cached_tokens = 0
+        self._last_prefill_mode = "none"
+        self.prefill_chunk_sizes = resolve_prefill_chunk_sizes(
+            prefill_chunk_size, self.batch_size, self.max_cache_len
+        )
+        self.prefill_chunk_size: int | None = self.prefill_chunk_sizes[0] if self.prefill_chunk_sizes else None
         import inspect
         try:
             params = inspect.signature(model.forward).parameters
@@ -2041,6 +2129,21 @@ class CUDAGraphDecoder:
                 self.cache = StaticCache(config=model.config, max_cache_len=self.max_cache_len)
             self._static_input_ids = torch.zeros((self.batch_size, 1), dtype=torch.long, device=self.device)
             self._static_cache_position = torch.zeros((1,), dtype=torch.long, device=self.device)
+            self._prefill_graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+            self._prefill_graph: torch.cuda.CUDAGraph | None = None
+            self._prefill_arange: torch.Tensor | None = (
+                torch.arange(self.prefill_chunk_sizes[0], dtype=torch.long, device=self.device)
+                if self.prefill_chunk_sizes
+                else None
+            )
+            prefill_inputs: dict[int, tuple[torch.Tensor, torch.Tensor]] = {
+                sz: (
+                    torch.zeros((1, sz), dtype=torch.long, device=self.device),
+                    torch.arange(sz, dtype=torch.long, device=self.device),
+                )
+                for sz in self.prefill_chunk_sizes
+            }
+            extra_prefill = {"logits_to_keep": 1} if self._prefill_last_logits else {}
 
             # Initialize cache layer tensors on the default stream at the exact batch size.
             model(
@@ -2050,7 +2153,7 @@ class CUDAGraphDecoder:
                 use_cache=True,
             )
 
-            # Warm up kernels/workspaces on a side stream before graph capture.
+            # Warm up ALL kernels/workspaces (1-token + chunked prefill) on a side stream before capture.
             stream = torch.cuda.Stream(device=self.device)
             stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(stream):
@@ -2061,10 +2164,39 @@ class CUDAGraphDecoder:
                         cache_position=self._static_cache_position,
                         use_cache=True,
                     )
+                for sz in self.prefill_chunk_sizes:
+                    sin, spos = prefill_inputs[sz]
+                    for _ in range(max(1, int(warmup_steps))):
+                        model(
+                            input_ids=sin,
+                            past_key_values=self.cache,
+                            cache_position=spos,
+                            position_ids=spos.unsqueeze(0),
+                            use_cache=True,
+                            **extra_prefill,
+                        )
             torch.cuda.current_stream(self.device).wait_stream(stream)
 
+            # Capture largest chunk first into a single shared graph memory pool for minimal VRAM.
+            pool = torch.cuda.graphs.graph_pool_handle()
+            for sz in self.prefill_chunk_sizes:
+                sin, spos = prefill_inputs[sz]
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=pool):
+                    out_logits = model(
+                        input_ids=sin,
+                        past_key_values=self.cache,
+                        cache_position=spos,
+                        position_ids=spos.unsqueeze(0),
+                        use_cache=True,
+                        **extra_prefill,
+                    ).logits
+                self._prefill_graphs[sz] = (g, sin, spos, out_logits)
+                if self._prefill_graph is None:
+                    self._prefill_graph = g
+
             self._graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self._graph):
+            with torch.cuda.graph(self._graph, pool=pool):
                 self._static_logits = model(
                     input_ids=self._static_input_ids,
                     past_key_values=self.cache,
@@ -2131,30 +2263,57 @@ class CUDAGraphDecoder:
             lcp = prefix_reuse_length(self._cached_tokens, input_ids[0].tolist())
         self._last_cached_tokens = lcp
 
-        extra = {"logits_to_keep": 1} if self._prefill_last_logits else {}
         if lcp > 0:
             # Keep positions [0, lcp) and drop everything from lcp on (including stale tail entries).
             rewind_static_cache(self.cache, lcp, zero_from=lcp)
-            run_ids = input_ids[:, lcp:]
-            prefill_pos = torch.arange(lcp, seq_len, device=self.device, dtype=torch.long)
         else:
             self.cache.reset()
-            run_ids = input_ids
-            prefill_pos = torch.arange(seq_len, device=self.device, dtype=torch.long)
-        out = self.model(
-            input_ids=run_ids,
-            past_key_values=self.cache,
-            cache_position=prefill_pos,
-            position_ids=prefill_pos.unsqueeze(0),
-            use_cache=True,
-            **extra,
+
+        suffix_len = seq_len - lcp
+        plan = (
+            plan_prefill_steps(suffix_len, (*self.prefill_chunk_sizes, 1), max_replays=2)
+            if (self.batch_size == 1 and self.prefill_chunk_sizes)
+            else None
         )
+        if plan is not None:
+            offset = lcp
+            last_logits = None
+            for sz in plan:
+                if sz == 1:
+                    self._static_input_ids.copy_(input_ids[:, offset : offset + 1])
+                    self._static_cache_position.fill_(offset)
+                    self._graph.replay()
+                    last_logits = self._static_logits
+                else:
+                    g, sin, spos, out_logits = self._prefill_graphs[sz]
+                    sin.copy_(input_ids[:, offset : offset + sz])
+                    spos.copy_(self._prefill_arange[:sz]).add_(offset)
+                    g.replay()
+                    last_logits = out_logits
+                offset += sz
+            self._last_prefill_mode = "cudagraph"
+            result_logits = last_logits[:, -1:, :].clone()
+        else:
+            extra = {"logits_to_keep": 1} if self._prefill_last_logits else {}
+            run_ids = input_ids[:, lcp:] if lcp > 0 else input_ids
+            prefill_pos = torch.arange(lcp, seq_len, device=self.device, dtype=torch.long)
+            out = self.model(
+                input_ids=run_ids,
+                past_key_values=self.cache,
+                cache_position=prefill_pos,
+                position_ids=prefill_pos.unsqueeze(0),
+                use_cache=True,
+                **extra,
+            )
+            self._last_prefill_mode = "eager"
+            result_logits = out.logits[:, -1:, :]
+
         self._pos = seq_len
         if self.batch_size == 1:
             self._cached_tokens = [int(t) for t in input_ids[0].tolist()]
         else:
             self._cached_tokens = []
-        return out.logits[:, -1:, :]
+        return result_logits
 
     @torch.inference_mode()
     def decode_one(self, token_ids: torch.Tensor, position: int | None = None) -> torch.Tensor:
@@ -2288,7 +2447,7 @@ class CUDAGraphDecoder:
         if self._closed:
             return
         self._closed = True
-        for attr in ("_graph", "_static_logits", "_static_input_ids", "_static_cache_position", "cache"):
+        for attr in ("_graph", "_prefill_graph", "_prefill_graphs", "_prefill_arange", "_static_logits", "_static_input_ids", "_static_cache_position", "cache"):
             if hasattr(self, attr):
                 delattr(self, attr)
 
