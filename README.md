@@ -288,10 +288,114 @@ The fp16 weights are 2,944 MB, more than the 2,425 MB of GPU memory that was fre
 
 The quantized models use about 1.11-1.15 GB of weights and 1.29-1.36 GB peak inference memory, so they fit where fp16 did not. AWQ lowers out-of-sample perplexity from 22.39 (RTN) to 21.98 at group size 128 and to 21.41 at group size 64, which is 1.94 above the fp16 CPU reference instead of 2.91 for RTN. Eager AWQ decode is within about 2.5% of RTN. Whole-model `torch.compile(fullgraph=True)` succeeded for both AWQ models with 0 graph breaks and raised decode throughput by about 1.6-1.7x. Each variant ran as a separate process, so speed differences of a few percent between eager rows are within run-to-run variation. The g=64 compile step took about 630 s of wall time end to end, mostly CPU-side compilation and warm-up on this 8-core machine; the g=128 compile step took about 400 s.
 
+## Comparison against bitsandbytes and TorchAO
+
+`python bench_baselines.py --mode synth` and `--mode model --variant ...` (`bench_baselines_results.json`). RTX 4060, PyTorch 2.9.1+cu128, Triton 3.5.1, **bitsandbytes 0.51.0**, **TorchAO 0.15.0**. bitsandbytes and TorchAO were imported from a side directory on `PYTHONPATH`, not installed into the base environment. The GPU was shared with another process, so absolute times are environment-dependent; variants within one row were timed back to back.
+
+Baselines: bitsandbytes `Linear4bit`, NF4, block size 64, fp16 or bf16 compute dtype, with `compress_statistics=False` (`bnb NF4`) and `True` (`bnb NF4 dq`, double-quantized scales). TorchAO `Int4WeightOnlyConfig(group_size=128, version=1)`, the bf16 tinygemm path. TorchAO int4 weight-only rejected fp16 activations in this version (`Expected Tensor argument zeros to have dtype torch.float16, but got torch.bfloat16`), so it is compared only in bf16. `w4a16-triton` runs in both fp16 and bf16.
+
+### Synthetic Llama-3-8B projection shapes
+
+Isolated projection modules, cold-L2 weight rotation, median CUDA-event time, eager module forwards. The 32-layer stack sums one decoder layer as 2x `4096x4096` (q, o), 2x `4096x1024` (k, v), 2x `4096x14336` (gate, up) and 1x `14336x4096` (down), times 32.
+
+Data note: in the saved `synth.json`, four bf16 rows (`4096x1024` at M=1/4/8 and `4096x4096` at M=8) were 1.1x-3.5x slower for every variant than in a later repeat run. A recheck of those four rows (2 passes x 3 rounds) agreed with the repeat, so the bf16 tables use the recheck medians for those four rows and `synth.json` for the other rows. The original values are kept under `synth_json_ms` in the results file. All fp16 rows agreed across runs.
+
+**float16**, 32-layer stack, ms (lower is better):
+
+| M | fp16 dense | w4a16 RTN g128 | w4a16 AWQ fused g128 | bnb NF4 | bnb NF4 dq |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 58.26 | 22.71 | 22.25 | 22.61 | 22.36 |
+| 4 | 66.16 | 43.65 | 43.73 | 76.74 | 75.53 |
+| 8 | 67.47 | 45.29 | 45.61 | 78.61 | 77.40 |
+
+**float16**, per shape, median ms:
+
+| shape (KxN) | M | fp16 dense | w4a16 RTN g128 | w4a16 AWQ fused g128 | bnb NF4 | bnb NF4 dq |
+|---|---:|---:|---:|---:|---:|---:|
+| 4096x4096 | 1 | 0.148 | 0.068 | 0.067 | 0.067 | 0.065 |
+| 4096x4096 | 4 | 0.198 | 0.115 | 0.117 | 0.226 | 0.223 |
+| 4096x4096 | 8 | 0.198 | 0.119 | 0.121 | 0.227 | 0.224 |
+| 4096x1024 | 1 | 0.052 | 0.041 | 0.040 | 0.034 | 0.036 |
+| 4096x1024 | 4 | 0.056 | 0.051 | 0.052 | 0.055 | 0.054 |
+| 4096x1024 | 8 | 0.056 | 0.051 | 0.053 | 0.082 | 0.081 |
+| 4096x14336 | 1 | 0.473 | 0.156 | 0.157 | 0.166 | 0.164 |
+| 4096x14336 | 4 | 0.517 | 0.347 | 0.345 | 0.541 | 0.532 |
+| 4096x14336 | 8 | 0.518 | 0.361 | 0.362 | 0.542 | 0.534 |
+| 14336x4096 | 1 | 0.473 | 0.181 | 0.169 | 0.174 | 0.170 |
+| 14336x4096 | 4 | 0.525 | 0.337 | 0.338 | 0.754 | 0.740 |
+| 14336x4096 | 8 | 0.563 | 0.351 | 0.352 | 0.755 | 0.741 |
+
+**bfloat16**, 32-layer stack, ms (lower is better):
+
+| M | bf16 dense | w4a16 RTN g128 | w4a16 AWQ fused g128 | bnb NF4 | TorchAO int4 g128 | TorchAO int4 g128 compiled |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 58.39 | 22.35 | 22.33 | 22.81 | 23.13 | 20.40 |
+| 4 | 66.26 | 43.58 | 43.79 | 76.71 | 23.36 | 20.61 |
+| 8 | 68.01 | 45.47 | 45.81 | 78.51 | 27.43 | 25.17 |
+
+**bfloat16**, per shape, median ms:
+
+| shape (KxN) | M | bf16 dense | w4a16 RTN g128 | w4a16 AWQ fused g128 | bnb NF4 | TorchAO int4 g128 | TorchAO int4 g128 compiled |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4096x4096 | 1 | 0.150 | 0.066 | 0.067 | 0.067 | 0.062 | 0.050 |
+| 4096x4096 | 4 | 0.200 | 0.116 | 0.117 | 0.226 | 0.062 | 0.050 |
+| 4096x4096 | 8 | 0.199 | 0.120 | 0.122 | 0.226 | 0.079 | 0.067 |
+| 4096x1024 | 1 | 0.052 | 0.041 | 0.041 | 0.037 | 0.036 | 0.025 |
+| 4096x1024 | 4 | 0.056 | 0.050 | 0.051 | 0.055 | 0.038 | 0.026 |
+| 4096x1024 | 8 | 0.057 | 0.052 | 0.051 | 0.082 | 0.042 | 0.033 |
+| 4096x14336 | 1 | 0.474 | 0.155 | 0.157 | 0.166 | 0.175 | 0.163 |
+| 4096x14336 | 4 | 0.517 | 0.347 | 0.346 | 0.541 | 0.175 | 0.163 |
+| 4096x14336 | 8 | 0.519 | 0.362 | 0.366 | 0.542 | 0.204 | 0.196 |
+| 14336x4096 | 1 | 0.473 | 0.175 | 0.169 | 0.174 | 0.175 | 0.163 |
+| 14336x4096 | 4 | 0.524 | 0.336 | 0.340 | 0.753 | 0.179 | 0.166 |
+| 14336x4096 | 8 | 0.574 | 0.352 | 0.354 | 0.754 | 0.208 | 0.197 |
+
+Weight bytes for one copy, from the packed storage (including bitsandbytes `quant_state` scales and TorchAO `scale_and_zero`):
+
+| shape (KxN) | dense 16-bit | w4a16 RTN g128 | w4a16 AWQ fused g128 | bnb NF4 | bnb NF4 dq | TorchAO int4 g128 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4096x4096 | 32.000 MB | 8.500 MB | 8.508 MB | 9.000 MB | 8.255 MB | 8.500 MB |
+| 4096x1024 | 8.000 MB | 2.125 MB | 2.133 MB | 2.250 MB | 2.065 MB | 2.125 MB |
+| 4096x14336 | 112.000 MB | 29.750 MB | 29.758 MB | 31.500 MB | 28.890 MB | 29.750 MB |
+| 14336x4096 | 112.000 MB | 29.750 MB | 29.777 MB | 31.500 MB | 28.890 MB | 29.750 MB |
+
+Relative L2 error against the dense matmul on random Gaussian weights, M=8, bf16: `4096x4096` RTN 0.101, bnb NF4 0.092, TorchAO 0.100, `4096x1024` RTN 0.101, bnb NF4 0.092, TorchAO 0.100, `4096x14336` RTN 0.101, bnb NF4 0.092, TorchAO 0.100, `14336x4096` RTN 0.100, bnb NF4 0.092, TorchAO 0.101. NF4 has the lowest error on random weights because its codebook is fitted to normally distributed values.
+
+### Qwen2.5-0.5B-Instruct end to end
+
+One variant per process. 168 linear layers quantized; `lm_head`, tied with the embedding, stays in 16-bit. Decode: prompt 64, 32 greedy steps with KV cache. Perplexity: the fixed 644-token sample (`bench_real_model.PARAS`). AWQ calibration: the 1,149-token `bench_awq.CALIB_TEXTS`, which shares no sentence and no word 8-gram with the evaluation sample. Weight MB counts packed storage, bitsandbytes scale state and TorchAO packed weights, with tied weights counted once. Graph breaks are from `torch._dynamo.explain` on the eager model. Compile rows are whole-model `torch.compile(fullgraph=True)`.
+
+| variant | dtype | weight MB | peak inference MB | tok/s B=1 | tok/s B=4 | tok/s B=8 | graph breaks | out-of-sample PPL |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| fp16 | float16 | 942.3 | 1108.2 | 49.96 | 188.38 | 360.31 | 0 | 29.73 |
+| bf16 | bfloat16 | 942.3 | 1108.2 | 49.42 | 187.07 | 358.52 | 0 | 29.76 |
+| w4a16 AWQ fused g=128 | float16 | 441.6 | 607.5 | 25.12 | 93.31 | 180.27 | 0 | 33.95 |
+| w4a16 AWQ fused g=128 + fullgraph | float16 | 441.6 | 617.9 | 39.65 | 141.48 | 276.05 | 0 | 33.95 |
+| w4a16 AWQ fused g=64 | float16 | 452.2 | 618.1 | 25.15 | 93.30 | 180.78 | 0 | 32.47 |
+| w4a16 AWQ fused g=64 + fullgraph | float16 | 452.2 | 628.6 | 39.96 | 141.81 | 278.34 | 0 | 32.48 |
+| bnb NF4 | float16 | 451.8 | 617.7 | 36.03 | 142.23 | 258.14 | 0 | 31.83 |
+| bnb NF4 + fullgraph | float16 | 451.8 | 628.1 | 65.11 | 237.33 | 385.84 | 0 | 31.83 |
+| bnb NF4 dq | float16 | 436.0 | 601.9 | 35.64 | 139.93 | 245.45 | 0 | 31.91 |
+| bnb NF4 dq + fullgraph | float16 | 436.0 | 612.4 | 62.05 | 241.09 | 382.89 | 0 | 31.89 |
+| TorchAO int4 g=128 | bfloat16 | 462.2 | 627.1 | 29.67 | 112.77 | 209.42 | 0 | 35.95 |
+| TorchAO int4 g=128 + fullgraph | bfloat16 | 462.2 | 633.1 | 87.58 | 277.64 | 442.80 | 0 | 36.01 |
+
+Every quantized model, including both bitsandbytes variants and TorchAO, traced with 0 graph breaks, and every compile row is a successful whole-model `fullgraph=True` compile. The bitsandbytes and TorchAO compiled models recompiled for each new batch size, prefill/decode shape and perplexity chunk, so their compile processes took about 210-220 s and 510 s of wall time, against about 112 s for the compiled `w4a16-triton` models. That affects startup only, not the timed decode.
+
+### Where each implementation wins
+
+- **`w4a16-triton` vs bitsandbytes NF4, large projections, M=4 and M=8:** on the fp16 32-layer stack, `w4a16-triton` AWQ fused takes 43.73 ms at M=4 and 45.61 ms at M=8, against 76.74 ms and 78.61 ms for bitsandbytes NF4, about 1.75x and 1.72x faster. The bf16 stack shows the same pattern (1.75x and 1.71x). bitsandbytes is slower than dense fp16/bf16 at M=4 and M=8 on these shapes.
+- **`w4a16-triton` at M=1 vs bitsandbytes:** roughly tied on the stack (fp16 22.25 vs 22.61 ms). bitsandbytes NF4 is faster on the narrow `4096x1024` shape at M=1 (fp16 0.034 vs 0.040 ms).
+- **`w4a16-triton` features:** fp16 and bf16 activations, a pure Python/Triton implementation with a `torch.library` custom op, 0 graph breaks, AWQ calibration, and checkpoint save/load. Its AWQ weights are slightly smaller than bitsandbytes NF4 without double quantization and slightly larger than NF4 with double quantization.
+- **TorchAO wins on bf16 at M=4 and M=8:** its C++ tinygemm kernel takes 23.36 ms (M=4) and 27.43 ms (M=8) on the bf16 stack, against 43.79 ms and 45.81 ms for `w4a16-triton`. At M=1 the two are close.
+- **End to end on the small 0.5B model, the baselines win on decode speed.** Eager bitsandbytes NF4 decodes at 36.0 / 142.2 / 258.1 tok/s and eager TorchAO at 29.7 / 112.8 / 209.4 tok/s, against 25.1 / 93.3 / 180.3 tok/s for eager `w4a16-triton` AWQ g=128. After `fullgraph=True` compilation, TorchAO reaches 87.6 / 277.6 / 442.8 tok/s and bitsandbytes NF4 65.1 / 237.3 / 385.8 tok/s, against 39.7 / 141.5 / 276.1 tok/s for compiled `w4a16-triton`. Compiled bitsandbytes and TorchAO are faster than eager fp16 on this model. The isolated-kernel advantage over bitsandbytes on large shapes does not carry over to this model, whose projections are small (hidden size 896).
+- **Perplexity:** bitsandbytes NF4 reaches 31.83, better than `w4a16-triton` AWQ g=128 (33.95) and AWQ g=64 (32.47). TorchAO int4 g=128 is the least accurate of the 4-bit methods here (35.95), close to `w4a16-triton` RTN g=128 (36.20 in earlier runs). fp16 is 29.73.
+- **Memory:** all 4-bit variants land between 436 and 462 MB of weights, against 942 MB for fp16. bitsandbytes NF4 with double quantization is the smallest (436.0 MB).
+
 ## Limitations
 
 - One GPU and one PyTorch/Triton version were tested. M=1 launch configs are hand-picked for the listed shapes; other shapes use the `4096×14336` choice.
-- No comparison against Marlin, AWQ, GPTQ, bitsandbytes, TorchAO, or the quantized kernels in vLLM and SGLang.
+- No comparison against Marlin, AWQ, GPTQ, or the quantized kernels in vLLM and SGLang.
 - The default `quantize_model_w4a16` path is round-to-nearest min/max. The optional AWQ path uses activation-aware channel scaling, measured on one small model and one short evaluation sample.
 - End-to-end decode of Qwen2.5-0.5B and the Whisper-tiny forward pass are slower than fp16 in these measurements.
 
