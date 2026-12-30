@@ -1,0 +1,77 @@
+{
+  "release": "v1.0.0",
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "host": "scdo-NUC",
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "quantization": "w4a16 g=128 RTN",
+  "startup": {
+    "note": "Cold process startup through CUDAGraphDecoder construction, fp16 KV, max_cache_len=2048. Two runs each.",
+    "from_checkpoint": [
+      {
+        "startup_s": 6.0317,
+        "peak_allocated_mb": 622.91,
+        "peak_reserved_mb": 666.0
+      },
+      {
+        "startup_s": 6.089,
+        "peak_allocated_mb": 622.91,
+        "peak_reserved_mb": 730.0
+      },
+      {
+        "startup_s": 6.1276,
+        "peak_allocated_mb": 622.91,
+        "peak_reserved_mb": 730.0
+      }
+    ],
+    "from_pretrained_fp16_then_quantize": [
+      {
+        "startup_s": 5.9877,
+        "peak_allocated_mb": 1204.7,
+        "peak_reserved_mb": 1288.0
+      },
+      {
+        "startup_s": 6.0573,
+        "peak_allocated_mb": 1204.7,
+        "peak_reserved_mb": 1352.0
+      },
+      {
+        "startup_s": 6.0132,
+        "peak_allocated_mb": 1204.7,
+        "peak_reserved_mb": 1352.0
+      }
+    ],
+    "peak_allocated_reduction_mb": 581.79,
+    "peak_allocated_reduction_pct": 48.29,
+    "startup_time_note": "Checkpoint loading did not reduce cold startup time; CUDA Graph capture is about 2.2 s of both paths."
+  },
+  "http_checkpoint_server": {
+    "kv_cache_dtype": "fp16",
+    "seed_42_chat_identical": true,
+    "seed_43_chat_different": true,
+    "seed_42_sse_identical_and_matches_nonstream": true,
+    "seed_42_completions_identical": true,
+    "seed_43_completions_different": true,
+    "repetition_penalty_1_3_changed_greedy_output": true,
+    "greedy_output": "Hello, hello, hello, hello, hello, hello, hello, hello, hello.",
+    "repetition_penalty_1_3_output": "Helloooooo! (10 repetitions)",
+    "metrics": {
+      "uptime_s": 21.811,
+      "requests_total": 12,
+      "requests_streaming": 2,
+      "prompt_tokens_total": 330,
+      "cached_tokens_total": 72,
+      "prefix_cache_hit_rate": 0.218182,
+      "completion_tokens_total": 419,
+      "avg_ttft_ms": 53.926,
+      "avg_decode_tok_s": 27.221,
+      "kv_cache_dtype": "fp16",
+      "prefill_chunk_size": 32,
+      "loaded_from_checkpoint": true
+    }
+  },
+  "regression": {
+    "check_fused": "64/64",
+    "test_checkpoint": "ALL_OK",
+    "cpu_tests": "60 passed"
+  }
+}

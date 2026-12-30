@@ -4,6 +4,40 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v1.0.0: Reproducible sampling, repetition penalty, checkpoint serving, and /metrics
+
+v1.0.0 is the first stable release. `CUDAGraphDecoder.generate` / `stream_generate` and `sample_next_token` accept `seed` and `repetition_penalty`. A `seed` creates a local `torch.Generator`, so it does not change the global RNG. Seeded sampling also disables prefix reuse and uses eager `SPLIT_K=1` decode, because split-K atomic reductions and INT8 prefix reuse otherwise changed repeated samples. `repetition_penalty` uses the Hugging Face / Keskar rule on tokens from the prompt and the generated output.
+
+`w4a16-serve` accepts the same `seed` and `repetition_penalty` fields on `POST /v1/chat/completions` and `POST /v1/completions`, and exposes `GET /metrics`.
+
+### Quickstart
+
+```bash
+pip install "w4a16-triton[safetensors,transformers] @ git+https://github.com/SCDO-MEL/triton-w4a16-decode.git"
+
+# Quantize once and save packed weights, config.json, and the tokenizer.
+w4a16-serve --model Qwen/Qwen2.5-0.5B-Instruct --save-checkpoint ./qwen05b-w4a16
+
+# Start from the packed checkpoint. Dense FP16 weights are not materialized on the GPU.
+PYTORCH_ALLOC_CONF=backend:native PYTORCH_CUDA_ALLOC_CONF=backend:native \
+  w4a16-serve --checkpoint ./qwen05b-w4a16 --port 8000
+```
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello"}],"temperature":0.8,"top_p":0.9,"seed":42,"repetition_penalty":1.1}'
+
+curl http://127.0.0.1:8000/metrics
+```
+
+### Feature summary
+
+- Fused W4A16 Triton decode, AWQ input scaling, and packed checkpoints.
+- `CUDAGraphDecoder` with streaming sampling, prefix KV-cache reuse, and CUDA-Graph chunked prefill.
+- Optional INT8 static KV cache.
+- OpenAI-compatible `w4a16-serve`: chat and text completions, SSE, stop sequences, tools, JSON mode, `seed`, `repetition_penalty`, checkpoint loading, and `/metrics`.
+
 ## v0.9.0: CUDA-Graph Chunked Prefill, OpenAI Tool Calling & JSON Mode
 
 v0.9.0 adds an optional CUDA-Graphed short-suffix prefill to CUDAGraphDecoder (B=1). prefill_chunk_size=32 (the default) captures fixed-shape prefill graphs for 32, 16, 8, 4 and 2 tokens that share the decode graph's memory pool and the same static KV cache; prefill_chunk_size=0 or None keeps the v0.8.0 eager prefill. For a suffix that can be covered by at most two captured graph replays (including the existing 1-token decode graph), the suffix is replayed through those graphs; otherwise, and for long cold prefills, the eager path is used. Prefix KV-cache reuse, stale-tail zeroing, fp16 StaticCache and int8 Int8StaticCache all work unchanged.

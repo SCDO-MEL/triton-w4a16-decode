@@ -547,7 +547,23 @@ GEMV1_GROUPED_BY_SHAPE: dict = {
 }
 
 
+# When True, single-token GEMV uses SPLIT_K=1 so fp32 atomic_add reductions
+# cannot change the summation order between runs. Seeded sampling turns this on
+# and runs prefill/decode eagerly, because captured CUDA graphs keep the
+# SPLIT_K chosen at capture time.
+_FORCE_GEMV_SPLIT_K1 = False
+
+
 def gemv1_grouped_config(K, N):
+    if _FORCE_GEMV_SPLIT_K1:
+        cfg = dict(BLOCK_N=32, BLOCK_K=128, SPLIT_K=1, EVICT_FIRST=True,
+                   num_warps=4, num_stages=2, kernel="grouped")
+        if K <= 2048:
+            bn = 64 if N >= 4096 else 16
+            nw = 4 if bn >= 32 else 2
+            cfg = dict(BLOCK_N=bn, BLOCK_K=128, SPLIT_K=1, EVICT_FIRST=True,
+                       num_warps=nw, num_stages=2, kernel="grouped")
+        return cfg
     if K <= 2048:
         bn = 64 if N >= 4096 else 16
         nw = 4 if bn >= 32 else 2
@@ -1839,6 +1855,68 @@ def _normalize_eos_token_ids(
     return tuple(int(x) for x in eos_token_id)
 
 
+def apply_repetition_penalty(
+    scores: torch.Tensor,
+    seen_token_ids: torch.Tensor | Sequence[int] | None,
+    repetition_penalty: float = 1.0,
+) -> torch.Tensor:
+    """Apply the Hugging Face / Keskar et al. repetition penalty to logits [B, V].
+
+    For every vocabulary id that appears in seen_token_ids (the prompt plus the
+    tokens generated so far), a positive logit is divided by repetition_penalty
+    and a negative logit is multiplied by repetition_penalty. penalty > 1
+    discourages repetition, penalty < 1 encourages it, and 1.0 is a no-op.
+    seen_token_ids may be [B, T], [T], or a flat sequence of ids (broadcast to
+    every batch row). Returns a new tensor; scores is not modified.
+    """
+    penalty = float(repetition_penalty)
+    if not (penalty > 0.0) or penalty != penalty:
+        raise ValueError(f"repetition_penalty must be > 0, got {repetition_penalty}")
+    if penalty == 1.0 or seen_token_ids is None:
+        return scores
+    if scores.dim() != 2:
+        raise ValueError(f"expected scores of shape [B, V], got {tuple(scores.shape)}")
+    seen = seen_token_ids if isinstance(seen_token_ids, torch.Tensor) else torch.as_tensor(list(seen_token_ids), dtype=torch.long)
+    seen = seen.to(device=scores.device, dtype=torch.long)
+    if seen.dim() == 1:
+        seen = seen.unsqueeze(0)
+    if seen.dim() != 2:
+        raise ValueError(f"seen_token_ids must be 1-D or 2-D, got {tuple(seen.shape)}")
+    if seen.shape[0] == 1 and scores.shape[0] > 1:
+        seen = seen.expand(scores.shape[0], -1)
+    if seen.shape[0] != scores.shape[0]:
+        raise ValueError(f"seen_token_ids batch {seen.shape[0]} does not match logits batch {scores.shape[0]}")
+    if seen.numel() == 0:
+        return scores
+    vocab = scores.shape[-1]
+    if bool(((seen < 0) | (seen >= vocab)).any().item()):
+        raise ValueError("seen_token_ids contains an id outside the vocabulary")
+    out = scores.clone()
+    mask = torch.zeros_like(out, dtype=torch.bool)
+    mask.scatter_(1, seen, True)
+    penalized = torch.where(out < 0, out * penalty, out / penalty)
+    return torch.where(mask, penalized, out)
+
+
+def make_sampling_generator(seed: int | None, device) -> torch.Generator | None:
+    """Return a fresh torch.Generator on device seeded with seed, or None if seed is None.
+
+    The generator is local: seeding it does not change PyTorch's global RNG state.
+    """
+    if seed is None:
+        return None
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        try:
+            if isinstance(seed, bool):
+                raise TypeError
+            seed = int(seed)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"seed must be an integer or None, got {seed!r}") from exc
+    gen = torch.Generator(device=torch.device(device) if not isinstance(device, torch.device) else device)
+    gen.manual_seed(int(seed))
+    return gen
+
+
 def sample_next_token(
     logits: torch.Tensor,
     *,
@@ -1847,10 +1925,18 @@ def sample_next_token(
     top_k: int = 0,
     top_p: float = 1.0,
     generator: torch.Generator | None = None,
+    repetition_penalty: float = 1.0,
+    seen_token_ids: torch.Tensor | Sequence[int] | None = None,
+    seed: int | None = None,
 ) -> torch.Tensor:
     """Select the next token id [B, 1] from logits [B, V] or [B, 1, V].
 
     When do_sample is False (or temperature == 0.0), returns greedy argmax directly.
+    repetition_penalty (default 1.0) is applied to seen_token_ids before greedy or
+    sampling selection. seed, when given and generator is None, draws from a fresh
+    local torch.Generator seeded with seed, so the same seed reproduces the same
+    token without touching the global RNG. Multi-step callers should instead pass
+    one generator created from the seed, so successive steps advance the stream.
     """
     if logits.dim() == 3:
         scores = logits[:, -1, :]
@@ -1861,6 +1947,10 @@ def sample_next_token(
 
     if temperature < 0.0:
         raise ValueError(f"temperature must be >= 0.0, got {temperature}")
+    if float(repetition_penalty) != 1.0:
+        scores = apply_repetition_penalty(scores.float(), seen_token_ids, repetition_penalty)
+    elif not (float(repetition_penalty) > 0.0):
+        raise ValueError(f"repetition_penalty must be > 0, got {repetition_penalty}")
     if top_k < 0:
         raise ValueError(f"top_k must be >= 0, got {top_k}")
     if not (0.0 < top_p <= 1.0):
@@ -1890,6 +1980,8 @@ def sample_next_token(
         scores = scores.masked_fill(remove_mask, float("-inf"))
 
     probs = torch.softmax(scores, dim=-1)
+    if generator is None and seed is not None:
+        generator = make_sampling_generator(seed, probs.device)
     return torch.multinomial(probs, num_samples=1, generator=generator)
 
 
@@ -2315,6 +2407,28 @@ class CUDAGraphDecoder:
             self._cached_tokens = []
         return result_logits
 
+
+    def _decode_one_eager(self, token_ids: torch.Tensor, position: int | None = None) -> torch.Tensor:
+        """One decode step without replaying the captured CUDA graph."""
+        self._check_open()
+        pos = self._pos if position is None else int(position)
+        if pos >= self.max_cache_len:
+            raise ValueError(f"decode position {pos} exceeds max_cache_len {self.max_cache_len}")
+        if token_ids.device != self.device:
+            token_ids = token_ids.to(self.device)
+        self._static_input_ids.copy_(token_ids)
+        self._static_cache_position.fill_(pos)
+        logits = self.model(
+            input_ids=self._static_input_ids,
+            past_key_values=self.cache,
+            cache_position=self._static_cache_position,
+            use_cache=True,
+        ).logits
+        self._pos = pos + 1
+        if self.batch_size == 1:
+            self._cached_tokens.append(int(token_ids.reshape(-1)[0].item()))
+        return logits
+
     @torch.inference_mode()
     def decode_one(self, token_ids: torch.Tensor, position: int | None = None) -> torch.Tensor:
         """Replay the captured graph for one decode token [B, 1] and return static logits [B, 1, V]."""
@@ -2359,6 +2473,8 @@ class CUDAGraphDecoder:
         eos_token_id: int | Sequence[int] | None = None,
         generator: torch.Generator | None = None,
         reuse_prefix: bool = False,
+        repetition_penalty: float = 1.0,
+        seed: int | None = None,
     ) -> Iterator[torch.Tensor]:
         """Prefill input_ids [B, prompt_len] and yield generated tokens [B, 1] step by step.
 
@@ -2366,9 +2482,30 @@ class CUDAGraphDecoder:
         sampling, plus early stopping when all batch items emit any eos_token_id.
         Once a batch item emits EOS, subsequent steps pad that item with eos_ids[0]
         until all items in the batch have finished.
+        repetition_penalty != 1.0 penalizes tokens already present in the prompt or
+        generated so far (applied to greedy and sampled decoding). seed creates one
+        local torch.Generator for this call when generator is None, so repeating a
+        sampling call with the same seed yields bit-identical tokens without
+        changing the global RNG.
         """
         if max_new_tokens <= 0:
             raise ValueError(f"max_new_tokens must be positive, got {max_new_tokens}")
+        repetition_penalty = float(repetition_penalty)
+        if not (repetition_penalty > 0.0):
+            raise ValueError(f"repetition_penalty must be > 0, got {repetition_penalty}")
+        if generator is None and seed is not None:
+            generator = make_sampling_generator(seed, self.device)
+        deterministic = seed is not None
+        if deterministic:
+            # Prefix reuse can change INT8 KV numerics versus a cold prefill.
+            # Recompute the prompt so the same seed stays bit-identical across requests.
+            reuse_prefix = False
+        global _FORCE_GEMV_SPLIT_K1
+        prev_force = _FORCE_GEMV_SPLIT_K1
+        prev_chunks = self.prefill_chunk_sizes
+        if deterministic:
+            _FORCE_GEMV_SPLIT_K1 = True
+            self.prefill_chunk_sizes = ()
         eos_ids = _normalize_eos_token_ids(eos_token_id)
         eos_tensor = (
             torch.tensor(eos_ids, dtype=torch.long, device=self.device)
@@ -2381,30 +2518,41 @@ class CUDAGraphDecoder:
             else None
         )
 
-        logits = self.prefill(input_ids, reuse_prefix=reuse_prefix)
-        for step in range(max_new_tokens):
-            if step > 0:
-                if self._pos >= self.max_cache_len:
-                    break
-                logits = self.decode_one(nxt)
-            nxt = sample_next_token(
-                logits,
-                do_sample=do_sample,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                generator=generator,
-            )
-            if finished is not None:
-                # Pad already-finished batch rows with eos_ids[0].
-                nxt = torch.where(finished.unsqueeze(1), eos_tensor[0], nxt)
-                hit_eos = (nxt == eos_tensor.unsqueeze(0)).any(dim=-1)
-                finished = finished | hit_eos
-                yield nxt.clone()
-                if bool(finished.all().item()):
-                    break
-            else:
-                yield nxt.clone()
+        try:
+            logits = self.prefill(input_ids, reuse_prefix=reuse_prefix)
+            seen = input_ids.to(device=self.device, dtype=torch.long) if repetition_penalty != 1.0 else None
+            for step in range(max_new_tokens):
+                if step > 0:
+                    if self._pos >= self.max_cache_len:
+                        break
+                    logits = self._decode_one_eager(nxt) if deterministic else self.decode_one(nxt)
+                nxt = sample_next_token(
+                    logits,
+                    do_sample=do_sample,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    generator=generator,
+                    repetition_penalty=repetition_penalty,
+                    seen_token_ids=seen,
+                )
+                if seen is not None:
+                    seen = torch.cat([seen, nxt.to(dtype=torch.long)], dim=1)
+                if finished is not None:
+                    # Pad already-finished batch rows with eos_ids[0].
+                    nxt = torch.where(finished.unsqueeze(1), eos_tensor[0], nxt)
+                    hit_eos = (nxt == eos_tensor.unsqueeze(0)).any(dim=-1)
+                    finished = finished | hit_eos
+                    yield nxt.clone()
+                    if bool(finished.all().item()):
+                        break
+                else:
+                    yield nxt.clone()
+
+        finally:
+            if deterministic:
+                _FORCE_GEMV_SPLIT_K1 = prev_force
+                self.prefill_chunk_sizes = prev_chunks
 
     @torch.inference_mode()
     def generate(
@@ -2419,13 +2567,16 @@ class CUDAGraphDecoder:
         eos_token_id: int | Sequence[int] | None = None,
         generator: torch.Generator | None = None,
         reuse_prefix: bool = False,
+        repetition_penalty: float = 1.0,
+        seed: int | None = None,
     ) -> torch.Tensor:
         """Prefill input_ids [B, prompt_len] and decode up to max_new_tokens [B, T_gen].
 
-        When do_sample=False and eos_token_id is None, delegates directly to
-        generate_greedy() with zero added overhead.
+        When do_sample=False, eos_token_id is None and repetition_penalty == 1.0,
+        delegates directly to generate_greedy() with zero added overhead.
+        seed and repetition_penalty are forwarded to stream_generate().
         """
-        if not do_sample and eos_token_id is None:
+        if not do_sample and eos_token_id is None and float(repetition_penalty) == 1.0:
             return self.generate_greedy(input_ids, max_new_tokens, reuse_prefix=reuse_prefix)
         tokens = list(
             self.stream_generate(
@@ -2438,6 +2589,8 @@ class CUDAGraphDecoder:
                 eos_token_id=eos_token_id,
                 generator=generator,
                 reuse_prefix=reuse_prefix,
+                repetition_penalty=repetition_penalty,
+                seed=seed,
             )
         )
         return torch.cat(tokens, dim=1)

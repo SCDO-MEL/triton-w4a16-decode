@@ -463,10 +463,22 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
 
     seed = payload.get("seed", None)
     if seed is not None:
+        if isinstance(seed, bool):
+            raise ValueError("'seed' must be an integer or null")
         try:
             seed = int(seed)
         except (TypeError, ValueError) as exc:
             raise ValueError("'seed' must be an integer or null") from exc
+
+    raw_rp = payload.get("repetition_penalty", 1.0)
+    if raw_rp is None:
+        raw_rp = 1.0
+    try:
+        repetition_penalty = float(raw_rp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("'repetition_penalty' must be a number") from exc
+    if not (repetition_penalty > 0.0) or repetition_penalty != repetition_penalty:
+        raise ValueError(f"'repetition_penalty' must be > 0, got {raw_rp!r}")
 
     stop = normalize_stop_sequences(payload.get("stop"))
     tools = _normalize_tools(payload.get("tools"))
@@ -486,6 +498,7 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
         "top_k": top_k,
         "stream": stream,
         "seed": seed,
+        "repetition_penalty": repetition_penalty,
     }
 
 
@@ -595,6 +608,61 @@ def format_sse_chunk(
     return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
 
+
+def _checkpoint_base_model(checkpoint_dir: str, model_name: str | None) -> str | None:
+    """Best-effort base model id recorded in a serving checkpoint."""
+    if model_name:
+        return model_name
+    manifest_path = os.path.join(checkpoint_dir, "w4a16_config.json")
+    if os.path.isfile(manifest_path):
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+        meta = manifest.get("meta") or {}
+        for key in ("base_model", "model_name", "model"):
+            if meta.get(key):
+                return str(meta[key])
+        cfg = manifest.get("model_config") or {}
+        if cfg.get("_name_or_path"):
+            return str(cfg["_name_or_path"])
+    return None
+
+
+def save_serving_checkpoint(
+    model,
+    tokenizer,
+    path: str,
+    *,
+    base_model: str | None = None,
+    meta: dict | None = None,
+) -> dict:
+    """Save packed W4A16 weights plus config.json and tokenizer files for --checkpoint serving.
+
+    The directory can later be passed to W4A16ServerEngine.from_checkpoint or
+    w4a16-serve --checkpoint without loading the original fp16 weights.
+    """
+    import w4a16_triton as w4
+
+    info = dict(meta or {})
+    if base_model and "base_model" not in info:
+        info["base_model"] = base_model
+    manifest = w4.save_w4a16_checkpoint(model, path, meta=info or None)
+    cfg = getattr(model, "config", None)
+    if cfg is not None and hasattr(cfg, "save_pretrained"):
+        cfg.save_pretrained(path)
+    elif cfg is not None and hasattr(cfg, "to_dict"):
+        with open(os.path.join(path, "config.json"), "w") as f:
+            json.dump(cfg.to_dict(), f, indent=1)
+    if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+        tokenizer.save_pretrained(path)
+    gen = getattr(model, "generation_config", None)
+    if gen is not None and hasattr(gen, "save_pretrained"):
+        try:
+            gen.save_pretrained(path)
+        except Exception:
+            pass
+    return manifest
+
+
 class W4A16ServerEngine:
     """Thread-safe inference engine wrapping a CUDAGraphDecoder + tokenizer."""
 
@@ -615,6 +683,17 @@ class W4A16ServerEngine:
         self.group_size = group_size
         self.created = int(time.time())
         self._lock = threading.Lock()
+        self._started_monotonic = time.perf_counter()
+        self._metrics_lock = threading.Lock()
+        self._requests_total = 0
+        self._requests_streaming = 0
+        self._prompt_tokens_total = 0
+        self._cached_tokens_total = 0
+        self._completion_tokens_total = 0
+        self._ttft_ms_sum = 0.0
+        self._decode_seconds_sum = 0.0
+        self._decode_tokens_total = 0
+        self.loaded_from_checkpoint = False
 
         if eos_token_ids is None:
             raw_eos = getattr(tokenizer, "eos_token_id", None)
@@ -702,6 +781,115 @@ class W4A16ServerEngine:
             prefix_cache=prefix_cache,
         )
 
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        checkpoint_dir: str,
+        *,
+        model_name: str | None = None,
+        group_size: int = 128,
+        max_cache_len: int = 2048,
+        kv_cache_dtype: str = "fp16",
+        kv_quant_mode: str = "asymmetric",
+        kv_group_size: int | None = None,
+        dtype: str = "fp16",
+        device: str = "cuda",
+        prefix_cache: bool = True,
+        prefill_chunk_size: int | None = 32,
+    ) -> "W4A16ServerEngine":
+        """Load a pre-quantized W4A16 checkpoint directly onto the GPU.
+
+        Builds the architecture on the meta device (build_model_skeleton) and
+        calls load_w4a16_checkpoint(..., device=device), so the dense fp16
+        weights are never materialized on the GPU. Tokenizer and config are read
+        from checkpoint_dir when present (config.json and tokenizer files saved
+        by save_serving_checkpoint); otherwise they are loaded from the base
+        model id recorded in the checkpoint manifest or passed as model_name.
+        """
+        import torch
+        from transformers import AutoConfig, AutoTokenizer
+        import w4a16_triton as w4
+
+        checkpoint_dir = os.path.abspath(checkpoint_dir)
+        if not os.path.isdir(checkpoint_dir):
+            raise FileNotFoundError(f"checkpoint directory not found: {checkpoint_dir}")
+        if not os.path.isfile(os.path.join(checkpoint_dir, "w4a16_config.json")):
+            raise FileNotFoundError(f"{checkpoint_dir} does not contain w4a16_config.json")
+
+        torch_dtype = torch.bfloat16 if dtype == "bf16" else torch.float16
+        base = _checkpoint_base_model(checkpoint_dir, model_name)
+        has_local_config = os.path.isfile(os.path.join(checkpoint_dir, "config.json"))
+        has_local_tok = any(
+            os.path.isfile(os.path.join(checkpoint_dir, name))
+            for name in ("tokenizer.json", "tokenizer_config.json", "vocab.json")
+        )
+        tok_src = checkpoint_dir if has_local_tok else base
+        if tok_src is None:
+            raise ValueError(
+                "checkpoint has no tokenizer files and no recorded base model; pass model_name"
+            )
+        tokenizer = AutoTokenizer.from_pretrained(tok_src)
+
+        if has_local_config:
+            cfg = AutoConfig.from_pretrained(checkpoint_dir)
+            model = w4.build_model_skeleton(cfg, dtype=torch_dtype)
+        elif base is not None:
+            model = w4.build_model_skeleton(base, dtype=torch_dtype)
+        else:
+            with open(os.path.join(checkpoint_dir, "w4a16_config.json")) as f:
+                manifest = json.load(f)
+            if not manifest.get("model_config"):
+                raise ValueError("checkpoint has no config.json, base model id, or embedded model_config")
+            from transformers import AutoConfig as _AC
+            cfg = _AC.for_model(manifest["model_config"].get("model_type"))
+            # fall back: construct from dict if supported
+            try:
+                cfg = type(cfg).from_dict(manifest["model_config"])
+            except Exception:
+                pass
+            model = w4.build_model_skeleton(cfg, dtype=torch_dtype)
+
+        model = w4.load_w4a16_checkpoint(model, checkpoint_dir, device=device)
+
+        decoder = w4.CUDAGraphDecoder(
+            model,
+            batch_size=1,
+            max_cache_len=max_cache_len,
+            device=device,
+            kv_cache_dtype=kv_cache_dtype,
+            kv_quant_mode=kv_quant_mode,
+            kv_group_size=kv_group_size,
+            **({"prefill_chunk_size": prefill_chunk_size} if hasattr(w4, "plan_prefill_steps") else {}),
+        )
+        eos_set: list[int] = []
+        for candidate in (
+            getattr(tokenizer, "eos_token_id", None),
+            getattr(getattr(model, "generation_config", None), "eos_token_id", None),
+            getattr(getattr(model, "config", None), "eos_token_id", None),
+        ):
+            if candidate is None:
+                continue
+            if isinstance(candidate, int):
+                if candidate not in eos_set:
+                    eos_set.append(candidate)
+            elif isinstance(candidate, (list, tuple)):
+                for cid in candidate:
+                    if int(cid) not in eos_set:
+                        eos_set.append(int(cid))
+
+        engine = cls(
+            decoder=decoder,
+            tokenizer=tokenizer,
+            model_name=base or os.path.basename(checkpoint_dir.rstrip("/")),
+            group_size=group_size,
+            eos_token_ids=tuple(eos_set),
+            prefix_cache=prefix_cache,
+        )
+        engine.loaded_from_checkpoint = True
+        engine.checkpoint_dir = checkpoint_dir
+        return engine
+
     def health_info(self) -> dict:
         return {
             "status": "ok",
@@ -767,9 +955,8 @@ class W4A16ServerEngine:
 
         with self._lock:
             generator = None
-            if req.get("seed") is not None:
-                dev = getattr(self.decoder, "device", torch.device("cpu"))
-                generator = torch.Generator(device=dev).manual_seed(int(req["seed"]))
+            seed = req.get("seed")
+            repetition_penalty = float(req.get("repetition_penalty", 1.0) or 1.0)
 
             t_start = time.perf_counter()
             ttft_ms: float | None = None
@@ -785,6 +972,8 @@ class W4A16ServerEngine:
                 eos_token_id=self.eos_token_ids or None,
                 generator=generator,
                 **({"reuse_prefix": reuse} if hasattr(self.decoder, "last_cached_tokens") else {}),
+                **({"seed": seed} if seed is not None else {}),
+                **({"repetition_penalty": repetition_penalty} if repetition_penalty != 1.0 else {}),
             ):
                 tok_id = int(tok_tensor[0, 0].item())
                 if ttft_ms is None:
@@ -854,6 +1043,15 @@ class W4A16ServerEngine:
             n_comp = len(generated_ids)
             tok_per_s = (n_comp / total_s) if total_s > 0 else 0.0
 
+        self.record_request(
+            streaming=bool(req.get("stream", False)),
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=n_comp,
+            ttft_ms=ttft_ms if ttft_ms is not None else total_ms,
+            total_ms=total_ms,
+        )
+
         yield {
             "type": "done",
             "finish_reason": finish_reason,
@@ -865,6 +1063,60 @@ class W4A16ServerEngine:
             "tok_per_s": tok_per_s,
             "tool_calls": tool_calls,
         }
+
+    def record_request(
+        self,
+        *,
+        streaming: bool,
+        prompt_tokens: int,
+        cached_tokens: int,
+        completion_tokens: int,
+        ttft_ms: float,
+        total_ms: float,
+    ) -> None:
+        """Accumulate one completed generation into the /metrics counters."""
+        decode_ms = max(float(total_ms) - float(ttft_ms), 0.0)
+        decode_tokens = max(int(completion_tokens) - 1, 0)
+        with self._metrics_lock:
+            self._requests_total += 1
+            if streaming:
+                self._requests_streaming += 1
+            self._prompt_tokens_total += int(prompt_tokens)
+            self._cached_tokens_total += int(cached_tokens)
+            self._completion_tokens_total += int(completion_tokens)
+            self._ttft_ms_sum += float(ttft_ms)
+            if decode_tokens > 0 and decode_ms > 0.0:
+                self._decode_seconds_sum += decode_ms / 1000.0
+                self._decode_tokens_total += decode_tokens
+
+    def metrics_info(self) -> dict:
+        """JSON telemetry for GET /metrics."""
+        with self._metrics_lock:
+            requests = self._requests_total
+            prompt_total = self._prompt_tokens_total
+            cached_total = self._cached_tokens_total
+            hit_rate = (cached_total / prompt_total) if prompt_total > 0 else 0.0
+            avg_ttft = (self._ttft_ms_sum / requests) if requests > 0 else 0.0
+            avg_decode = (
+                self._decode_tokens_total / self._decode_seconds_sum
+                if self._decode_seconds_sum > 0.0
+                else 0.0
+            )
+            return {
+                "uptime_s": round(time.perf_counter() - self._started_monotonic, 3),
+                "requests_total": requests,
+                "requests_streaming": self._requests_streaming,
+                "prompt_tokens_total": prompt_total,
+                "cached_tokens_total": cached_total,
+                "prefix_cache_hit_rate": round(hit_rate, 6),
+                "completion_tokens_total": self._completion_tokens_total,
+                "avg_ttft_ms": round(avg_ttft, 3),
+                "avg_decode_tok_s": round(avg_decode, 3),
+                "kv_cache_dtype": getattr(self.decoder, "kv_cache_dtype", "fp16"),
+                "prefill_chunk_size": getattr(self.decoder, "prefill_chunk_size", None),
+                "loaded_from_checkpoint": bool(self.loaded_from_checkpoint),
+                "model": self.model_name,
+            }
 
     def close(self) -> None:
         if hasattr(self.decoder, "close"):
@@ -921,6 +1173,9 @@ def create_server(
                 return
             if path == "/v1/models":
                 self._send_json(HTTPStatus.OK, engine.models_info())
+                return
+            if path == "/metrics":
+                self._send_json(HTTPStatus.OK, engine.metrics_info())
                 return
             self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}", "not_found")
 
@@ -1094,7 +1349,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="w4a16-serve",
         description="Zero-dependency OpenAI-compatible local streaming server for w4a16-triton.",
     )
-    p.add_argument("--model", required=True, help="Hugging Face model ID or local path")
+    p.add_argument("--model", default=None, help="Hugging Face model ID or local path (optional with --checkpoint if the checkpoint records its base model)")
     p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
     p.add_argument("--group-size", type=int, default=128, help="W4A16 weight group size (0 = FP16)")
@@ -1118,7 +1373,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional head-dim group size for INT8 KV cache (e.g. 32)",
     )
     p.add_argument("--dtype", choices=["fp16", "bf16"], default="fp16", help="Compute dtype")
-    p.add_argument("--checkpoint", default=None, help="Optional saved W4A16 checkpoint directory")
+    p.add_argument("--checkpoint", default=None, help="Pre-quantized W4A16 checkpoint directory to load directly onto the GPU")
+    p.add_argument("--save-checkpoint", default=None, help="Quantize --model and save a serving checkpoint (weights, config.json, tokenizer) to this directory, then exit")
     p.add_argument("--device", default="cuda", help="Target device (default: cuda)")
     p.add_argument("--quiet", action="store_true", help="Suppress per-request access logs")
     p.add_argument(
@@ -1137,6 +1393,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.save_checkpoint:
+        if not args.model:
+            raise SystemExit("--save-checkpoint requires --model")
+        return _save_checkpoint_cli(args)
+    if not args.model and not args.checkpoint:
+        raise SystemExit("one of --model or --checkpoint is required")
+    if args.checkpoint and not args.model:
+        print(
+            f"[w4a16-serve] loading checkpoint {args.checkpoint} "
+            f"(kv={args.kv_cache_dtype}/{args.kv_quant_mode}, max_cache_len={args.max_cache_len})...",
+            flush=True,
+        )
+        engine = W4A16ServerEngine.from_checkpoint(
+            args.checkpoint,
+            group_size=args.group_size,
+            max_cache_len=args.max_cache_len,
+            kv_cache_dtype=args.kv_cache_dtype,
+            kv_quant_mode=args.kv_quant_mode,
+            kv_group_size=args.kv_group_size,
+            dtype=args.dtype,
+            device=args.device,
+            prefix_cache=not args.no_prefix_cache,
+            prefill_chunk_size=args.prefill_chunk_size,
+        )
+        return _serve_engine(engine, args)
+    if not args.model:
+        raise SystemExit("--model is required")
     print(
         f"[w4a16-serve] loading {args.model} (group_size={args.group_size}, "
         f"kv={args.kv_cache_dtype}/{args.kv_quant_mode}"
@@ -1157,11 +1440,16 @@ def main(argv: list[str] | None = None) -> int:
         prefix_cache=not args.no_prefix_cache,
         prefill_chunk_size=args.prefill_chunk_size,
     )
+    return _serve_engine(engine, args)
+
+
+def _serve_engine(engine: W4A16ServerEngine, args) -> int:
     server = create_server(engine, host=args.host, port=args.port, quiet=args.quiet)
     actual_host, actual_port = server.server_address[:2]
     print(
         f"[w4a16-serve] ready on http://{actual_host}:{actual_port} "
-        f"(capture={getattr(engine.decoder, 'capture_s', 0.0):.2f}s)",
+        f"(capture={getattr(engine.decoder, 'capture_s', 0.0):.2f}s, "
+        f"checkpoint={bool(getattr(engine, 'loaded_from_checkpoint', False))})",
         flush=True,
     )
     try:
@@ -1171,6 +1459,34 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         server.server_close()
         engine.close()
+    return 0
+
+
+def _save_checkpoint_cli(args) -> int:
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    import w4a16_triton as w4
+
+    torch_dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch_dtype)
+    except TypeError:
+        model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch_dtype)
+    model = model.eval()
+    if args.group_size and args.group_size > 0:
+        model, _ = w4.quantize_model_w4a16(model, group_size=args.group_size)
+    else:
+        raise SystemExit("--save-checkpoint requires --group-size > 0")
+    manifest = save_serving_checkpoint(
+        model, tokenizer, args.save_checkpoint, base_model=args.model,
+        meta={"group_size": int(args.group_size)},
+    )
+    print(
+        f"[w4a16-serve] saved serving checkpoint to {os.path.abspath(args.save_checkpoint)} "
+        f"({manifest.get('weights_file')})",
+        flush=True,
+    )
     return 0
 
 

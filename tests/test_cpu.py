@@ -972,3 +972,140 @@ def test_serve_tool_calls_streaming_and_json_object():
         server.shutdown()
         server.server_close()
         th.join(timeout=5)
+
+
+def test_repetition_penalty_hf_formula():
+    scores = torch.tensor([[2.0, -4.0, 1.5, -0.5, 3.0]], dtype=torch.float32)
+    seen = torch.tensor([[0, 1, 1]])  # duplicate id must be penalized once
+    out = w4.apply_repetition_penalty(scores, seen, 2.0)
+    expected = scores.clone()
+    expected[0, 0] = 2.0 / 2.0
+    expected[0, 1] = -4.0 * 2.0
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(scores, torch.tensor([[2.0, -4.0, 1.5, -0.5, 3.0]]))
+    # penalty 1.0 is identity
+    torch.testing.assert_close(w4.apply_repetition_penalty(scores, seen, 1.0), scores)
+    # penalty < 1 boosts seen tokens
+    boosted = w4.apply_repetition_penalty(scores, [0], 0.5)
+    assert boosted[0, 0].item() == pytest.approx(4.0)
+    with pytest.raises(ValueError):
+        w4.apply_repetition_penalty(scores, seen, 0.0)
+    with pytest.raises(ValueError):
+        w4.apply_repetition_penalty(scores, seen, -1.2)
+
+    # Greedy selection changes when the top token is penalized.
+    logits = torch.tensor([[3.0, 2.6, 0.1]])
+    assert int(w4.sample_next_token(logits, do_sample=False)[0, 0]) == 0
+    penalized = w4.sample_next_token(logits, do_sample=False, repetition_penalty=2.0, seen_token_ids=[0])
+    assert int(penalized[0, 0]) == 1
+
+
+def test_seed_sampling_is_deterministic_and_local():
+    logits = torch.randn(1, 64)
+    a = w4.sample_next_token(logits, do_sample=True, temperature=0.8, top_p=0.9, seed=42)
+    b = w4.sample_next_token(logits, do_sample=True, temperature=0.8, top_p=0.9, seed=42)
+    torch.testing.assert_close(a, b)
+
+    before = torch.random.get_rng_state().clone()
+    w4.sample_next_token(logits, do_sample=True, temperature=1.0, seed=123)
+    after = torch.random.get_rng_state()
+    assert torch.equal(before, after)
+
+    # Different seeds are allowed to differ; over many vocab entries a flat
+    # distribution should not always collide. Check the generator stream instead.
+    g1 = w4.make_sampling_generator(42, "cpu")
+    g2 = w4.make_sampling_generator(42, "cpu")
+    seq1 = [int(w4.sample_next_token(logits, do_sample=True, temperature=1.5, generator=g1)[0, 0]) for _ in range(8)]
+    seq2 = [int(w4.sample_next_token(logits, do_sample=True, temperature=1.5, generator=g2)[0, 0]) for _ in range(8)]
+    assert seq1 == seq2
+    g3 = w4.make_sampling_generator(43, "cpu")
+    seq3 = [int(w4.sample_next_token(logits, do_sample=True, temperature=1.5, generator=g3)[0, 0]) for _ in range(8)]
+    assert seq1 != seq3
+
+
+def test_serve_metrics_and_sampling_params():
+    import threading
+    import urllib.request
+    import w4a16_serve as srv
+
+    req = srv.parse_chat_completion_request(
+        {"messages": [{"role": "user", "content": "hi"}], "seed": 42, "repetition_penalty": 1.3},
+        default_model="m",
+    )
+    assert req["seed"] == 42
+    assert req["repetition_penalty"] == pytest.approx(1.3)
+    comp = srv.parse_completion_request({"prompt": "hi", "seed": 7, "repetition_penalty": 1.1}, default_model="m")
+    assert comp["seed"] == 7 and comp["repetition_penalty"] == pytest.approx(1.1)
+    with pytest.raises(ValueError):
+        srv.parse_chat_completion_request(
+            {"messages": [{"role": "user", "content": "hi"}], "repetition_penalty": 0},
+            default_model="m",
+        )
+
+    engine, dec = _serve_mock_engine(srv)
+    server = srv.create_server(engine, host="127.0.0.1", port=0, quiet=True)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urllib.request.urlopen(base + "/metrics", timeout=5) as r:
+            m0 = json.loads(r.read().decode("utf-8"))
+        assert m0["requests_total"] == 0
+        assert m0["prefix_cache_hit_rate"] == 0.0
+
+        body = {"messages": [{"role": "user", "content": "greet"}], "max_tokens": 4, "temperature": 0.0}
+        _post(f"{base}/v1/chat/completions", body)
+        _post(f"{base}/v1/chat/completions", body)
+        _post_sse(f"{base}/v1/completions", {"prompt": "once upon", "max_tokens": 4, "temperature": 0.0, "stream": True})
+
+        with urllib.request.urlopen(base + "/metrics", timeout=5) as r:
+            m = json.loads(r.read().decode("utf-8"))
+        assert m["requests_total"] == 3
+        assert m["requests_streaming"] == 1
+        assert m["prompt_tokens_total"] > 0
+        assert m["cached_tokens_total"] > 0
+        assert m["prefix_cache_hit_rate"] > 0.0
+        assert m["completion_tokens_total"] > 0
+        assert m["avg_ttft_ms"] > 0.0
+        assert m["avg_decode_tok_s"] >= 0.0
+        assert m["uptime_s"] > 0.0
+        assert "kv_cache_dtype" in m and "prefill_chunk_size" in m
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=5)
+
+
+def test_from_checkpoint_loads_tiny_synthetic_module(tmp_path):
+    import w4a16_serve as srv
+
+    class TinyLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Embedding(16, 8)
+            self.proj = nn.Linear(8, 8)
+            self.lm_head = nn.Linear(8, 16, bias=False)
+
+        def forward(self, input_ids):
+            return self.lm_head(self.proj(self.embed(input_ids)))
+
+    torch.manual_seed(0)
+    model = TinyLM().eval()
+    model, _ = w4.quantize_model_w4a16(model, group_size=4, skip_modules=("lm_head",))
+    ckpt = tmp_path / "tiny_ckpt"
+    w4.save_w4a16_checkpoint(model, str(ckpt), meta={"base_model": "tiny-local"})
+    assert (ckpt / "w4a16_config.json").is_file()
+
+    # Request parsing accepts the checkpoint path; loading rebuilds quantized modules
+    # on CPU without requiring the original dense weights to stay attached.
+    fresh = TinyLM().eval()
+    loaded = w4.load_w4a16_checkpoint(fresh, str(ckpt), device="cpu")
+    assert any(isinstance(m, w4.W4A16Linear) for m in loaded.modules())
+    assert srv._checkpoint_base_model(str(ckpt), None) == "tiny-local"
+
+    args = srv.build_arg_parser().parse_args(["--checkpoint", str(ckpt)])
+    assert args.checkpoint == str(ckpt)
+    assert args.model is None
+    args2 = srv.build_arg_parser().parse_args(["--model", "tiny-local", "--save-checkpoint", str(tmp_path / "out")])
+    assert args2.save_checkpoint == str(tmp_path / "out")
+
