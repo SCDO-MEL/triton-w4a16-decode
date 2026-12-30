@@ -2,7 +2,116 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
-## Summary of the current release
+## Summary of the current release: v0.4.0
+
+v0.4.0 adds a grouped small-batch decode kernel and single-launch paths for small matrices. On the Llama-3-8B 32-layer projection stack at M=4 and M=8, AWQ fused latency drops from 43.73-45.81 ms to 28.05-28.25 ms. Compiled Qwen2.5-0.5B-Instruct decoding is 21.6%-30.6% faster than in v0.3.0, while eager Qwen2.5-1.5B-Instruct decoding shows no meaningful improvement.
+
+v0.4.0 verification: `check_fused.py` passed 64/64 correctness cases and all `torch.library.opcheck` checks. All three cases of `test_checkpoint.py` passed after moving the logit conversion to CPU: the original test first ran out of GPU memory during the initial reference logits computation in case 1. All checkpoint assertions are unchanged.
+
+## v0.4.0: small-batch and small-matrix decode
+
+Data: `bench_v040_synth.json`, `bench_v040_qwen05b.json`, `bench_v040_qwen1p5b.json`. RTX 4060 8 GB, shared with another process (about 2.4 GB free), PyTorch 2.9.1+cu128, Triton 3.5.1, bitsandbytes 0.51.0, TorchAO 0.15.0. The previous version is v0.3.0.
+
+For 2 <= M <= 16, the new grouped `tl.dot` kernel aligns K tiles with quantization groups and loads each scale and zero once per output column per tile. For K <= 2048 it writes the output directly in a single launch. For larger K, split-K partial sums are combined with fp32 `atomic_add`, removing the separate reduction kernel. M=1 on small matrices (K <= 2048) also uses a single launch. The M > 1 path still uses `tl.dot` with a 16-row tile, and the split-K path still needs a buffer initialization and a final cast.
+
+### v0.4.0: Llama-3-8B projection shapes, 32-layer stack
+
+Same shapes and method as the later section 'Comparison against bitsandbytes and TorchAO'. Times in ms, lower is better. All baseline columns are from the same v0.4.0 run; previous columns are from v0.3.0.
+
+The initial fp16 M=4 `4096x14336` measurement was inconsistent with the other rows (RTN 0.2632 ms, AWQ 0.2698 ms, both slower than the corresponding M=8 row). The tables use a recheck of that row for every variant; the initial values remain in `bench_v040_synth.json`. Without the recheck, the fp16 M=4 stack would be 31.62 ms (RTN), 32.15 ms (AWQ), 79.36 ms (bnb NF4) and 78.87 ms (bnb NF4 dq).
+
+**float16**, ms:
+
+| M | dense | v0.3.0 RTN | v0.4.0 RTN | v0.3.0 AWQ fused | v0.4.0 AWQ fused | bnb NF4 | bnb NF4 dq |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 58.33 | 22.71 | 22.81 | 22.25 | 22.22 | 22.81 | 22.38 |
+| 4 | 65.86 | 43.65 | 27.82 | 43.73 | 28.05 | 76.94 | 75.66 |
+| 8 | 67.04 | 45.29 | 27.92 | 45.61 | 28.21 | 78.61 | 77.40 |
+
+**bfloat16**, ms:
+
+| M | dense | v0.3.0 RTN | v0.4.0 RTN | v0.3.0 AWQ fused | v0.4.0 AWQ fused | bnb NF4 | TorchAO int4 g128 | TorchAO int4 g128 compiled |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 58.39 | 22.35 | 22.38 | 22.33 | 22.22 | 22.87 | 23.10 | 20.51 |
+| 4 | 66.09 | 43.58 | 27.79 | 43.79 | 28.11 | 76.74 | 23.40 | 20.77 |
+| 8 | 67.76 | 45.47 | 27.92 | 45.81 | 28.25 | 78.58 | 27.69 | 25.03 |
+
+At M=4 and M=8, v0.4.0 is 1.56x-1.63x faster than v0.3.0 on this stack, and AWQ fused is 2.73x-2.79x faster than bitsandbytes NF4 in the same run. M=1 is essentially unchanged. TorchAO is still faster on bf16 at M=4 and M=8 in both eager and compiled form, although the gap at M=8 to eager TorchAO is now small (28.25 vs 27.69 ms). bitsandbytes NF4 remains faster on the narrow `4096x1024` shape at M=1.
+
+### v0.4.0: Qwen2.5-0.5B-Instruct
+
+Same end-to-end method as below, one process per variant. Only the four AWQ variants were rerun; the dense, bitsandbytes and TorchAO rows are the unchanged measurements from the v0.3.0 comparison.
+
+| variant | v0.3.0 tok/s B=1 / B=4 / B=8 | v0.4.0 tok/s B=1 / B=4 / B=8 | change B=1 / B=4 / B=8 |
+|---|---:|---:|---:|
+| w4a16 AWQ fused g=128 | 25.12 / 93.31 / 180.27 | 28.58 / 108.05 / 210.66 | +13.8% / +15.8% / +16.9% |
+| w4a16 AWQ fused g=128 + fullgraph | 39.65 / 141.48 / 276.05 | 48.21 / 181.90 / 360.57 | +21.6% / +28.6% / +30.6% |
+| w4a16 AWQ fused g=64 | 25.15 / 93.30 / 180.78 | 28.01 / 105.68 / 204.86 | +11.4% / +13.3% / +13.3% |
+| w4a16 AWQ fused g=64 + fullgraph | 39.96 / 141.81 / 278.34 | 48.68 / 181.08 / 357.77 | +21.8% / +27.7% / +28.5% |
+
+| variant | dtype | weight MB | peak inference MB | tok/s B=1 | tok/s B=4 | tok/s B=8 | graph breaks | out-of-sample PPL |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| w4a16 AWQ fused g=128 | float16 | 441.6 | 607.5 | 28.58 | 108.05 | 210.66 | 0 | 33.95 |
+| w4a16 AWQ fused g=128 + fullgraph | float16 | 441.6 | 617.9 | 48.21 | 181.90 | 360.57 | 0 | 33.95 |
+| w4a16 AWQ fused g=64 | float16 | 452.2 | 618.1 | 28.01 | 105.68 | 204.86 | 0 | 32.47 |
+| w4a16 AWQ fused g=64 + fullgraph | float16 | 452.2 | 629.8 | 48.68 | 181.08 | 357.77 | 0 | 32.48 |
+| fp16 | float16 | 942.3 | 1108.2 | 49.96 | 188.38 | 360.31 | 0 | 29.73 |
+| bf16 | bfloat16 | 942.3 | 1108.2 | 49.42 | 187.07 | 358.52 | 0 | 29.76 |
+| bnb NF4 | float16 | 451.8 | 617.7 | 36.03 | 142.23 | 258.14 | 0 | 31.83 |
+| bnb NF4 + fullgraph | float16 | 451.8 | 628.1 | 65.11 | 237.33 | 385.84 | 0 | 31.83 |
+| bnb NF4 dq | float16 | 436.0 | 601.9 | 35.64 | 139.93 | 245.45 | 0 | 31.91 |
+| bnb NF4 dq + fullgraph | float16 | 436.0 | 612.4 | 62.05 | 241.09 | 382.89 | 0 | 31.89 |
+| TorchAO int4 g=128 | bfloat16 | 462.2 | 627.1 | 29.67 | 112.77 | 209.42 | 0 | 35.95 |
+| TorchAO int4 g=128 + fullgraph | bfloat16 | 462.2 | 633.1 | 87.58 | 277.64 | 442.80 | 0 | 36.01 |
+
+Perplexity is unchanged within rounding. On this model, eager v0.4.0 AWQ g=128 is still slower than eager bitsandbytes NF4 at every batch size. Compared with eager TorchAO, B=1: 28.58 vs 29.67 tok/s; B=4: 108.05 vs 112.77 tok/s; B=8: 210.66 vs 209.42 tok/s. After compilation, bitsandbytes NF4 (65.1 / 237.3 / 385.8 tok/s) and TorchAO (87.6 / 277.6 / 442.8 tok/s) remain faster than w4a16 AWQ g=64 (48.7 / 181.1 / 357.8 tok/s). bitsandbytes NF4 also has the lowest perplexity among the 4-bit methods (31.83), followed by w4a16 AWQ g=64 (32.47). w4a16 AWQ g=64 has substantially lower perplexity than TorchAO (35.95).
+
+### v0.4.0: Qwen2.5-1.5B-Instruct
+
+Qwen/Qwen2.5-1.5B-Instruct, one variant per process. 196 linear layers quantized, tied lm_head left unquantized. Decode: prompt 64, 32 greedy steps with KV cache, median of 3. Perplexity on the fixed 644-token bench_real_model.PARAS sample. AWQ calibration on CPU with the 1,149-token bench_awq.CALIB_TEXTS, max_tokens=512. Graph breaks from torch._dynamo.explain on the eager model; compile rows use whole-model torch.compile(fullgraph=True). The fp16 model (2944.4 MB) did not fit in the free GPU memory; its perplexity is the earlier CPU measurement.
+
+| variant | v0.3.0 tok/s B=1 / B=4 / B=8 | v0.4.0 tok/s B=1 / B=4 / B=8 | change B=1 / B=4 / B=8 |
+|---|---:|---:|---:|
+| w4a16 AWQ fused g=128 | 20.31 / 75.08 / 141.47 | 19.80 / 71.65 / 140.86 | -2.5% / -4.6% / -0.4% |
+| w4a16 AWQ fused g=128 + fullgraph | 35.36 / 122.31 / 229.76 | 41.21 / 142.11 / 261.67 | +16.5% / +16.2% / +13.9% |
+| w4a16 AWQ fused g=64 | 20.33 / 75.45 / 143.90 | 19.81 / 76.79 / 146.06 | -2.6% / +1.8% / +1.5% |
+| w4a16 AWQ fused g=64 + fullgraph | 35.69 / 122.98 / 229.40 | 36.26 / 138.75 / 253.91 | +1.6% / +12.8% / +10.7% |
+
+The previous 1.5B results are from the earlier `bench_qwen1p5b_results.json` run.
+
+| variant | dtype | weight MB | peak inference MB | tok/s B=1 | tok/s B=4 | tok/s B=8 | graph breaks | out-of-sample PPL |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| fp16 (CPU reference, earlier run) | float16 | 2944.4 | n/a | n/a | n/a | n/a | n/a | 19.48 |
+| w4a16 AWQ fused g=128 | float16 | 1110.2 | 1283.2 | 19.80 | 71.65 | 140.86 | 0 | 21.98 |
+| w4a16 AWQ fused g=128 + fullgraph | float16 | 1110.2 | 1308.5 | 41.21 | 142.11 | 261.67 | 0 | 21.97 |
+| w4a16 AWQ fused g=64 | float16 | 1149.2 | 1322.3 | 19.81 | 76.79 | 146.06 | 0 | 21.41 |
+| w4a16 AWQ fused g=64 + fullgraph | float16 | 1149.2 | 1347.5 | 36.26 | 138.75 | 253.91 | 0 | 21.43 |
+| bnb NF4 | float16 | 1148.3 | 1324.6 | 29.77 | 91.87 | 166.15 | 0 | 21.45 |
+| bnb NF4 + fullgraph | float16 | 1148.3 | 1338.6 | 50.71 | 108.57 | 187.03 | 0 | 21.44 |
+| TorchAO int4 g=128 | bfloat16 | 1271.0 | 1444.0 | 23.99 | 81.62 | 133.00 | 0 | OOM |
+| TorchAO int4 g=128 + fullgraph | bfloat16 | 1271.0 | 1469.3 | 51.19 | 138.15 | 183.36 | 0 | OOM |
+
+Both TorchAO 1.5B runs completed decoding but ran out of GPU memory in the perplexity evaluation: the forward pass fit, and converting the full-vocabulary logits to fp32 did not. A diagnostic showed that moving the logits to CPU before the conversion works, but no TorchAO 1.5B perplexity was measured. The first compiled attempts for bitsandbytes NF4 and TorchAO ended without recording a result or an error; the second attempts produced the rows above. bitsandbytes NF4 with double quantization was not measured on 1.5B.
+
+Eager 1.5B throughput compared with the earlier run: g=128 is 2.5% slower at B=1, 4.6% slower at B=4, 0.4% slower at B=8; g=64 is 2.6% slower at B=1, 1.8% faster at B=4, 1.5% faster at B=8. At B=1, compiled throughput changed by +1.6% to +16.5%.
+
+- w4a16 AWQ fused g=64 is slower at B=1, B=4, B=8 than bnb NF4.
+- w4a16 AWQ fused g=64 is faster at B=8 and slower at B=1, B=4 than TorchAO int4 g=128.
+- w4a16 AWQ fused g=64 + fullgraph is faster at B=4, B=8 and slower at B=1 than bnb NF4 + fullgraph.
+- w4a16 AWQ fused g=64 + fullgraph is faster at B=4, B=8 and slower at B=1 than TorchAO int4 g=128 + fullgraph.
+- Eager perplexity: w4a16 AWQ g=64 21.41, bitsandbytes NF4 21.45, w4a16 AWQ g=128 21.98, fp16 CPU 19.48. The difference between AWQ g=64 and bitsandbytes NF4 is very small (0.04), and the compiled results reverse it slightly (21.43 vs 21.44).
+- Memory: w4a16 AWQ g=128 uses the least weight memory (1110.2 MB), bitsandbytes NF4 and w4a16 AWQ g=64 use 1148.3 and 1149.2 MB, and TorchAO uses 1271.0 MB.
+
+### Remaining gaps after v0.4.0
+
+- TorchAO's C++ tinygemm remains faster on the isolated bf16 Llama-3-8B stack at M=4 and M=8, especially when compiled.
+- The M > 1 kernel still computes a 16-row `tl.dot` tile even when only 2 to 8 rows are valid.
+- Compiled bitsandbytes and TorchAO decode Qwen2.5-0.5B faster than compiled w4a16. All compiled w4a16 0.5B variants remain slower than plain eager fp16 at B=1 and B=4 and only match it at B=8.
+- bitsandbytes NF4 has lower perplexity on Qwen2.5-0.5B, and double-quantized NF4 is the smallest 0.5B model.
+- Eager Qwen2.5-1.5B decoding did not improve meaningfully over the earlier run.
+- On Qwen2.5-1.5B at B=1, compiled bitsandbytes NF4 (50.71 tok/s) and compiled TorchAO (51.19 tok/s) are faster than compiled w4a16 AWQ g=128 (41.21 tok/s) and g=64 (36.26 tok/s).
+
+## Summary of earlier releases
 
 - **M=1, 32-layer Llama-3-8B projection stack (sum of per-layer medians):** the grouped GEMV takes **21.86 ms**, versus **31.11 ms** for the previous kernel and **24.48 ms** for `torch.compile(mode="max-autotune-no-cudagraphs")`. The new kernel is **1.42×** faster than the previous one and **1.12×** faster than max-autotune on this sum. It still loses on the narrow shapes `4096×4096` (0.92×) and `4096×1024` (0.89×).
 - **M=4 and M=8:** unchanged `tl.dot` split-K kernel. The earlier measurement found it **2.62×–3.41×** faster than max-autotune and **1.40×–1.72×** faster than native fp16 `F.linear` on the four main shapes.
@@ -230,7 +339,7 @@ Scripts: `check_fused.py` (correctness and opcheck), `bench_fused_synth.py` (syn
 
 ## Install and checkpoints
 
-The repository is a single-module package (`w4a16_triton`, version 0.3.0):
+The repository is a single-module package (`w4a16_triton`, version 0.4.0):
 
 ```bash
 pip install git+https://github.com/SCDO-MEL/triton-w4a16-decode.git
@@ -271,7 +380,7 @@ Round trip on RTX 4060, `python test_checkpoint.py` (`test_checkpoint_results.js
 
 Reload time is skeleton construction plus loading. For 1.5B the checkpoint was saved in 1.24 s, the reloaded model reproduced the reference perplexity exactly (21.414), the tied `lm_head` stayed tied, and no tensor was left on the meta device. The 1.5B logit comparison was done on CPU because two full-vocabulary logit tensors did not fit in GPU memory next to the weights. The 0.5B fused-kernel regression (`check_fused.py`) still passed 64/64 correctness cases and all `torch.library.opcheck` checks.
 
-## Qwen2.5-1.5B-Instruct
+## Qwen2.5-1.5B-Instruct (earlier results)
 
 `python bench_qwen1p5b.py --step ...` (`bench_qwen1p5b_results.json`), RTX 4060, fp16, `lm_head` left in fp16, 196 linear layers replaced. Same 1,149-token calibration text and 644-token evaluation sample as the 0.5B runs; they share no sentence and no word 8-gram.
 
@@ -288,7 +397,7 @@ The fp16 weights are 2,944 MB, more than the 2,425 MB of GPU memory that was fre
 
 The quantized models use about 1.11-1.15 GB of weights and 1.29-1.36 GB peak inference memory, so they fit where fp16 did not. AWQ lowers out-of-sample perplexity from 22.39 (RTN) to 21.98 at group size 128 and to 21.41 at group size 64, which is 1.94 above the fp16 CPU reference instead of 2.91 for RTN. Eager AWQ decode is within about 2.5% of RTN. Whole-model `torch.compile(fullgraph=True)` succeeded for both AWQ models with 0 graph breaks and raised decode throughput by about 1.6-1.7x. Each variant ran as a separate process, so speed differences of a few percent between eager rows are within run-to-run variation. The g=64 compile step took about 630 s of wall time end to end, mostly CPU-side compilation and warm-up on this 8-core machine; the g=128 compile step took about 400 s.
 
-## Comparison against bitsandbytes and TorchAO
+## v0.3.0 comparison against bitsandbytes and TorchAO
 
 `python bench_baselines.py --mode synth` and `--mode model --variant ...` (`bench_baselines_results.json`). RTX 4060, PyTorch 2.9.1+cu128, Triton 3.5.1, **bitsandbytes 0.51.0**, **TorchAO 0.15.0**. bitsandbytes and TorchAO were imported from a side directory on `PYTHONPATH`, not installed into the base environment. The GPU was shared with another process, so absolute times are environment-dependent; variants within one row were timed back to back.
 

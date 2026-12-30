@@ -1,0 +1,455 @@
+{
+ "version": "0.4.0",
+ "model": "Qwen/Qwen2.5-1.5B-Instruct",
+ "versions": {
+  "torch": "2.9.1+cu128",
+  "triton": "3.5.1",
+  "bitsandbytes": "0.51.0",
+  "torchao": "0.15.0",
+  "transformers": "5.27.1",
+  "gpu": "NVIDIA GeForce RTX 4060"
+ },
+ "method": "Qwen/Qwen2.5-1.5B-Instruct, one variant per process. 196 linear layers quantized, tied lm_head left unquantized. Decode: prompt 64, 32 greedy steps with KV cache, median of 3. Perplexity on the fixed 644-token bench_real_model.PARAS sample. AWQ calibration on CPU with the 1,149-token bench_awq.CALIB_TEXTS, max_tokens=512. Graph breaks from torch._dynamo.explain on the eager model; compile rows use whole-model torch.compile(fullgraph=True).",
+ "notes": [
+  "TorchAO int4 g=128 completed decoding in eager and compiled modes, but both perplexity evaluations ran out of GPU memory. A diagnostic confirmed that the forward pass succeeded and logits.float() failed; converting the logits on CPU avoided that allocation. No TorchAO 1.5B perplexity is reported.",
+  "The first attempts to compile bitsandbytes NF4 and TorchAO int4 ended without a result log entry or an error message; both completed on a second attempt.",
+  "bitsandbytes NF4 with double quantization was not measured on 1.5B.",
+  "Memory units are MiB. Weight memory includes packed storage, bitsandbytes scale state and TorchAO packed weights, counting tied weights once."
+ ],
+ "results": [
+  {
+   "variant": "awq_g128",
+   "source": "v0.4.0",
+   "dtype": "float16",
+   "n_replaced": 196,
+   "weight_mb": 1110.16943359375,
+   "peak_infer_mb": 1283.2339477539062,
+   "tok_s": {
+    "1": 19.80152319508026,
+    "4": 71.64902760843698,
+    "8": 140.86138813013508
+   },
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.6160372959566303,
+     "tok_s": 19.80152319508026,
+     "ms_per_step": 50.501165498644696
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.7864862130372785,
+     "tok_s": 71.64902760843698,
+     "ms_per_step": 55.82769415741495
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.8173894450301304,
+     "tok_s": 140.86138813013508,
+     "ms_per_step": 56.793420157191576
+    }
+   ],
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "compile_note": null,
+   "compile_s": null,
+   "ppl": 21.97707176208496,
+   "ppl_tokens": 644,
+   "ppl_error": null,
+   "quantize_s": 201.5613877773285,
+   "process_total_s": 240.99879264831543
+  },
+  {
+   "variant": "awq_g128_compile",
+   "source": "v0.4.0",
+   "dtype": "float16",
+   "n_replaced": 196,
+   "weight_mb": 1110.16943359375,
+   "peak_infer_mb": 1308.4713916778564,
+   "tok_s": {
+    "1": 41.20988800334432,
+    "4": 142.11304403836922,
+    "8": 261.66727702584956
+   },
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.7765126660233364,
+     "tok_s": 41.20988800334432,
+     "ms_per_step": 24.26602081322926
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.9006914239726029,
+     "tok_s": 142.11304403836922,
+     "ms_per_step": 28.14660699914384
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.9783416669815779,
+     "tok_s": 261.66727702584956,
+     "ms_per_step": 30.57317709317431
+    }
+   ],
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "compile_note": "whole-model torch.compile(fullgraph=True)",
+   "compile_s": 7.997139384970069,
+   "ppl": 21.97092056274414,
+   "ppl_tokens": 644,
+   "ppl_error": null,
+   "quantize_s": 201.91327452659607,
+   "process_total_s": 322.9620110988617
+  },
+  {
+   "variant": "awq_g64",
+   "source": "v0.4.0",
+   "dtype": "float16",
+   "n_replaced": 196,
+   "weight_mb": 1149.21630859375,
+   "peak_infer_mb": 1322.2808227539062,
+   "tok_s": {
+    "1": 19.813244775769974,
+    "4": 76.78606446660388,
+    "8": 146.0596792524455
+   },
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.6150812429841608,
+     "tok_s": 19.813244775769974,
+     "ms_per_step": 50.471288843255024
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.6669691419810988,
+     "tok_s": 76.78606446660388,
+     "ms_per_step": 52.09278568690934
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.752708217012696,
+     "tok_s": 146.0596792524455,
+     "ms_per_step": 54.77213178164675
+    }
+   ],
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "compile_note": null,
+   "compile_s": null,
+   "ppl": 21.413700103759766,
+   "ppl_tokens": 644,
+   "ppl_error": null,
+   "quantize_s": 173.20654392242432,
+   "process_total_s": 210.9406476020813
+  },
+  {
+   "variant": "awq_g64_compile",
+   "source": "v0.4.0",
+   "dtype": "float16",
+   "n_replaced": 196,
+   "weight_mb": 1149.21630859375,
+   "peak_infer_mb": 1347.5182666778564,
+   "tok_s": {
+    "1": 36.26083976720792,
+    "4": 138.7484052304236,
+    "8": 253.91089302517287
+   },
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.8824947300017811,
+     "tok_s": 36.26083976720792,
+     "ms_per_step": 27.57796031255566
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.922533125965856,
+     "tok_s": 138.7484052304236,
+     "ms_per_step": 28.829160186433
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.008227717014961,
+     "tok_s": 253.91089302517287,
+     "ms_per_step": 31.50711615671753
+    }
+   ],
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "compile_note": "whole-model torch.compile(fullgraph=True)",
+   "compile_s": 8.067993679025676,
+   "ppl": 21.42539405822754,
+   "ppl_tokens": 644,
+   "ppl_error": null,
+   "quantize_s": 228.69830751419067,
+   "process_total_s": 352.24260568618774
+  },
+  {
+   "variant": "bnb_nf4",
+   "source": "v0.4.0",
+   "dtype": "float16",
+   "n_replaced": 196,
+   "weight_mb": 1148.257568359375,
+   "peak_infer_mb": 1324.6214065551758,
+   "tok_s": {
+    "1": 29.772899385309657,
+    "4": 91.86842669379158,
+    "8": 166.15127244813726
+   },
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.0748029469978064,
+     "tok_s": 29.772899385309657,
+     "ms_per_step": 33.58759209368145
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.3932969640009105,
+     "tok_s": 91.86842669379158,
+     "ms_per_step": 43.540530125028454
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.5407646070234478,
+     "tok_s": 166.15127244813726,
+     "ms_per_step": 48.14889396948274
+    }
+   ],
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "compile_note": null,
+   "compile_s": null,
+   "ppl": 21.450878143310547,
+   "ppl_tokens": 644,
+   "ppl_error": null,
+   "quantize_s": 11.289606809616089,
+   "process_total_s": 44.17975354194641
+  },
+  {
+   "variant": "bnb_nf4_compile",
+   "source": "v0.4.0",
+   "dtype": "float16",
+   "n_replaced": 196,
+   "weight_mb": 1148.257568359375,
+   "peak_infer_mb": 1338.6209106445312,
+   "tok_s": {
+    "1": 50.708417672949984,
+    "4": 108.57047519311297,
+    "8": 187.02606963898054
+   },
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.6310589339700527,
+     "tok_s": 50.708417672949984,
+     "ms_per_step": 19.72059168656415
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.1789577209856361,
+     "tok_s": 108.57047519311297,
+     "ms_per_step": 36.84242878080113
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.3687931339954957,
+     "tok_s": 187.02606963898054,
+     "ms_per_step": 42.77478543735924
+    }
+   ],
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "compile_note": "whole-model torch.compile(fullgraph=True)",
+   "compile_s": 8.534796184976585,
+   "ppl": 21.43848991394043,
+   "ppl_tokens": 644,
+   "ppl_error": null,
+   "quantize_s": 11.15245008468628,
+   "process_total_s": 210.92580842971802
+  },
+  {
+   "variant": "torchao_int4_g128",
+   "source": "v0.4.0",
+   "dtype": "bfloat16",
+   "n_replaced": 196,
+   "weight_mb": 1270.96435546875,
+   "peak_infer_mb": 1444.0289916992188,
+   "tok_s": {
+    "1": 23.990172557648712,
+    "4": 81.62345881229682,
+    "8": 132.99747784946948
+   },
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.3338795260060579,
+     "tok_s": 23.990172557648712,
+     "ms_per_step": 41.68373518768931
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.5681766230263747,
+     "tok_s": 81.62345881229682,
+     "ms_per_step": 49.00551946957421
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.9248485320131294,
+     "tok_s": 132.99747784946948,
+     "ms_per_step": 60.151516625410295
+    }
+   ],
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "compile_note": null,
+   "compile_s": null,
+   "ppl": null,
+   "ppl_tokens": null,
+   "ppl_error": "OutOfMemoryError: Allocation on device ",
+   "quantize_s": 21.78774333000183,
+   "process_total_s": 55.67078638076782
+  },
+  {
+   "variant": "torchao_int4_g128_compile",
+   "source": "v0.4.0",
+   "dtype": "bfloat16",
+   "n_replaced": 196,
+   "weight_mb": 1270.96435546875,
+   "peak_infer_mb": 1469.2663135528564,
+   "tok_s": {
+    "1": 51.19114016331746,
+    "4": 138.1541295822492,
+    "8": 183.3620857602878
+   },
+   "decode": [
+    {
+     "batch": 1,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.6251081710215658,
+     "tok_s": 51.19114016331746,
+     "ms_per_step": 19.53463034442393
+    },
+    {
+     "batch": 4,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 0.9265014400007203,
+     "tok_s": 138.1541295822492,
+     "ms_per_step": 28.95317000002251
+    },
+    {
+     "batch": 8,
+     "prompt_len": 64,
+     "new_tokens": 32,
+     "median_s": 1.3961446770117618,
+     "tok_s": 183.3620857602878,
+     "ms_per_step": 43.62952115661756
+    }
+   ],
+   "graph_break_count": 0,
+   "graph_count": 1,
+   "compile_note": "whole-model torch.compile(fullgraph=True)",
+   "compile_s": 21.6859842800186,
+   "ppl": null,
+   "ppl_tokens": null,
+   "ppl_error": "OutOfMemoryError: Allocation on device ",
+   "quantize_s": 22.000872373580933,
+   "process_total_s": 720.1595876216888
+  }
+ ],
+ "previous_awq": {
+  "source": "bench_qwen1p5b_results.json",
+  "results": {
+   "awq_g128": {
+    "weight_mb": 1110.16943359375,
+    "peak_infer_mb": 1292.96142578125,
+    "tok_s": {
+     "1": 20.30940349379188,
+     "4": 75.0753919854385,
+     "8": 141.47439344853237
+    },
+    "ppl": 21.97707176208496
+   },
+   "awq_g128_compile": {
+    "weight_mb": 1110.16943359375,
+    "peak_infer_mb": 1317.81298828125,
+    "tok_s": {
+     "1": 35.35837705056654,
+     "4": 122.3136369354247,
+     "8": 229.76059267677624
+    },
+    "ppl": 21.97092056274414
+   },
+   "awq_g64": {
+    "weight_mb": 1149.21630859375,
+    "peak_infer_mb": 1332.00830078125,
+    "tok_s": {
+     "1": 20.334526445728862,
+     "4": 75.4462780998723,
+     "8": 143.8962058744143
+    },
+    "ppl": 21.413700103759766
+   },
+   "awq_g64_compile": {
+    "weight_mb": 1149.21630859375,
+    "peak_infer_mb": 1356.85986328125,
+    "tok_s": {
+     "1": 35.6888248434034,
+     "4": 122.97554995483537,
+     "8": 229.4026962737169
+    },
+    "ppl": 21.42539405822754
+   }
+  }
+ },
+ "fp16_cpu_reference": {
+  "source": "bench_qwen1p5b_results.json",
+  "weight_mb": 2944.40185546875,
+  "ppl": 19.478206634521484
+ }
+}

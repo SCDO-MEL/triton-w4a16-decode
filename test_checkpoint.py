@@ -42,7 +42,13 @@ def sync():
 
 @torch.inference_mode()
 def logits_of(model, ids):
-    return model(input_ids=ids, use_cache=False).logits.float().clone()
+    # Convert on CPU: full-vocabulary fp32 logits can exhaust a shared GPU.
+    # The fp16-to-fp32 conversion is exact, so comparisons are unchanged.
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    logits = model(input_ids=ids, use_cache=False).logits
+    return logits.detach().to("cpu").float().clone()
 
 
 def max_diff(a, b):
@@ -71,7 +77,7 @@ def compare_states(a, b):
 def decode_step(model, ids):
     o = model(input_ids=ids[:, :32], use_cache=True)
     nxt = o.logits[:, -1:].argmax(-1)
-    return model(input_ids=nxt, past_key_values=o.past_key_values, use_cache=True).logits.float().clone()
+    return model(input_ids=nxt, past_key_values=o.past_key_values, use_cache=True).logits.detach().to("cpu").float().clone()
 
 
 def run_case(name, group_size, awq, skel_kind, workdir, tok, calib_ids, ids_eval):
@@ -147,7 +153,9 @@ def run_case(name, group_size, awq, skel_kind, workdir, tok, calib_ids, ids_eval
                  and res["graph"].get("graph_break_count") == 0 and res["compiled_fullgraph_ok"]
                  and not meta_left)
     print("CASE", json.dumps(res), flush=True)
-    del fresh
+    del fresh, ref, ref_step, ref_step2, got, got_step
+    compiled = None
+    cl = None
     gc.collect(); torch.cuda.empty_cache()
     torch._dynamo.reset()
     return res
@@ -166,6 +174,10 @@ def main():
     ids_eval = tok("\n\n".join(B.PARAS), return_tensors="pt").input_ids.cuda()
     out = dict(model=args.model, gpu=torch.cuda.get_device_name(0), torch=torch.__version__, cases=[])
     for awq, g, sk in ((True, 128, "meta"), (True, 64, "cpu"), (False, 128, "meta")):
+        torch._dynamo.reset()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         out["cases"].append(run_case(args.model, g, awq, sk, args.workdir, tok, calib_ids, ids_eval))
     out["all_ok"] = all(c["ok"] for c in out["cases"])
     json.dump(out, open(args.out, "w"), indent=1)

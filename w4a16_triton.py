@@ -204,6 +204,85 @@ if _HAS_TRITON:
                      mask=(offs_m[:, None] < M) & n_mask[None, :])
 
     @triton.jit
+    def _w4a16_dot_grouped_kernel(
+        x_ptr, qw_ptr, s_ptr, z_ptr, out_ptr, in_scale_ptr,
+        M, N, K,
+        stride_xm, stride_xk,
+        stride_qk, stride_qn,
+        stride_sg, stride_sn,
+        stride_zg, stride_zn,
+        stride_om, stride_on,
+        GROUP: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        EVICT_FIRST: tl.constexpr,
+        HAS_INPUT_SCALE: tl.constexpr,
+    ):
+        """Grouped tl.dot kernel for 2 <= M <= 16.
+
+        Tiles are aligned to the quantization group (GROUP % BLOCK_K == 0), so
+        scales and zeros are loaded once per output column per tile instead of
+        BLOCK_K times. Accumulates in-place via tl.dot and writes fp16/bf16
+        directly when SPLIT_K == 1 (single launch) or reduces via fp32
+        atomic_add when SPLIT_K > 1 (no partial buffer or sum kernel).
+        """
+        pid_n = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        offs_m = tl.arange(0, BLOCK_M)
+        m_mask = offs_m < M
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < N
+        offs_kp = tl.arange(0, BLOCK_K // 8)
+        shifts = (tl.arange(0, 8) * 4).to(tl.int32)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        k_tiles = tl.cdiv(K, BLOCK_K)
+        for tile in range(pid_k, k_tiles, SPLIT_K):
+            k0 = tile * BLOCK_K
+            prow = k0 // 8 + offs_kp
+            if EVICT_FIRST:
+                qw = tl.load(
+                    qw_ptr + prow[:, None] * stride_qk + offs_n[None, :] * stride_qn,
+                    mask=n_mask[None, :], other=0, eviction_policy="evict_first",
+                )
+            else:
+                qw = tl.load(
+                    qw_ptr + prow[:, None] * stride_qk + offs_n[None, :] * stride_qn,
+                    mask=n_mask[None, :], other=0,
+                )
+            q = (qw[:, None, :] >> shifts[None, :, None]) & 0xF
+            q = tl.reshape(q, (BLOCK_K, BLOCK_N))
+            g = k0 // GROUP
+            sc = tl.load(s_ptr + g * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0)
+            ze = tl.load(z_ptr + g * stride_zg + offs_n * stride_zn, mask=n_mask, other=0.0)
+            w = ((q.to(tl.float32) - ze[None, :].to(tl.float32)) * sc[None, :].to(tl.float32)).to(sc.dtype)
+            kidx = k0 + tl.arange(0, BLOCK_K)
+            xv = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm + kidx[None, :] * stride_xk,
+                mask=m_mask[:, None], other=0.0,
+            )
+            if HAS_INPUT_SCALE:
+                ins = tl.load(in_scale_ptr + kidx).to(xv.dtype)
+                xv = xv * ins[None, :]
+            acc = tl.dot(xv, w, acc)
+
+        if SPLIT_K == 1:
+            tl.store(
+                out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                acc.to(out_ptr.dtype.element_ty),
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+        else:
+            tl.atomic_add(
+                out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                acc,
+                mask=m_mask[:, None] & n_mask[None, :],
+                sem="relaxed",
+            )
+
+    @triton.jit
     def _w4a16_gemv_kernel(
         x_ptr, qw_ptr, s_ptr, z_ptr, part_ptr,
         M, N, K,
@@ -403,6 +482,11 @@ GEMV1_GROUPED_BY_SHAPE: dict = {
 
 
 def gemv1_grouped_config(K, N):
+    if K <= 2048:
+        bn = 64 if N >= 4096 else 16
+        nw = 4 if bn >= 32 else 2
+        return dict(BLOCK_N=bn, BLOCK_K=128, SPLIT_K=1, EVICT_FIRST=True,
+                    num_warps=nw, num_stages=2, kernel="grouped")
     cfg = dict(GEMV1_GROUPED_DEFAULT)
     cfg.update(GEMV1_GROUPED_BY_SHAPE.get((K, N), {}))
     return cfg
@@ -426,13 +510,16 @@ def w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size: int = GROU
     BN, BK, SK = cfg["BLOCK_N"], cfg["BLOCK_K"], cfg.get("SPLIT_K", 1)
     if BK > group_size:
         # group_size=64 with the default BLOCK_K=128: shrink the K tile so it
-        # stays inside one quantization group. The configs above were picked for
-        # BLOCK_K=128; with the shorter tile, 4 warps is slow (especially with a
-        # fused input_scale), so use the small-tile choice below unless the
-        # caller passed an explicit config.
+        # stays inside one quantization group. With the shorter tile, 2 warps
+        # avoids slowdown (especially with a fused input_scale). Keep SPLIT_K=1
+        # on small matrices (K * N <= 5M) to avoid 3-kernel launch overhead.
         BK = group_size
         if config is None:
-            BN, SK = 64, 8
+            if K <= 2048 and K * N <= 5_000_000:
+                BN = 64 if N >= 4096 else 16
+                SK = 1
+            else:
+                BN, SK = 64, 8
             cfg["num_warps"] = 2
     assert group_size % BK == 0, "BLOCK_K must divide the group size for grouped scaling"
     if SK == 1:
@@ -500,11 +587,62 @@ def w4a16_gemv_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, c
     return y
 
 
-def w4a16_dot_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None,
-                     input_scale=None):
-    """tl.dot split-K kernel, used for M > 1."""
+def dot_grouped_config(M, K, N, group_size: int = GROUP_SIZE):
+    bk = 64 if (group_size % 64 == 0 and K % 64 == 0) else 32
+    bn = 128 if N >= 4096 else 64
+    sk = 1 if K <= 2048 else 4
+    return dict(BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=sk,
+                EVICT_FIRST=True, num_warps=4, num_stages=3)
+
+
+def w4a16_dot_grouped_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE,
+                             config: dict | None = None, input_scale=None):
+    """Grouped tl.dot kernel for 2 <= M <= 16 (single-launch for small K, atomic_add for large K)."""
     M, K = x.shape
     N = qweight.shape[1]
+    if (group_size % 32 != 0) or (K % 32 != 0) or (K % group_size != 0):
+        return w4a16_dot_triton(x, qweight, scales, zeros, group_size,
+                                config=dict(dot_config(M, K, N), **(config or {})),
+                                input_scale=input_scale)
+    cfg = dot_grouped_config(M, K, N, group_size)
+    if config:
+        cfg.update(config)
+    BM, BN, BK, SK = cfg["BLOCK_M"], cfg["BLOCK_N"], cfg["BLOCK_K"], cfg["SPLIT_K"]
+    assert group_size % BK == 0 and K % BK == 0
+    grid = (triton.cdiv(N, BN), SK)
+    if SK == 1:
+        dst = torch.empty((M, N), device=x.device, dtype=x.dtype)
+    else:
+        dst = torch.zeros((M, N), device=x.device, dtype=torch.float32)
+    _w4a16_dot_grouped_kernel[grid](
+        x, qweight, scales, zeros, dst,
+        x if input_scale is None else input_scale,
+        M, N, K,
+        x.stride(0), x.stride(1),
+        qweight.stride(0), qweight.stride(1),
+        scales.stride(0), scales.stride(1),
+        zeros.stride(0), zeros.stride(1),
+        dst.stride(0), dst.stride(1),
+        GROUP=group_size,
+        BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, SPLIT_K=SK,
+        EVICT_FIRST=bool(cfg.get("EVICT_FIRST", True)),
+        HAS_INPUT_SCALE=input_scale is not None,
+        num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+    )
+    return dst if SK == 1 else dst.to(x.dtype)
+
+
+def w4a16_dot_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None,
+                     input_scale=None):
+    """tl.dot kernel, used for 2 <= M <= PREFILL_M_THRESHOLD.
+
+    Dispatches to the grouped single-launch / atomic-add kernel when no
+    explicit legacy config is given and K/group_size are 32-aligned.
+    """
+    M, K = x.shape
+    N = qweight.shape[1]
+    if config is None and (group_size % 32 == 0) and (K % 32 == 0) and (K % group_size == 0):
+        return w4a16_dot_grouped_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale)
     cfg = dot_config(M, K, N)
     if config:
         cfg.update(config)
