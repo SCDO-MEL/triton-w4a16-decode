@@ -1,5 +1,7 @@
 # Fused W4A16 decode kernels in Triton, with a `torch.compile`-friendly `nn.Module`
 
+[![CI](https://github.com/SCDO-MEL/triton-w4a16-decode/actions/workflows/ci.yml/badge.svg)](https://github.com/SCDO-MEL/triton-w4a16-decode/actions/workflows/ci.yml)
+
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
 ## Summary of the current release: v0.5.0
