@@ -26,7 +26,9 @@ Model integration:
   quantize_model_w4a16_awq      calibrate, then replace linears with AWQ W4A16Linear
   save_w4a16_checkpoint         save packed weights + manifest (calibrate once)
   load_w4a16_checkpoint         rebuild W4A16Linear modules and load packed weights
-  CUDAGraphDecoder              StaticCache + CUDA Graph single-token decode runner
+  Int8StaticCache               CUDA-Graph-safe per-token INT8 StaticCache (~48-49% smaller KV)
+  sample_next_token             temperature / top-k / top-p token sampling helper
+  CUDAGraphDecoder              StaticCache / Int8StaticCache + CUDA Graph decode & streaming runner
 """
 from __future__ import annotations
 
@@ -1358,22 +1360,386 @@ def build_model_skeleton(model_name_or_config, dtype=torch.float16):
     return model
 
 # ---------------------------------------------------------------------------
-# StaticCache + CUDA Graph single-token decode runner
+# CUDA-Graph-compatible INT8 StaticCache (per-token / per-head symmetric INT8)
 # ---------------------------------------------------------------------------
 import time as _time
+from collections.abc import Iterator, Sequence
+
+if _HAS_TRITON:
+    @triton.jit
+    def _dequant_kv_int8_kernel(
+        q_ptr, s_ptr, out_ptr,
+        D,
+        stride_qn, stride_qd,
+        stride_sn,
+        stride_on, stride_od,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask = offs_d < D
+        q = tl.load(q_ptr + pid * stride_qn + offs_d * stride_qd, mask=mask, other=0).to(tl.float32)
+        s = tl.load(s_ptr + pid * stride_sn).to(tl.float32)
+        tl.store(out_ptr + pid * stride_on + offs_d * stride_od, q * s, mask=mask)
 
 
+def _dequant_kv_int8(q_int8: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Dequantize [B, H, T, D] int8 KV tensor with [B, H, T, 1] scales -> [B, H, T, D] float."""
+    if _HAS_TRITON and q_int8.is_cuda and q_int8.is_contiguous() and scales.is_contiguous():
+        B, H, T, D = q_int8.shape
+        N = B * H * T
+        out = torch.empty((B, H, T, D), dtype=scales.dtype, device=q_int8.device)
+        BLOCK_D = triton.next_power_of_2(D)
+        _dequant_kv_int8_kernel[(N,)](
+            q_int8, scales, out,
+            D,
+            D, 1,
+            1,
+            D, 1,
+            BLOCK_D=BLOCK_D,
+            num_warps=2 if BLOCK_D <= 64 else 4,
+        )
+        return out
+    return q_int8.to(scales.dtype) * scales
+
+
+try:
+    from transformers.cache_utils import Cache as _HFCacheBase
+    from transformers.cache_utils import CacheLayerMixin as _HFCacheLayerMixinBase
+except Exception:  # pragma: no cover - CPU CI without transformers
+    class _HFCacheLayerMixinBase:
+        def __init__(self):
+            self.is_initialized = False
+
+    class _HFCacheBase:
+        def __init__(self, layers=None, layer_class_to_replicate=None, offloading=False, **kwargs):
+            self.layers = layers if layers is not None else []
+            self.layer_class_to_replicate = layer_class_to_replicate
+            self.offloading = offloading
+
+        def __len__(self) -> int:
+            return len(self.layers)
+
+        def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+            return self.layers[layer_idx].update(key_states, value_states, *args, **kwargs)
+
+        def reset(self):
+            for layer in self.layers:
+                layer.reset()
+
+        def get_seq_length(self, layer_idx: int = 0) -> int:
+            if layer_idx >= len(self.layers):
+                return 0
+            return self.layers[layer_idx].get_seq_length()
+
+        def get_mask_sizes(self, query_length: int, layer_idx: int = 0) -> tuple[int, int]:
+            if layer_idx >= len(self.layers):
+                return query_length, 0
+            return self.layers[layer_idx].get_mask_sizes(query_length)
+
+        def get_max_length(self) -> int | None:
+            if not self.layers:
+                return None
+            return self.layers[0].get_max_length()
+
+
+def _is_dynamo_compiling() -> bool:
+    fn = getattr(torch.compiler, "is_compiling", None)
+    if fn is not None:
+        return bool(fn())
+    return False
+
+
+class Int8StaticLayer(_HFCacheLayerMixinBase):
+    """Fixed-shape INT8 static KV cache layer with per-token, per-head symmetric scales.
+
+    Preallocates static int8 key/value buffers and fp16/bf16 scales of shape
+    [B, num_kv_heads, max_cache_len, head_dim] and [B, num_kv_heads, max_cache_len, 1],
+    updated in-place via index_copy_ so torch.cuda.CUDAGraph capture works with
+    zero dynamic allocation.
+    """
+
+    is_compileable = True
+    is_croppable = True
+    is_sliding = False
+
+    def __init__(self, max_cache_len: int, **kwargs):
+        super().__init__()
+        if int(max_cache_len) <= 0:
+            raise ValueError(f"max_cache_len must be positive, got {max_cache_len}")
+        self.max_cache_len = int(max_cache_len)
+        self.is_initialized = False
+        self.cumulative_length = torch.tensor(0, dtype=torch.long)
+        self.device = torch.device("cpu")
+        self.dtype = torch.float16
+        self.batch_size = 0
+        self.num_heads = 0
+        self.k_head_dim = 0
+        self.v_head_dim = 0
+
+    def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        self.device = key_states.device
+        self.dtype = key_states.dtype
+        self.batch_size, self.num_heads = int(key_states.shape[0]), int(key_states.shape[1])
+        self.k_head_dim = int(key_states.shape[-1])
+        self.v_head_dim = int(value_states.shape[-1])
+
+        self.keys_int8 = torch.zeros(
+            (self.batch_size, self.num_heads, self.max_cache_len, self.k_head_dim),
+            dtype=torch.int8,
+            device=self.device,
+        )
+        self.values_int8 = torch.zeros(
+            (self.batch_size, self.num_heads, self.max_cache_len, self.v_head_dim),
+            dtype=torch.int8,
+            device=self.device,
+        )
+        self.key_scales = torch.zeros(
+            (self.batch_size, self.num_heads, self.max_cache_len, 1),
+            dtype=self.dtype,
+            device=self.device,
+        )
+        self.value_scales = torch.zeros(
+            (self.batch_size, self.num_heads, self.max_cache_len, 1),
+            dtype=self.dtype,
+            device=self.device,
+        )
+        self.cumulative_length = self.cumulative_length.to(self.device)
+        if not _is_dynamo_compiling() and hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "mark_static_address"):
+            torch._dynamo.mark_static_address(self.keys_int8)
+            torch._dynamo.mark_static_address(self.values_int8)
+            torch._dynamo.mark_static_address(self.key_scales)
+            torch._dynamo.mark_static_address(self.value_scales)
+            torch._dynamo.mark_static_address(self.cumulative_length)
+        self.is_initialized = True
+
+    def _quantize_kv(self, states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # Symmetric per-token, per-head INT8 quantization along head_dim.
+        # Clamp min to 1e-6 (representable as a nonzero fp16 subnormal) so all-zero
+        # rows never divide by zero when cast to fp16.
+        x_f = states.float()
+        absmax = x_f.abs().amax(dim=-1, keepdim=True)
+        scale = (absmax / 127.0).clamp_min(1e-6).to(self.dtype)
+        q = torch.round(x_f / scale.float()).clamp_(-127.0, 127.0).to(torch.int8)
+        return q, scale
+
+    def update(
+        self,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        *args,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.is_initialized:
+            self.lazy_initialization(key_states, value_states)
+
+        cache_position = None
+        if args and isinstance(args[0], dict):
+            cache_position = args[0].get("cache_position")
+        if cache_position is None:
+            ck = kwargs.get("cache_kwargs")
+            if isinstance(ck, dict):
+                cache_position = ck.get("cache_position")
+        if cache_position is None:
+            inner = kwargs.get("kwargs")
+            if isinstance(inner, dict):
+                cache_position = inner.get("cache_position")
+        if cache_position is None:
+            cache_position = kwargs.get("cache_position")
+
+        kv_length = key_states.shape[-2]
+        if isinstance(cache_position, torch.Tensor):
+            pos = cache_position.to(device=self.device, dtype=torch.long)
+            self.cumulative_length.copy_(pos[-1] + 1)
+        else:
+            pos = torch.arange(kv_length, device=self.device, dtype=torch.long) + self.cumulative_length
+            self.cumulative_length.add_(kv_length)
+
+        kq, ks = self._quantize_kv(key_states)
+        vq, vs = self._quantize_kv(value_states)
+
+        self.keys_int8.index_copy_(2, pos, kq)
+        self.key_scales.index_copy_(2, pos, ks)
+        self.values_int8.index_copy_(2, pos, vq)
+        self.value_scales.index_copy_(2, pos, vs)
+
+        return (
+            _dequant_kv_int8(self.keys_int8, self.key_scales),
+            _dequant_kv_int8(self.values_int8, self.value_scales),
+        )
+
+    def reset(self) -> None:
+        if self.is_initialized:
+            self.keys_int8.zero_()
+            self.values_int8.zero_()
+            self.key_scales.zero_()
+            self.value_scales.zero_()
+        self.cumulative_length.zero_()
+
+    def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
+        return self.max_cache_len, 0
+
+    def get_seq_length(self) -> int | torch.Tensor:
+        return self.cumulative_length if self.is_initialized else 0
+
+    def get_max_length(self) -> int:
+        return self.max_cache_len
+
+    def crop(self, tokens_to_remove: int) -> None:
+        if tokens_to_remove > 0:
+            raise RuntimeError(
+                "Static layers can only be cropped by passing a negative int, to specify how many tokens to remove"
+            )
+        self.cumulative_length.sub_(abs(tokens_to_remove))
+
+    def memory_bytes(self) -> int:
+        if not self.is_initialized:
+            return 0
+        return sum(
+            t.numel() * t.element_size()
+            for t in (self.keys_int8, self.values_int8, self.key_scales, self.value_scales)
+        )
+
+    def fp16_equivalent_bytes(self) -> int:
+        if not self.is_initialized:
+            return 0
+        return (self.keys_int8.numel() + self.values_int8.numel()) * self.key_scales.element_size()
+
+
+class Int8StaticCache(_HFCacheBase):
+    """CUDA-Graph-compatible INT8 StaticCache for Hugging Face transformers CausalLMs.
+
+    Stores preallocated static INT8 K/V buffers with per-token, per-head fp16/bf16
+    scales across all transformer layers, reducing KV cache memory by ~48-49%
+    (head_dim=64/128) while remaining compatible with torch.cuda.CUDAGraph capture.
+    """
+
+    def __init__(
+        self,
+        config=None,
+        max_cache_len: int = 256,
+        num_hidden_layers: int | None = None,
+        offloading: bool = False,
+        offload_only_non_sliding: bool = True,
+        **kwargs,
+    ):
+        if num_hidden_layers is None:
+            if config is None:
+                raise ValueError("Int8StaticCache requires either config or num_hidden_layers")
+            text_cfg = config.get_text_config(decoder=True) if hasattr(config, "get_text_config") else config
+            num_hidden_layers = int(text_cfg.num_hidden_layers)
+        layers = [Int8StaticLayer(max_cache_len=max_cache_len) for _ in range(int(num_hidden_layers))]
+        super().__init__(
+            layers=layers,
+            offloading=offloading,
+            offload_only_non_sliding=offload_only_non_sliding,
+        )
+        self.max_cache_len = int(max_cache_len)
+
+    def memory_bytes(self) -> int:
+        return sum(layer.memory_bytes() for layer in self.layers)
+
+    def fp16_equivalent_bytes(self) -> int:
+        return sum(layer.fp16_equivalent_bytes() for layer in self.layers)
+
+
+def _cache_memory_bytes(cache) -> int:
+    """Return total allocated KV tensor bytes for an Int8StaticCache or HF StaticCache."""
+    if hasattr(cache, "memory_bytes"):
+        return int(cache.memory_bytes())
+    total = 0
+    for layer in getattr(cache, "layers", []):
+        for attr in ("keys", "values", "keys_int8", "values_int8", "key_scales", "value_scales"):
+            t = getattr(layer, attr, None)
+            if isinstance(t, torch.Tensor):
+                total += t.numel() * t.element_size()
+    return total
+
+
+# ---------------------------------------------------------------------------
+# Token sampling & EOS helpers
+# ---------------------------------------------------------------------------
+def _normalize_eos_token_ids(
+    eos_token_id: int | Sequence[int] | None,
+) -> tuple[int, ...]:
+    if eos_token_id is None:
+        return ()
+    if isinstance(eos_token_id, int):
+        return (int(eos_token_id),)
+    if isinstance(eos_token_id, torch.Tensor):
+        return tuple(int(x) for x in eos_token_id.reshape(-1).tolist())
+    return tuple(int(x) for x in eos_token_id)
+
+
+def sample_next_token(
+    logits: torch.Tensor,
+    *,
+    do_sample: bool = False,
+    temperature: float = 1.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Select the next token id [B, 1] from logits [B, V] or [B, 1, V].
+
+    When do_sample is False (or temperature == 0.0), returns greedy argmax directly.
+    """
+    if logits.dim() == 3:
+        scores = logits[:, -1, :]
+    elif logits.dim() == 2:
+        scores = logits
+    else:
+        raise ValueError(f"expected logits of shape [B, V] or [B, 1, V], got {tuple(logits.shape)}")
+
+    if temperature < 0.0:
+        raise ValueError(f"temperature must be >= 0.0, got {temperature}")
+    if top_k < 0:
+        raise ValueError(f"top_k must be >= 0, got {top_k}")
+    if not (0.0 < top_p <= 1.0):
+        raise ValueError(f"top_p must be in (0.0, 1.0], got {top_p}")
+
+    if not do_sample or temperature == 0.0:
+        return scores.argmax(dim=-1, keepdim=True)
+
+    scores = scores.float()
+    if temperature != 1.0:
+        scores = scores / float(temperature)
+
+    vocab_size = scores.shape[-1]
+    if top_k > 0 and top_k < vocab_size:
+        kth = torch.topk(scores, top_k, dim=-1).values[..., -1:]
+        scores = scores.masked_fill(scores < kth, float("-inf"))
+
+    if top_p < 1.0:
+        sorted_logits, sorted_indices = torch.sort(scores, dim=-1, descending=True)
+        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+        # Keep the first token that pushes cumulative probability above top_p.
+        sorted_remove = (cumulative_probs - sorted_probs) > float(top_p)
+        sorted_remove[..., 0] = False
+        remove_mask = torch.zeros_like(sorted_remove)
+        remove_mask.scatter_(dim=-1, index=sorted_indices, src=sorted_remove)
+        scores = scores.masked_fill(remove_mask, float("-inf"))
+
+    probs = torch.softmax(scores, dim=-1)
+    return torch.multinomial(probs, num_samples=1, generator=generator)
+
+
+# ---------------------------------------------------------------------------
+# StaticCache / Int8StaticCache + CUDA Graph single-token decode runner
+# ---------------------------------------------------------------------------
 class CUDAGraphDecoder:
     """Drop-in StaticCache + CUDA Graph single-token decode runner for CausalLMs.
 
     Captures the 1-token autoregressive decode step (input_ids: [B, 1],
-    cache_position: [1], pre-allocated transformers.StaticCache) into a
+    cache_position: [1], pre-allocated StaticCache or Int8StaticCache) into a
     torch.cuda.CUDAGraph so subsequent decode steps replay directly on GPU
     with near-zero Python/custom-op dispatch overhead and sub-second startup
     (avoiding torch.compile cold-start time).
 
-    Works with eager W4A16Linear models as well as dense fp16/bf16 and other
-    CUDA-graph-compatible Hugging Face CausalLMs.
+    Supports greedy decoding, streaming token iteration (stream_generate),
+    temperature / top-k / top-p sampling, EOS early stopping, and optional
+    kv_cache_dtype="int8" for ~48-49% smaller KV cache memory.
 
     Note:
         Triton kernels cannot be captured into a CUDA graph when PyTorch's
@@ -1389,21 +1755,24 @@ class CUDAGraphDecoder:
         max_cache_len: int = 256,
         warmup_steps: int = 3,
         device: str | torch.device | None = None,
+        kv_cache_dtype: str = "fp16",
     ):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDAGraphDecoder requires a CUDA device")
+        if kv_cache_dtype not in ("fp16", "int8"):
+            raise ValueError(f"kv_cache_dtype must be 'fp16' or 'int8', got {kv_cache_dtype!r}")
         has_w4a16 = any(isinstance(m, W4A16Linear) for m in model.modules())
-        if has_w4a16 and torch.cuda.get_allocator_backend() == "cudaMallocAsync":
+        if (has_w4a16 or kv_cache_dtype == "int8") and torch.cuda.get_allocator_backend() == "cudaMallocAsync":
             raise RuntimeError(
                 "Triton kernels cannot be captured into a CUDA graph when PyTorch's "
                 "cudaMallocAsync allocator is active. Set PYTORCH_ALLOC_CONF=backend:native "
                 "and PYTORCH_CUDA_ALLOC_CONF=backend:native before importing torch."
             )
-        from transformers import StaticCache
 
         self.model = model
         self.batch_size = int(batch_size)
         self.max_cache_len = int(max_cache_len)
+        self.kv_cache_dtype = kv_cache_dtype
         if device is None:
             try:
                 device = next(model.parameters()).device
@@ -1412,14 +1781,24 @@ class CUDAGraphDecoder:
         self.device = torch.device(device)
         self._pos = 0
         self._closed = False
+        import inspect
+        try:
+            params = inspect.signature(model.forward).parameters
+            self._prefill_last_logits = "logits_to_keep" in params
+        except (TypeError, ValueError):
+            self._prefill_last_logits = False
 
         t0 = _time.perf_counter()
         with torch.inference_mode():
-            self.cache = StaticCache(config=model.config, max_cache_len=self.max_cache_len)
+            if kv_cache_dtype == "int8":
+                self.cache = Int8StaticCache(config=model.config, max_cache_len=self.max_cache_len)
+            else:
+                from transformers import StaticCache
+                self.cache = StaticCache(config=model.config, max_cache_len=self.max_cache_len)
             self._static_input_ids = torch.zeros((self.batch_size, 1), dtype=torch.long, device=self.device)
             self._static_cache_position = torch.zeros((1,), dtype=torch.long, device=self.device)
 
-            # Initialize StaticCache layer tensors on the default stream at the exact batch size.
+            # Initialize cache layer tensors on the default stream at the exact batch size.
             model(
                 input_ids=self._static_input_ids,
                 past_key_values=self.cache,
@@ -1455,9 +1834,14 @@ class CUDAGraphDecoder:
         if self._closed:
             raise RuntimeError("CUDAGraphDecoder has been closed")
 
+    def cache_memory_bytes(self) -> int:
+        """Return exact bytes allocated by the static KV cache buffers."""
+        self._check_open()
+        return _cache_memory_bytes(self.cache)
+
     @torch.inference_mode()
     def prefill(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Prefill input_ids [B, prompt_len] into StaticCache and return last-token logits [B, 1, V]."""
+        """Prefill input_ids [B, prompt_len] into the static cache and return last-token logits [B, 1, V]."""
         self._check_open()
         if input_ids.dim() != 2 or input_ids.shape[0] != self.batch_size:
             raise ValueError(
@@ -1470,11 +1854,13 @@ class CUDAGraphDecoder:
             input_ids = input_ids.to(self.device)
         self.cache.reset()
         prefill_pos = torch.arange(seq_len, device=self.device, dtype=torch.long)
+        extra = {"logits_to_keep": 1} if self._prefill_last_logits else {}
         out = self.model(
             input_ids=input_ids,
             past_key_values=self.cache,
             cache_position=prefill_pos,
             use_cache=True,
+            **extra,
         )
         self._pos = seq_len
         return out.logits[:, -1:, :]
@@ -1504,6 +1890,99 @@ class CUDAGraphDecoder:
             logits = self.decode_one(nxt)
             nxt = logits[:, -1:].argmax(-1)
             tokens.append(nxt.clone())
+        return torch.cat(tokens, dim=1)
+
+    @torch.inference_mode()
+    def stream_generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int,
+        *,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        eos_token_id: int | Sequence[int] | None = None,
+        generator: torch.Generator | None = None,
+    ) -> Iterator[torch.Tensor]:
+        """Prefill input_ids [B, prompt_len] and yield generated tokens [B, 1] step by step.
+
+        Supports greedy decoding (do_sample=False) and temperature / top-k / top-p
+        sampling, plus early stopping when all batch items emit any eos_token_id.
+        Once a batch item emits EOS, subsequent steps pad that item with eos_ids[0]
+        until all items in the batch have finished.
+        """
+        if max_new_tokens <= 0:
+            raise ValueError(f"max_new_tokens must be positive, got {max_new_tokens}")
+        eos_ids = _normalize_eos_token_ids(eos_token_id)
+        eos_tensor = (
+            torch.tensor(eos_ids, dtype=torch.long, device=self.device)
+            if eos_ids
+            else None
+        )
+        finished = (
+            torch.zeros(self.batch_size, dtype=torch.bool, device=self.device)
+            if eos_ids
+            else None
+        )
+
+        logits = self.prefill(input_ids)
+        for step in range(max_new_tokens):
+            if step > 0:
+                if self._pos >= self.max_cache_len:
+                    break
+                logits = self.decode_one(nxt)
+            nxt = sample_next_token(
+                logits,
+                do_sample=do_sample,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                generator=generator,
+            )
+            if finished is not None:
+                # Pad already-finished batch rows with eos_ids[0].
+                nxt = torch.where(finished.unsqueeze(1), eos_tensor[0], nxt)
+                hit_eos = (nxt == eos_tensor.unsqueeze(0)).any(dim=-1)
+                finished = finished | hit_eos
+                yield nxt.clone()
+                if bool(finished.all().item()):
+                    break
+            else:
+                yield nxt.clone()
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int,
+        *,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        eos_token_id: int | Sequence[int] | None = None,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Prefill input_ids [B, prompt_len] and decode up to max_new_tokens [B, T_gen].
+
+        When do_sample=False and eos_token_id is None, delegates directly to
+        generate_greedy() with zero added overhead.
+        """
+        if not do_sample and eos_token_id is None:
+            return self.generate_greedy(input_ids, max_new_tokens)
+        tokens = list(
+            self.stream_generate(
+                input_ids,
+                max_new_tokens,
+                do_sample=do_sample,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                eos_token_id=eos_token_id,
+                generator=generator,
+            )
+        )
         return torch.cat(tokens, dim=1)
 
     def close(self):

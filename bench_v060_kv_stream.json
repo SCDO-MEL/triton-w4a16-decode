@@ -1,0 +1,297 @@
+{
+  "version": "0.6.0",
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "torch": "2.9.1+cu128",
+  "triton": "3.5.1",
+  "transformers": "5.27.1",
+  "allocator_backend": "native",
+  "models": {
+    "Qwen/Qwen2.5-0.5B-Instruct": {
+      "model": "Qwen/Qwen2.5-0.5B-Instruct",
+      "replaced_linears": 168,
+      "streaming_verification": {
+        "b1_greedy_exact": true,
+        "b1_stream_exact": true,
+        "b1_sampling_reproducible": true,
+        "b1_sampling_diverse": true,
+        "b1_eos_early_stop_len": 2,
+        "b4_eos_early_stop_len": 7,
+        "b4_eos_passed": true,
+        "int8_stream_exact": true,
+        "int8_sampling_passed": true
+      },
+      "perplexity": {
+        "fp16": 28.9898,
+        "int8": 30.2266,
+        "delta": 1.2368,
+        "logit_max_diff": 2.4453,
+        "top1_match_pct": 89.1,
+        "prompt_tokens": 128,
+        "evaluated_tokens": 128
+      },
+      "additional_prompts": {
+        "matched": 74,
+        "total": 128,
+        "greedy_match_pct": 57.8,
+        "prompts": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Germany is",
+            "matched": 32,
+            "total": 32
+          },
+          {
+            "prompt": "def fibonacci(n):",
+            "matched": 32,
+            "total": 32
+          },
+          {
+            "prompt": "Once upon a time, in a small village near the mountains, there lived",
+            "matched": 4,
+            "total": 32
+          },
+          {
+            "prompt": "List three benefits of regular exercise.",
+            "matched": 6,
+            "total": 32
+          }
+        ]
+      },
+      "kv_benchmarks": [
+        {
+          "batch": 1,
+          "max_cache_len": 256,
+          "prompt_len": 32,
+          "fp16": {
+            "batch": 1,
+            "max_cache_len": 256,
+            "prompt_len": 32,
+            "new_tokens": 64,
+            "kv_cache_dtype": "fp16",
+            "capture_s": 0.205,
+            "kv_cache_mb": 3.0,
+            "peak_vram_mb": 519.2,
+            "decode_tok_s": 101.0,
+            "ms_per_step": 9.903,
+            "oom": false
+          },
+          "int8": {
+            "batch": 1,
+            "max_cache_len": 256,
+            "prompt_len": 32,
+            "new_tokens": 64,
+            "kv_cache_dtype": "int8",
+            "capture_s": 0.243,
+            "kv_cache_mb": 1.55,
+            "peak_vram_mb": 525.9,
+            "decode_tok_s": 88.4,
+            "ms_per_step": 11.314,
+            "oom": false,
+            "greedy_match_32_pct": 21.9,
+            "greedy_match_32_exact": 7,
+            "greedy_match_32_total": 32,
+            "teacher_forced_top1_32_pct": 90.6,
+            "teacher_forced_step1_logit_max_diff": 0.5898,
+            "step1_logit_max_diff": 0.5898,
+            "step1_logit_mean_diff": 0.0939,
+            "kv_savings_pct": 48.3
+          }
+        },
+        {
+          "batch": 4,
+          "max_cache_len": 256,
+          "prompt_len": 32,
+          "fp16": {
+            "batch": 4,
+            "max_cache_len": 256,
+            "prompt_len": 32,
+            "new_tokens": 64,
+            "kv_cache_dtype": "fp16",
+            "capture_s": 0.214,
+            "kv_cache_mb": 12.0,
+            "peak_vram_mb": 549.0,
+            "decode_tok_s": 351.8,
+            "ms_per_step": 11.369,
+            "oom": false
+          },
+          "int8": {
+            "batch": 4,
+            "max_cache_len": 256,
+            "prompt_len": 32,
+            "new_tokens": 64,
+            "kv_cache_dtype": "int8",
+            "capture_s": 0.253,
+            "kv_cache_mb": 6.19,
+            "peak_vram_mb": 551.3,
+            "decode_tok_s": 303.0,
+            "ms_per_step": 13.2,
+            "oom": false,
+            "greedy_match_32_pct": 21.9,
+            "greedy_match_32_exact": 28,
+            "greedy_match_32_total": 128,
+            "teacher_forced_top1_32_pct": 90.6,
+            "teacher_forced_step1_logit_max_diff": 0.603,
+            "step1_logit_max_diff": 0.603,
+            "step1_logit_mean_diff": 0.09612,
+            "kv_savings_pct": 48.4
+          }
+        },
+        {
+          "batch": 1,
+          "max_cache_len": 2048,
+          "prompt_len": 512,
+          "fp16": {
+            "batch": 1,
+            "max_cache_len": 2048,
+            "prompt_len": 512,
+            "new_tokens": 64,
+            "kv_cache_dtype": "fp16",
+            "capture_s": 0.205,
+            "kv_cache_mb": 24.0,
+            "peak_vram_mb": 585.1,
+            "decode_tok_s": 66.0,
+            "ms_per_step": 15.152,
+            "oom": false
+          },
+          "int8": {
+            "batch": 1,
+            "max_cache_len": 2048,
+            "prompt_len": 512,
+            "new_tokens": 64,
+            "kv_cache_dtype": "int8",
+            "capture_s": 0.243,
+            "kv_cache_mb": 12.38,
+            "peak_vram_mb": 581.6,
+            "decode_tok_s": 59.7,
+            "ms_per_step": 16.742,
+            "oom": false,
+            "greedy_match_32_pct": 6.2,
+            "greedy_match_32_exact": 2,
+            "greedy_match_32_total": 32,
+            "teacher_forced_top1_32_pct": 87.5,
+            "teacher_forced_step1_logit_max_diff": 1.7822,
+            "step1_logit_max_diff": 13.2441,
+            "step1_logit_mean_diff": 1.80327,
+            "kv_savings_pct": 48.4
+          }
+        },
+        {
+          "batch": 4,
+          "max_cache_len": 2048,
+          "prompt_len": 512,
+          "fp16": {
+            "batch": 4,
+            "max_cache_len": 2048,
+            "prompt_len": 512,
+            "new_tokens": 64,
+            "kv_cache_dtype": "fp16",
+            "capture_s": 0.217,
+            "kv_cache_mb": 96.0,
+            "peak_vram_mb": 727.9,
+            "decode_tok_s": 239.8,
+            "ms_per_step": 16.68,
+            "oom": false
+          },
+          "int8": {
+            "batch": 4,
+            "max_cache_len": 2048,
+            "prompt_len": 512,
+            "new_tokens": 64,
+            "kv_cache_dtype": "int8",
+            "capture_s": 0.255,
+            "kv_cache_mb": 49.5,
+            "peak_vram_mb": 689.5,
+            "decode_tok_s": 198.3,
+            "ms_per_step": 20.167,
+            "oom": false,
+            "greedy_match_32_pct": 6.2,
+            "greedy_match_32_exact": 8,
+            "greedy_match_32_total": 128,
+            "teacher_forced_top1_32_pct": 90.6,
+            "teacher_forced_step1_logit_max_diff": 1.7808,
+            "step1_logit_max_diff": 13.3965,
+            "step1_logit_mean_diff": 1.80356,
+            "kv_savings_pct": 48.4
+          }
+        },
+        {
+          "batch": 8,
+          "max_cache_len": 2048,
+          "prompt_len": 512,
+          "fp16": {
+            "batch": 8,
+            "max_cache_len": 2048,
+            "prompt_len": 512,
+            "new_tokens": 64,
+            "kv_cache_dtype": "fp16",
+            "capture_s": 0.21,
+            "kv_cache_mb": 192.0,
+            "peak_vram_mb": 910.3,
+            "decode_tok_s": 476.4,
+            "ms_per_step": 16.793,
+            "oom": false
+          },
+          "int8": {
+            "batch": 8,
+            "max_cache_len": 2048,
+            "prompt_len": 512,
+            "new_tokens": 64,
+            "kv_cache_dtype": "int8",
+            "capture_s": 0.251,
+            "kv_cache_mb": 99.0,
+            "peak_vram_mb": 825.5,
+            "decode_tok_s": 354.9,
+            "ms_per_step": 22.544,
+            "oom": false,
+            "greedy_match_32_pct": 6.2,
+            "greedy_match_32_exact": 16,
+            "greedy_match_32_total": 256,
+            "teacher_forced_top1_32_pct": 90.6,
+            "teacher_forced_step1_logit_max_diff": 1.7715,
+            "step1_logit_max_diff": 13.334,
+            "step1_logit_mean_diff": 1.80109,
+            "kv_savings_pct": 48.4
+          }
+        },
+        {
+          "batch": 4,
+          "max_cache_len": 4096,
+          "prompt_len": 512,
+          "fp16": {
+            "batch": 4,
+            "max_cache_len": 4096,
+            "prompt_len": 512,
+            "new_tokens": 64,
+            "kv_cache_dtype": "fp16",
+            "capture_s": 0.217,
+            "kv_cache_mb": 192.0,
+            "peak_vram_mb": 856.8,
+            "decode_tok_s": 176.0,
+            "ms_per_step": 22.723,
+            "oom": false
+          },
+          "int8": {
+            "batch": 4,
+            "max_cache_len": 4096,
+            "prompt_len": 512,
+            "new_tokens": 64,
+            "kv_cache_dtype": "int8",
+            "capture_s": 0.254,
+            "kv_cache_mb": 99.0,
+            "peak_vram_mb": 771.5,
+            "decode_tok_s": 142.5,
+            "ms_per_step": 28.079,
+            "oom": false,
+            "greedy_match_32_pct": 6.2,
+            "greedy_match_32_exact": 8,
+            "greedy_match_32_total": 128,
+            "teacher_forced_top1_32_pct": 90.6,
+            "teacher_forced_step1_logit_max_diff": 1.7808,
+            "step1_logit_max_diff": 13.3965,
+            "step1_logit_mean_diff": 1.80356,
+            "kv_savings_pct": 48.4
+          }
+        }
+      ]
+    }
+  }
+}

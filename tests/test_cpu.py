@@ -239,3 +239,118 @@ def test_checkpoint_round_trip(tmp_path, monkeypatch, group_size, storage):
         torch.testing.assert_close(before[name], after[name], rtol=0, atol=0)
     with torch.no_grad():
         torch.testing.assert_close(loaded(ids), model(ids), rtol=0, atol=0)
+
+
+# ---------------------------------------------------------------------------
+# v0.6.0: Int8StaticCache & sampling / streaming helpers (CPU)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_int8_static_cache_round_trip_and_memory(head_dim, dtype):
+    cache = w4.Int8StaticCache(num_hidden_layers=2, max_cache_len=16)
+    assert cache.get_seq_length() == 0
+    assert cache.get_max_length() == 16
+    assert cache.get_mask_sizes(query_length=4, layer_idx=0) == (16, 0)
+
+    B, H = 2, 4
+    k_prefill = torch.randn(B, H, 5, head_dim, dtype=dtype)
+    v_prefill = torch.randn(B, H, 5, head_dim, dtype=dtype)
+    # Include an all-zero token vector to ensure no NaN/Inf on zero rows.
+    k_prefill[0, 0, 2, :] = 0
+    v_prefill[1, 3, 4, :] = 0
+
+    pos_prefill = torch.arange(5, dtype=torch.long)
+    k_out, v_out = cache.update(
+        k_prefill, v_prefill, layer_idx=0, cache_kwargs={"cache_position": pos_prefill}
+    )
+    assert k_out.shape == (B, H, 16, head_dim)
+    assert v_out.shape == (B, H, 16, head_dim)
+    assert k_out.dtype == dtype and v_out.dtype == dtype
+    assert torch.isfinite(k_out).all() and torch.isfinite(v_out).all()
+    assert int(cache.get_seq_length(0)) == 5
+
+    # Check quantization accuracy on populated positions and zeros on untouched slots.
+    k_err = (k_out[:, :, :5, :].float() - k_prefill.float()).abs().max().item()
+    v_err = (v_out[:, :, :5, :].float() - v_prefill.float()).abs().max().item()
+    assert k_err < 0.05
+    assert v_err < 0.05
+    assert k_out[0, 0, 2, :].abs().max().item() == 0.0
+    assert k_out[:, :, 5:, :].abs().max().item() == 0.0
+
+    # Single-token sequential update without explicit cache_position.
+    k_step = torch.randn(B, H, 1, head_dim, dtype=dtype)
+    v_step = torch.randn(B, H, 1, head_dim, dtype=dtype)
+    k_out2, v_out2 = cache.update(k_step, v_step, layer_idx=0)
+    assert int(cache.get_seq_length(0)) == 6
+    assert (k_out2[:, :, 5:6, :].float() - k_step.float()).abs().max().item() < 0.05
+
+    # Also initialize layer 1 so memory accounting covers both layers.
+    cache.update(k_prefill, v_prefill, layer_idx=1, cache_kwargs={"cache_position": pos_prefill})
+    int8_bytes = cache.memory_bytes()
+    fp16_bytes = cache.fp16_equivalent_bytes()
+    assert int8_bytes > 0 and fp16_bytes > 0
+    # head_dim=64 -> 66/128 = 51.6% of fp16 (~48.4% savings); head_dim=128 -> 130/256 = 50.8% (~49.2% savings)
+    assert int8_bytes < fp16_bytes * 0.55
+
+    # Reset clears stored tensors and sequence length without reallocating.
+    ptr_before = cache.layers[0].keys_int8.data_ptr()
+    cache.reset()
+    assert cache.layers[0].keys_int8.data_ptr() == ptr_before
+    assert int(cache.get_seq_length(0)) == 0
+    assert cache.layers[0].keys_int8.abs().sum().item() == 0
+
+
+def test_sample_next_token_greedy_topk_topp():
+    logits = torch.tensor(
+        [
+            [0.1, 2.5, 1.0, -3.0, 0.5],
+            [4.0, 0.2, 3.8, -1.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    # Greedy (do_sample=False or temperature=0.0)
+    g1 = w4.sample_next_token(logits, do_sample=False)
+    g2 = w4.sample_next_token(logits.unsqueeze(1), do_sample=True, temperature=0.0)
+    assert g1.shape == (2, 1)
+    torch.testing.assert_close(g1, torch.tensor([[1], [0]]))
+    torch.testing.assert_close(g2, g1)
+
+    # Top-k = 1 is deterministic and equals greedy
+    gen = torch.Generator().manual_seed(42)
+    tk1 = w4.sample_next_token(logits, do_sample=True, temperature=1.0, top_k=1, generator=gen)
+    torch.testing.assert_close(tk1, g1)
+
+    # Top-k = 2 only ever samples from top-2 indices per row
+    allowed = [{1, 2}, {0, 2}]
+    gen = torch.Generator().manual_seed(7)
+    for _ in range(30):
+        tok = w4.sample_next_token(logits, do_sample=True, temperature=1.2, top_k=2, generator=gen)
+        assert int(tok[0, 0]) in allowed[0]
+        assert int(tok[1, 0]) in allowed[1]
+
+    # Top-p = 0.01 keeps at least the top-1 token
+    tp_tiny = w4.sample_next_token(logits, do_sample=True, temperature=1.0, top_p=0.01, generator=gen)
+    torch.testing.assert_close(tp_tiny, g1)
+
+    # Top-p with peaked distribution restricts to top-2 tokens
+    peaked = torch.tensor([[10.0, 9.5, -5.0, -5.0, -5.0]])
+    for _ in range(25):
+        tok = w4.sample_next_token(peaked, do_sample=True, temperature=1.0, top_p=0.9, generator=gen)
+        assert int(tok[0, 0]) in {0, 1}
+
+    # Validation errors
+    with pytest.raises(ValueError):
+        w4.sample_next_token(logits, do_sample=True, temperature=-0.1)
+    with pytest.raises(ValueError):
+        w4.sample_next_token(logits, do_sample=True, top_k=-1)
+    with pytest.raises(ValueError):
+        w4.sample_next_token(logits, do_sample=True, top_p=0.0)
+    with pytest.raises(ValueError):
+        w4.sample_next_token(logits, do_sample=True, top_p=1.5)
+
+
+def test_normalize_eos_token_ids():
+    assert w4._normalize_eos_token_ids(None) == ()
+    assert w4._normalize_eos_token_ids(2) == (2,)
+    assert w4._normalize_eos_token_ids([2, 151645]) == (2, 151645)
+    assert w4._normalize_eos_token_ids(torch.tensor([2, 3])) == (2, 3)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "w4a16-triton"
-version = "0.5.0"
+version = "0.6.0"
 description = "Fused W4A16 (INT4 weight, FP16/BF16 activation) Triton decode kernels with AWQ scaling, a torch.compile-friendly drop-in nn.Linear, and checkpoint save/load"
 readme = "README.md"
 license = "MIT"

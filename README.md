@@ -12,6 +12,42 @@ v0.5.0 adds `CUDAGraphDecoder` (drop-in `transformers.StaticCache` + `torch.cuda
 - **Qwen2.5-0.5B-Instruct:** `w4a16-triton` AWQ g=128 + `CUDAGraphDecoder` reaches **93.3 / 320.3 / 599.1 tok/s** end-to-end (**102.3 / 353.7 / 700.0 tok/s** pure decode) — 1.94x faster than v0.4.0 compiled at B=1, 1.29x faster than dense `fp16` at B=1, and fastest overall end-to-end at B=4 and B=8 with 100% greedy token match.
 - **Verification:** `check_fused.py` passed 64/64 correctness cases and all 4 `torch.library.opcheck` checks, `test_checkpoint.py` passed on Qwen2.5-0.5B, and `torch._dynamo.explain` confirmed 0 graph breaks.
 
+## v0.6.0: Streaming / Sampling CUDAGraphDecoder, logits_to_keep=1 Prefill & Int8StaticCache
+
+0.6.0 extends CUDAGraphDecoder with a production streaming/sampling API, cuts long-prompt prefill peak VRAM via logits_to_keep=1, and adds a CUDA-Graph-compatible Int8StaticCache (kv_cache_dtype=int8) that halves KV-cache memory at long context.
+
+`python
+import torch
+from w4a16_triton import CUDAGraphDecoder
+
+with CUDAGraphDecoder(model, batch_size=1, max_cache_len=2048, kv_cache_dtype=int8) as dec:
+    for token_id in dec.stream_generate(
+        input_ids,
+        max_new_tokens=64,
+        do_sample=True,
+        temperature=0.7,
+        top_p=0.9,
+        top_k=50,
+        eos_token_id=tokenizer.eos_token_id,
+    ):
+        print(tokenizer.decode([token_id]), end=", flush=True)
+`
+
+### Verified RTX 4060 Results (Qwen/Qwen2.5-0.5B-Instruct, w4a16 g=128, ench_v060_kv_stream.json)
+
+- **Streaming & sampling regression**: 1_greedy_exact, 1_stream_exact, 1_sampling_reproducible, 1_sampling_diverse, 1/4 eos_token_id early-stop, int8_stream_exact, and int8_sampling_passed all passed.
+- **Prefill logits_to_keep=1**: reduced B=4, L=2048, P=512 peak VRAM from 1,819.6 MB to **727.9 MB** (p16) / **689.5 MB** (int8), unlocking B=8, L=2048 and B=4, L=4096 within ~2.4 GB free VRAM.
+- **Int8StaticCache (dequant max_diff = 0.0)**: cuts KV-cache buffers by **48.4%** (192.0 -> 99.0 MB at B=8, L=2048 and B=4, L=4096), with 128-token PPL 28.99 -> 30.23 (+1.24) and teacher-forced top-1 match 87.5%-90.6% (trading ~10-25% decode throughput for lower VRAM on memory-bound long-context batches):
+
+| Config (B, max_cache_len, prompt_len) | p16 KV (MB) | int8 KV (MB) | p16 Peak (MB) | int8 Peak (MB) | p16 Decode (tok/s) | int8 Decode (tok/s) | Teacher-Forced Top-1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| B=1, L=256, P=32 | 3.0 | 1.55 (-48.3%) | 519.2 | 525.9 | 101.0 | 88.4 | 90.6% |
+| B=4, L=256, P=32 | 12.0 | 6.19 (-48.4%) | 549.0 | 551.3 | 351.8 | 303.0 | 90.6% |
+| B=1, L=2048, P=512 | 24.0 | 12.38 (-48.4%) | 585.1 | 581.6 | 66.0 | 59.7 | 87.5% |
+| B=4, L=2048, P=512 | 96.0 | 49.50 (-48.4%) | 727.9 | 689.5 | 239.8 | 198.3 | 90.6% |
+| B=8, L=2048, P=512 | 192.0 | 99.00 (-48.4%) | 910.3 | 825.5 | 476.4 | 354.9 | 90.6% |
+| B=4, L=4096, P=512 | 192.0 | 99.00 (-48.4%) | 856.8 | 771.5 | 176.0 | 142.5 | 90.6% |
+
 ## v0.5.0: StaticCache + CUDA Graph decode and fused Triton prefill dequant
 
 Data: `bench_v050_cudagraph.json`, script: `bench_cudagraph.py`. RTX 4060 8 GB (~2.4 GB free VRAM), PyTorch 2.9.1+cu128, Triton 3.5.1, transformers 5.27.1, bitsandbytes 0.51.0, TorchAO 0.15.0. One isolated process per variant, prompt length 64, 32 greedy generated tokens, median of 3 runs after 2 warmups.
