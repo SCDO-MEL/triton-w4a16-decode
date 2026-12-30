@@ -26,6 +26,7 @@ Model integration:
   quantize_model_w4a16_awq      calibrate, then replace linears with AWQ W4A16Linear
   save_w4a16_checkpoint         save packed weights + manifest (calibrate once)
   load_w4a16_checkpoint         rebuild W4A16Linear modules and load packed weights
+  CUDAGraphDecoder              StaticCache + CUDA Graph single-token decode runner
 """
 from __future__ import annotations
 
@@ -63,12 +64,75 @@ def unpack_int4(qweight: torch.Tensor) -> torch.Tensor:
     return q.reshape(K8 * 8, N).contiguous()
 
 
+if _HAS_TRITON:
+    @triton.jit
+    def _dequant_int4_kernel(
+        qw_ptr, s_ptr, z_ptr, out_ptr,
+        K8, N,
+        stride_qwk, stride_qwn,
+        stride_sk, stride_sn,
+        stride_zk, stride_zn,
+        stride_ok, stride_on,
+        GROUP: tl.constexpr,
+        BLOCK_K8: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_k8 = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_k8 = pid_k8 * BLOCK_K8 + tl.arange(0, BLOCK_K8)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = (offs_k8[:, None] < K8) & (offs_n[None, :] < N)
+
+        packed = tl.load(
+            qw_ptr + offs_k8[:, None] * stride_qwk + offs_n[None, :] * stride_qwn,
+            mask=mask, other=0,
+        )
+        g_idx = (offs_k8 * 8) // GROUP
+        s = tl.load(
+            s_ptr + g_idx[:, None] * stride_sk + offs_n[None, :] * stride_sn,
+            mask=mask, other=0.0,
+        )
+        z = tl.load(
+            z_ptr + g_idx[:, None] * stride_zk + offs_n[None, :] * stride_zn,
+            mask=mask, other=0.0,
+        )
+        for i in tl.static_range(8):
+            q = ((packed >> (4 * i)) & 0xF).to(s.dtype)
+            w = (q - z) * s
+            k_row = offs_k8 * 8 + i
+            tl.store(
+                out_ptr + k_row[:, None] * stride_ok + offs_n[None, :] * stride_on,
+                w, mask=mask,
+            )
+
+
 def fast_dequant(qweight, scales, zeros, group_size: int = GROUP_SIZE, dtype=torch.float16):
-    """Materialize dense weights [K, N] with int32 nibble shifts (no int64 upcast)."""
+    """Materialize dense weights [K, N]. Uses a single-pass Triton kernel in eager CUDA mode."""
     K8, N = qweight.shape
+    K = K8 * 8
+    if (
+        _HAS_TRITON
+        and qweight.is_cuda
+        and dtype in (torch.float16, torch.bfloat16)
+        and scales.dtype == dtype
+        and zeros.dtype == dtype
+        and (group_size % 8 == 0)
+        and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
+    ):
+        out = torch.empty((K, N), device=qweight.device, dtype=dtype)
+        BK8, BN = 16, 64
+        grid = (triton.cdiv(K8, BK8), triton.cdiv(N, BN))
+        _dequant_int4_kernel[grid](
+            qweight, scales, zeros, out, K8, N,
+            qweight.stride(0), qweight.stride(1),
+            scales.stride(0), scales.stride(1),
+            zeros.stride(0), zeros.stride(1),
+            out.stride(0), out.stride(1),
+            GROUP=group_size, BLOCK_K8=BK8, BLOCK_N=BN, num_warps=4, num_stages=2,
+        )
+        return out
     shifts = torch.arange(0, 32, 4, device=qweight.device, dtype=torch.int32).view(1, 8, 1)
     q = (qweight.unsqueeze(1) >> shifts) & 0xF
-    K = K8 * 8
     q = q.reshape(K // group_size, group_size, N).to(dtype)
     w = (q - zeros[:, None, :]) * scales[:, None, :]
     return w.reshape(K, N)
@@ -1292,3 +1356,168 @@ def build_model_skeleton(model_name_or_config, dtype=torch.float16):
         except TypeError:
             model = AutoModelForCausalLM.from_config(cfg, torch_dtype=dtype)
     return model
+
+# ---------------------------------------------------------------------------
+# StaticCache + CUDA Graph single-token decode runner
+# ---------------------------------------------------------------------------
+import time as _time
+
+
+class CUDAGraphDecoder:
+    """Drop-in StaticCache + CUDA Graph single-token decode runner for CausalLMs.
+
+    Captures the 1-token autoregressive decode step (input_ids: [B, 1],
+    cache_position: [1], pre-allocated transformers.StaticCache) into a
+    torch.cuda.CUDAGraph so subsequent decode steps replay directly on GPU
+    with near-zero Python/custom-op dispatch overhead and sub-second startup
+    (avoiding torch.compile cold-start time).
+
+    Works with eager W4A16Linear models as well as dense fp16/bf16 and other
+    CUDA-graph-compatible Hugging Face CausalLMs.
+
+    Note:
+        Triton kernels cannot be captured into a CUDA graph when PyTorch's
+        cudaMallocAsync allocator is active. Set
+        PYTORCH_ALLOC_CONF=backend:native (and
+        PYTORCH_CUDA_ALLOC_CONF=backend:native) before importing torch.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        batch_size: int = 1,
+        max_cache_len: int = 256,
+        warmup_steps: int = 3,
+        device: str | torch.device | None = None,
+    ):
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDAGraphDecoder requires a CUDA device")
+        has_w4a16 = any(isinstance(m, W4A16Linear) for m in model.modules())
+        if has_w4a16 and torch.cuda.get_allocator_backend() == "cudaMallocAsync":
+            raise RuntimeError(
+                "Triton kernels cannot be captured into a CUDA graph when PyTorch's "
+                "cudaMallocAsync allocator is active. Set PYTORCH_ALLOC_CONF=backend:native "
+                "and PYTORCH_CUDA_ALLOC_CONF=backend:native before importing torch."
+            )
+        from transformers import StaticCache
+
+        self.model = model
+        self.batch_size = int(batch_size)
+        self.max_cache_len = int(max_cache_len)
+        if device is None:
+            try:
+                device = next(model.parameters()).device
+            except StopIteration:
+                device = torch.device("cuda")
+        self.device = torch.device(device)
+        self._pos = 0
+        self._closed = False
+
+        t0 = _time.perf_counter()
+        with torch.inference_mode():
+            self.cache = StaticCache(config=model.config, max_cache_len=self.max_cache_len)
+            self._static_input_ids = torch.zeros((self.batch_size, 1), dtype=torch.long, device=self.device)
+            self._static_cache_position = torch.zeros((1,), dtype=torch.long, device=self.device)
+
+            # Initialize StaticCache layer tensors on the default stream at the exact batch size.
+            model(
+                input_ids=self._static_input_ids,
+                past_key_values=self.cache,
+                cache_position=self._static_cache_position,
+                use_cache=True,
+            )
+
+            # Warm up kernels/workspaces on a side stream before graph capture.
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(stream):
+                for _ in range(max(1, int(warmup_steps))):
+                    model(
+                        input_ids=self._static_input_ids,
+                        past_key_values=self.cache,
+                        cache_position=self._static_cache_position,
+                        use_cache=True,
+                    )
+            torch.cuda.current_stream(self.device).wait_stream(stream)
+
+            self._graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._graph):
+                self._static_logits = model(
+                    input_ids=self._static_input_ids,
+                    past_key_values=self.cache,
+                    cache_position=self._static_cache_position,
+                    use_cache=True,
+                ).logits
+        torch.cuda.synchronize(self.device)
+        self.capture_s = _time.perf_counter() - t0
+
+    def _check_open(self):
+        if self._closed:
+            raise RuntimeError("CUDAGraphDecoder has been closed")
+
+    @torch.inference_mode()
+    def prefill(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Prefill input_ids [B, prompt_len] into StaticCache and return last-token logits [B, 1, V]."""
+        self._check_open()
+        if input_ids.dim() != 2 or input_ids.shape[0] != self.batch_size:
+            raise ValueError(
+                f"expected input_ids of shape [{self.batch_size}, seq_len], got {tuple(input_ids.shape)}"
+            )
+        seq_len = input_ids.shape[1]
+        if seq_len >= self.max_cache_len:
+            raise ValueError(f"prompt length {seq_len} must be < max_cache_len {self.max_cache_len}")
+        if input_ids.device != self.device:
+            input_ids = input_ids.to(self.device)
+        self.cache.reset()
+        prefill_pos = torch.arange(seq_len, device=self.device, dtype=torch.long)
+        out = self.model(
+            input_ids=input_ids,
+            past_key_values=self.cache,
+            cache_position=prefill_pos,
+            use_cache=True,
+        )
+        self._pos = seq_len
+        return out.logits[:, -1:, :]
+
+    @torch.inference_mode()
+    def decode_one(self, token_ids: torch.Tensor, position: int | None = None) -> torch.Tensor:
+        """Replay the captured graph for one decode token [B, 1] and return static logits [B, 1, V]."""
+        self._check_open()
+        pos = self._pos if position is None else int(position)
+        if pos >= self.max_cache_len:
+            raise ValueError(f"decode position {pos} exceeds max_cache_len {self.max_cache_len}")
+        self._static_input_ids.copy_(token_ids)
+        self._static_cache_position.fill_(pos)
+        self._graph.replay()
+        self._pos = pos + 1
+        return self._static_logits
+
+    @torch.inference_mode()
+    def generate_greedy(self, input_ids: torch.Tensor, max_new_tokens: int) -> torch.Tensor:
+        """Prefill input_ids [B, prompt_len] and greedily decode max_new_tokens tokens [B, max_new_tokens]."""
+        if max_new_tokens <= 0:
+            raise ValueError(f"max_new_tokens must be positive, got {max_new_tokens}")
+        logits = self.prefill(input_ids)
+        nxt = logits[:, -1:].argmax(-1)
+        tokens = [nxt.clone()]
+        for _ in range(max_new_tokens - 1):
+            logits = self.decode_one(nxt)
+            nxt = logits[:, -1:].argmax(-1)
+            tokens.append(nxt.clone())
+        return torch.cat(tokens, dim=1)
+
+    def close(self):
+        """Release the captured CUDA graph and static cache buffers."""
+        if self._closed:
+            return
+        self._closed = True
+        for attr in ("_graph", "_static_logits", "_static_input_ids", "_static_cache_position", "cache"):
+            if hasattr(self, attr):
+                delattr(self, attr)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False

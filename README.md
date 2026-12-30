@@ -2,7 +2,59 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
-## Summary of the current release: v0.4.0
+## Summary of the current release: v0.5.0
+
+v0.5.0 adds `CUDAGraphDecoder` (drop-in `transformers.StaticCache` + `torch.cuda.CUDAGraph` single-token decode runner) and a single-pass fused Triton `fast_dequant` kernel for eager prefill (~6x-10x faster dequant, bit-exact `max_diff = 0.0`). Both work directly on eager `W4A16Linear` models with ~0.24-0.26 s capture time and zero `torch.compile` startup wait.
+
+- **Qwen2.5-1.5B-Instruct (RTX 4060, ~2.4 GB free VRAM):** `w4a16-triton` AWQ g=128 + `CUDAGraphDecoder` reaches **53.3 / 169.2 / 304.1 tok/s** end-to-end (**57.8 / 196.0 / 387.2 tok/s** pure decode) at B=1 / B=4 / B=8 — jumping from 41.2 tok/s (v0.4.0 compiled) to match `bitsandbytes` NF4 at B=1 e2e (53.4 tok/s) and beat it on B=1 pure decode (56.3 tok/s), while beating both `bitsandbytes` NF4 and `TorchAO` int4 at B=4/8 e2e and B=8 pure decode with the lowest peak VRAM (1481.8 MB vs 1524.6 / 1651.0 MB) and 100% greedy token match.
+- **Qwen2.5-0.5B-Instruct:** `w4a16-triton` AWQ g=128 + `CUDAGraphDecoder` reaches **93.3 / 320.3 / 599.1 tok/s** end-to-end (**102.3 / 353.7 / 700.0 tok/s** pure decode) — 1.94x faster than v0.4.0 compiled at B=1, 1.29x faster than dense `fp16` at B=1, and fastest overall end-to-end at B=4 and B=8 with 100% greedy token match.
+- **Verification:** `check_fused.py` passed 64/64 correctness cases and all 4 `torch.library.opcheck` checks, `test_checkpoint.py` passed on Qwen2.5-0.5B, and `torch._dynamo.explain` confirmed 0 graph breaks.
+
+## v0.5.0: StaticCache + CUDA Graph decode and fused Triton prefill dequant
+
+Data: `bench_v050_cudagraph.json`, script: `bench_cudagraph.py`. RTX 4060 8 GB (~2.4 GB free VRAM), PyTorch 2.9.1+cu128, Triton 3.5.1, transformers 5.27.1, bitsandbytes 0.51.0, TorchAO 0.15.0. One isolated process per variant, prompt length 64, 32 greedy generated tokens, median of 3 runs after 2 warmups.
+
+**Usage:**
+
+```python
+# Set before importing torch (Triton 3.5.1 cannot capture cudaMallocAsync pointers):
+#   PYTORCH_ALLOC_CONF=backend:native PYTORCH_CUDA_ALLOC_CONF=backend:native
+import w4a16_triton as W
+
+with W.CUDAGraphDecoder(model, batch_size=1, max_cache_len=256) as dec:
+    generated = dec.generate_greedy(prompt_ids, max_new_tokens=32)
+```
+
+### v0.5.0: Qwen2.5-1.5B-Instruct (same `CUDAGraphDecoder`, zero `torch.compile`)
+
+Dense `fp16` (2944.4 MB) does not fit in the ~2.4 GB free VRAM. End-to-end (`e2e`) includes the 64-token prefill + 31 graphed decode steps; `pure dec` measures the 31 graphed decode steps only.
+
+| variant | dtype | weight MB | peak MB (B=8) | cap (s) | B=1 e2e / dec (tok/s) | B=4 e2e / dec (tok/s) | B=8 e2e / dec (tok/s) | greedy match |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **w4a16 AWQ g=128** | float16 | **1110.2** | **1481.8** | 0.25 | **53.3 / 57.8** | **169.2** / 196.0 | **304.1 / 387.2** | 100% |
+| **w4a16 AWQ g=64** | float16 | 1149.2 | 1520.9 | 0.26 | 47.3 / 50.7 | 161.8 / 185.7 | 291.0 / 366.9 | 100% |
+| bnb NF4 | float16 | 1148.3 | 1524.6 | 0.26 | **53.4** / 56.3 | 112.7 / 122.6 | 202.6 / 232.2 | 100% |
+| TorchAO int4 g=128 | bfloat16 | 1271.0 | 1651.0 | 0.26 | 51.1 / **58.8** | 140.5 / **220.1** | 188.0 / 367.5 | 100% |
+
+### v0.5.0: Qwen2.5-0.5B-Instruct (same `CUDAGraphDecoder`, zero `torch.compile`)
+
+| variant | dtype | weight MB | peak MB (B=8) | cap (s) | B=1 e2e / dec (tok/s) | B=4 e2e / dec (tok/s) | B=8 e2e / dec (tok/s) | greedy match |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| fp16 (dense) | float16 | 942.3 | 1305.1 | 0.20 | 72.4 / 74.3 | 281.9 / 299.9 | 528.8 / 594.5 | 100% |
+| **w4a16 AWQ g=128** | float16 | **441.6** | **792.0** | 0.24 | 93.3 / 102.3 | **320.3** / 353.7 | **599.1** / 700.0 | 100% |
+| **w4a16 AWQ g=64** | float16 | 452.2 | 802.6 | 0.24 | 83.0 / 89.7 | 306.7 / 336.8 | 571.9 / 666.4 | 100% |
+| bnb NF4 | float16 | 451.8 | 805.2 | 0.23 | 99.3 / 108.1 | 250.0 / 268.6 | 413.0 / 453.3 | 100% |
+| TorchAO int4 g=128 | bfloat16 | 462.2 | 823.5 | 0.23 | **103.2 / 113.8** | 315.5 / **409.9** | 480.5 / **734.7** | 31%* |
+
+*\*TorchAO uses `bfloat16`; the 0.1875 step-1 logit difference between eager `DynamicCache` and `StaticCache` SDPA paths flipped a greedy tie-break at token 10 on this prompt. All `float16` variants matched 100% across all batch sizes.*
+
+### Honest tradeoffs in v0.5.0
+
+- **Allocator requirement:** Triton 3.5.1's driver rejects `cudaMallocAsync` virtual pointers during CUDA graph capture (`ValueError: Pointer argument (at 0) cannot be accessed from Triton`). `CUDAGraphDecoder` detects `cudaMallocAsync` on `W4A16Linear` models and raises an actionable `RuntimeError` instructing users to set `PYTORCH_ALLOC_CONF=backend:native`.
+- **Where baselines still lead:** On the tiny 0.5B model at B=1, `bnb` NF4 (99.3 / 108.1 tok/s) and `TorchAO` (103.2 / 113.8 tok/s) remain 6%-11% faster than `w4a16` AWQ g=128 (93.3 / 102.3 tok/s). On pure graphed decode (excluding prefill), `TorchAO` C++ tinygemm leads on 0.5B B=4/8 (409.9 / 734.7 tok/s) and 1.5B B=4 (220.1 vs 196.0 tok/s), while `w4a16` leads on 1.5B B=8 pure decode (387.2 vs 367.5 tok/s) and all 1.5B/0.5B B=4/8 end-to-end timings.
+- **Static batch/cache shape:** Like all CUDA Graph runners, `CUDAGraphDecoder` is captured for a fixed `batch_size` and `max_cache_len`.
+
+## Summary of v0.4.0
 
 v0.4.0 adds a grouped small-batch decode kernel and single-launch paths for small matrices. On the Llama-3-8B 32-layer projection stack at M=4 and M=8, AWQ fused latency drops from 43.73-45.81 ms to 28.05-28.25 ms. Compiled Qwen2.5-0.5B-Instruct decoding is 21.6%-30.6% faster than in v0.3.0, while eager Qwen2.5-1.5B-Instruct decoding shows no meaningful improvement.
 
