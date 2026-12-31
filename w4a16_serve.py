@@ -28,6 +28,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from concurrent.futures import ThreadPoolExecutor
+import hmac
 import inspect
 import json
 import queue
@@ -95,7 +97,7 @@ def normalize_tool_choice(tool_choice, tools: list[dict]):
 
 
 def normalize_response_format(response_format) -> str:
-    """Return 'text' or 'json_object' for an OpenAI-style response_format."""
+    """Return 'text', 'json_object', or 'json_schema' for an OpenAI-style response_format."""
     if response_format is None:
         return "text"
     if isinstance(response_format, str):
@@ -104,9 +106,141 @@ def normalize_response_format(response_format) -> str:
         typ = response_format.get("type", "text")
     else:
         raise ValueError("'response_format' must be an object like {'type': 'json_object'}")
-    if typ not in ("text", "json_object"):
-        raise ValueError(f"'response_format.type' must be 'text' or 'json_object', got {typ!r}")
+    if typ not in ("text", "json_object", "json_schema"):
+        raise ValueError(
+            f"'response_format.type' must be 'text', 'json_object', or 'json_schema', got {typ!r}"
+        )
+    if typ == "json_schema":
+        if not isinstance(response_format, dict) or not isinstance(response_format.get("json_schema"), dict):
+            raise ValueError("'response_format.json_schema' must be an object with 'name' and 'schema'")
+        js = response_format["json_schema"]
+        if not isinstance(js.get("schema"), dict):
+            raise ValueError("'response_format.json_schema.schema' must be a JSON Schema object")
     return typ
+
+
+def extract_response_format_schema(response_format) -> dict | None:
+    """Extract normalized {'name', 'schema', 'strict'} when response_format is json_schema."""
+    if not isinstance(response_format, dict) or response_format.get("type") != "json_schema":
+        return None
+    js = response_format.get("json_schema")
+    if not isinstance(js, dict) or not isinstance(js.get("schema"), dict):
+        raise ValueError("'response_format.json_schema.schema' must be a JSON Schema object")
+    name = str(js.get("name") or "response")
+    strict = bool(js.get("strict", False))
+    return {"name": name, "schema": js["schema"], "strict": strict}
+
+
+def _json_type_matches(value, expected_type: str) -> bool:
+    if expected_type == "object":
+        return isinstance(value, dict)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "null":
+        return value is None
+    return True
+
+
+def validate_json_schema(data, schema: dict, path: str = "$") -> list[str]:
+    """Pure-Python JSON Schema validator supporting common OpenAI Structured Output keywords.
+
+    Returns a list of error strings (empty list means valid).
+    """
+    if not isinstance(schema, dict):
+        return []
+    errors: list[str] = []
+
+    if "const" in schema and data != schema["const"]:
+        errors.append(f"{path}: expected constant {schema['const']!r}, got {data!r}")
+        return errors
+
+    if "enum" in schema:
+        if data not in schema["enum"]:
+            errors.append(f"{path}: value {data!r} not in enum {schema['enum']!r}")
+            return errors
+
+    if "type" in schema:
+        expected = schema["type"]
+        allowed = [expected] if isinstance(expected, str) else list(expected)
+        if not any(_json_type_matches(data, t) for t in allowed):
+            errors.append(f"{path}: expected type {expected!r}, got {type(data).__name__}")
+            return errors
+
+    if isinstance(data, dict):
+        req_keys = schema.get("required") or []
+        for k in req_keys:
+            if k not in data:
+                errors.append(f"{path}: missing required key {k!r}")
+        props = schema.get("properties") or {}
+        for k, sub_schema in props.items():
+            if k in data and isinstance(sub_schema, dict):
+                errors.extend(validate_json_schema(data[k], sub_schema, f"{path}.{k}"))
+        add_props = schema.get("additionalProperties", True)
+        if add_props is False:
+            for k in data:
+                if k not in props:
+                    errors.append(f"{path}: unexpected additional property {k!r}")
+        elif isinstance(add_props, dict):
+            for k, v in data.items():
+                if k not in props:
+                    errors.extend(validate_json_schema(v, add_props, f"{path}.{k}"))
+    elif isinstance(data, list):
+        if "minItems" in schema and len(data) < int(schema["minItems"]):
+            errors.append(f"{path}: array length {len(data)} < minItems {schema['minItems']}")
+        if "maxItems" in schema and len(data) > int(schema["maxItems"]):
+            errors.append(f"{path}: array length {len(data)} > maxItems {schema['maxItems']}")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, elem in enumerate(data):
+                errors.extend(validate_json_schema(elem, item_schema, f"{path}[{idx}]"))
+    elif isinstance(data, str):
+        if "minLength" in schema and len(data) < int(schema["minLength"]):
+            errors.append(f"{path}: string length {len(data)} < minLength {schema['minLength']}")
+        if "maxLength" in schema and len(data) > int(schema["maxLength"]):
+            errors.append(f"{path}: string length {len(data)} > maxLength {schema['maxLength']}")
+    elif isinstance(data, (int, float)) and not isinstance(data, bool):
+        if "minimum" in schema and data < schema["minimum"]:
+            errors.append(f"{path}: value {data} < minimum {schema['minimum']}")
+        if "maximum" in schema and data > schema["maximum"]:
+            errors.append(f"{path}: value {data} > maximum {schema['maximum']}")
+
+    return errors
+
+
+def _has_balanced_json_object(text: str) -> bool:
+    """Return True once text contains a complete balanced top-level JSON object."""
+    start = text.find("{")
+    if start < 0:
+        return False
+    depth = 0
+    in_str = False
+    escape = False
+    for ch in text[start:]:
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return True
+    return False
 
 
 def _prepare_template_messages(messages: list[dict]) -> list[dict]:
@@ -179,6 +313,7 @@ def format_chat_prompt(
     tools: list[dict] | None = None,
     tool_choice="auto",
     response_format: str = "text",
+    json_schema: dict | None = None,
 ) -> str:
     """Format OpenAI-style chat messages using tokenizer.apply_chat_template when available.
 
@@ -189,6 +324,15 @@ def format_chat_prompt(
     use_tools = bool(tools) and tool_choice != "none"
     if response_format == "json_object":
         normalized = _inject_system_text(normalized, JSON_OBJECT_INSTRUCTION)
+    elif response_format == "json_schema" and isinstance(json_schema, dict):
+        schema_name = str(json_schema.get("name") or "response")
+        schema_json = json.dumps(json_schema.get("schema", {}), separators=(",", ":"), ensure_ascii=False)
+        instruction = (
+            f"Respond with a single valid JSON object strictly conforming to JSON Schema '{schema_name}' "
+            f"and nothing else. Do not include explanations or markdown code fences.\n"
+            f"Schema: {schema_json}"
+        )
+        normalized = _inject_system_text(normalized, instruction)
     if isinstance(tool_choice, str) and tool_choice not in ("auto", "none", "required") and use_tools:
         normalized = _inject_system_text(normalized, f"You must call the function {tool_choice}.")
     elif tool_choice == "required" and use_tools:
@@ -536,10 +680,22 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
             raise ValueError("'top_logprobs' requires 'logprobs' to be true")
         top_logprobs = int(raw_top_lp)
 
+    raw_n = payload.get("n", 1)
+    if raw_n is None:
+        n = 1
+    elif isinstance(raw_n, bool) or not isinstance(raw_n, int):
+        raise ValueError("'n' must be an integer between 1 and 8")
+    else:
+        if not (1 <= raw_n <= 8):
+            raise ValueError(f"'n' must be between 1 and 8, got {raw_n}")
+        n = int(raw_n)
+
     stop = normalize_stop_sequences(payload.get("stop"))
     tools = _normalize_tools(payload.get("tools"))
     tool_choice = normalize_tool_choice(payload.get("tool_choice"), tools)
-    response_format = normalize_response_format(payload.get("response_format"))
+    raw_rf = payload.get("response_format")
+    response_format = normalize_response_format(raw_rf)
+    json_schema = extract_response_format_schema(raw_rf)
 
     return {
         "model": model,
@@ -548,6 +704,8 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
         "tools": tools,
         "tool_choice": tool_choice,
         "response_format": response_format,
+        "json_schema": json_schema,
+        "n": n,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "top_p": top_p,
@@ -662,10 +820,10 @@ def build_completion_response(
     completion_id: str,
     created: int,
     model: str,
-    content: str,
-    finish_reason: str,
-    prompt_tokens: int,
-    completion_tokens: int,
+    content: str = "",
+    finish_reason: str = "stop",
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
     ttft_ms: float | None = None,
     total_ms: float | None = None,
     tok_per_s: float | None = None,
@@ -673,10 +831,13 @@ def build_completion_response(
     completion: bool = False,
     tool_calls: list[dict] | None = None,
     logprobs: dict | None = None,
+    choices: list[dict] | None = None,
 ) -> dict:
     """Build a standard OpenAI chat.completion (or text_completion) JSON response dict."""
-    if completion:
-        choice = {"index": 0, "text": content, "logprobs": logprobs, "finish_reason": finish_reason}
+    if choices is not None:
+        out_choices = choices
+    elif completion:
+        out_choices = [{"index": 0, "text": content, "logprobs": logprobs, "finish_reason": finish_reason}]
     else:
         message = {"role": "assistant", "content": content}
         if tool_calls:
@@ -688,12 +849,13 @@ def build_completion_response(
         }
         if logprobs is not None:
             choice["logprobs"] = logprobs
+        out_choices = [choice]
     resp = {
         "id": completion_id,
         "object": "text_completion" if completion else "chat.completion",
         "created": int(created),
         "model": model,
-        "choices": [choice],
+        "choices": out_choices,
         "usage": {
             "prompt_tokens": int(prompt_tokens),
             "completion_tokens": int(completion_tokens),
@@ -722,15 +884,16 @@ def format_sse_chunk(
     text: str | None = None,
     logprobs: dict | None = None,
     choices: list[dict] | None = None,
+    choice_index: int = 0,
 ) -> str:
     """Format one OpenAI chat.completion.chunk (or text_completion) SSE frame."""
     if choices is not None:
         out_choices = choices
     elif completion:
-        out_choices = [{"index": 0, "text": text or "", "logprobs": logprobs, "finish_reason": finish_reason}]
+        out_choices = [{"index": int(choice_index), "text": text or "", "logprobs": logprobs, "finish_reason": finish_reason}]
     else:
         choice = {
-            "index": 0,
+            "index": int(choice_index),
             "delta": delta,
             "finish_reason": finish_reason,
         }
@@ -821,6 +984,8 @@ class _BatchRequest:
     buffered: bool
     out_queue: queue.Queue
     enqueued_at: float
+    cancel_event: threading.Event
+    json_schema: dict | None = None
 
 
 class W4A16ServerEngine:
@@ -838,6 +1003,8 @@ class W4A16ServerEngine:
         max_batch_size: int = 1,
         batch_wait_ms: float = 10.0,
         dtype: str | None = None,
+        continuous_batching: bool = True,
+        request_timeout_s: float = 0.0,
     ):
         max_batch_size = int(max_batch_size)
         if max_batch_size < 1:
@@ -849,6 +1016,8 @@ class W4A16ServerEngine:
         self.prefix_cache = bool(prefix_cache)
         self.max_batch_size = max_batch_size
         self.batch_wait_ms = batch_wait_ms
+        self.continuous_batching = bool(continuous_batching)
+        self.request_timeout_s = max(0.0, float(request_timeout_s or 0.0))
         if dtype is None:
             inferred = "fp16"
             model_obj = getattr(decoder, "model", None)
@@ -884,6 +1053,8 @@ class W4A16ServerEngine:
         self._active_requests = 0
         self._prefix_cache_hits_total = 0
         self._prefix_cache_misses_total = 0
+        self._slot_refills_total = 0
+        self._cancelled_requests_total = 0
         self.loaded_from_checkpoint = False
         self.checkpoint_format: str | None = None
         self._closed = False
@@ -927,6 +1098,8 @@ class W4A16ServerEngine:
         prefill_chunk_size: int | None = 32,
         max_batch_size: int = 1,
         batch_wait_ms: float = 10.0,
+        continuous_batching: bool = True,
+        request_timeout_s: float = 0.0,
     ) -> "W4A16ServerEngine":
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -988,6 +1161,8 @@ class W4A16ServerEngine:
             max_batch_size=max_batch_size,
             batch_wait_ms=batch_wait_ms,
             dtype=dtype,
+            continuous_batching=continuous_batching,
+            request_timeout_s=request_timeout_s,
         )
 
 
@@ -1009,6 +1184,8 @@ class W4A16ServerEngine:
         max_batch_size: int = 1,
         batch_wait_ms: float = 10.0,
         revision: str | None = None,
+        continuous_batching: bool = True,
+        request_timeout_s: float = 0.0,
     ) -> "W4A16ServerEngine":
         """Load a pre-quantized W4A16 checkpoint directly onto the GPU.
 
@@ -1109,6 +1286,8 @@ class W4A16ServerEngine:
             max_batch_size=max_batch_size,
             batch_wait_ms=batch_wait_ms,
             dtype=dtype,
+            continuous_batching=continuous_batching,
+            request_timeout_s=request_timeout_s,
         )
         engine.loaded_from_checkpoint = True
         engine.checkpoint_format = ckpt_format
@@ -1145,9 +1324,17 @@ class W4A16ServerEngine:
             ],
         }
 
-    def stream_chat(self, req: dict) -> Iterator[dict]:
+    def stream_chat(
+        self,
+        req: dict,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[dict]:
         """Yield incremental text deltas and a final summary event."""
         import torch
+
+        if cancel_event is None:
+            cancel_event = threading.Event()
 
         if isinstance(req.get("prompt"), list):
             input_ids = torch.tensor([[int(t) for t in req["prompt"]]], dtype=torch.long)
@@ -1160,12 +1347,13 @@ class W4A16ServerEngine:
                 tools=req.get("tools"),
                 tool_choice=req.get("tool_choice", "auto"),
                 response_format=req.get("response_format", "text"),
+                json_schema=req.get("json_schema"),
             )
             input_ids = self.tokenizer(prompt, return_tensors="pt")["input_ids"]
         prompt_tokens = int(input_ids.shape[1])
         stop_filter = StopSequenceFilter(req.get("stop"))
         tools_active = bool(req.get("tools")) and req.get("tool_choice", "auto") != "none" and not isinstance(req.get("prompt"), (str, list))
-        json_mode = req.get("response_format", "text") == "json_object" and not isinstance(req.get("prompt"), (str, list))
+        json_mode = req.get("response_format", "text") in ("json_object", "json_schema") and not isinstance(req.get("prompt"), (str, list))
         buffered = tools_active or json_mode
         buffered_parts: list[str] = []
 
@@ -1189,17 +1377,26 @@ class W4A16ServerEngine:
                 buffered=buffered,
                 out_queue=queue.Queue(),
                 enqueued_at=time.perf_counter(),
+                cancel_event=cancel_event,
+                json_schema=req.get("json_schema"),
             )
             with self._queue_cond:
                 self._pending.append(item)
                 self._queue_cond.notify()
-            while True:
-                ev = item.out_queue.get()
-                if ev["type"] == "error":
-                    raise ev["error"]
-                yield ev
-                if ev["type"] == "done":
-                    return
+            finished_cleanly = False
+            try:
+                while True:
+                    ev = item.out_queue.get()
+                    if ev["type"] == "error":
+                        finished_cleanly = True
+                        raise ev["error"]
+                    yield ev
+                    if ev["type"] == "done":
+                        finished_cleanly = True
+                        return
+            finally:
+                if not finished_cleanly:
+                    cancel_event.set()
 
         do_sample = float(req["temperature"]) > 0.0
 
@@ -1252,6 +1449,15 @@ class W4A16ServerEngine:
                 generator=generator,
                 **sg_kwargs,
             ):
+                if cancel_event.is_set():
+                    finish_reason = "cancelled"
+                    with self._metrics_lock:
+                        self._cancelled_requests_total += 1
+                    break
+                if self.request_timeout_s > 0.0 and (time.perf_counter() - t_start) >= self.request_timeout_s:
+                    with self._metrics_lock:
+                        self._cancelled_requests_total += 1
+                    raise TimeoutError(f"Request exceeded timeout of {self.request_timeout_s}s")
                 if want_logprobs and isinstance(step_out, tuple):
                     tok_tensor, lp_info = step_out
                 else:
@@ -1292,6 +1498,9 @@ class W4A16ServerEngine:
                                 ev_d["logprob_entry"] = cur_lp_entry
                             yield ev_d
                     if stop_filter.stopped:
+                        finish_reason = "stop"
+                        break
+                    if json_mode and _has_balanced_json_object("".join(buffered_parts)):
                         finish_reason = "stop"
                         break
 
@@ -1453,6 +1662,55 @@ class W4A16ServerEngine:
             }
         )
 
+    def _pop_refill_candidate(
+        self,
+        cur_pos: int,
+        max_cache_len: int,
+    ) -> _BatchRequest | None:
+        """Pop the first queued non-seeded request that fits in the remaining batch KV cache."""
+        now = time.perf_counter()
+        with self._queue_cond:
+            checked = 0
+            n_pending = len(self._pending)
+            while checked < n_pending and self._pending:
+                cand = self._pending[0]
+                if cand.cancel_event.is_set():
+                    self._pending.popleft()
+                    with self._metrics_lock:
+                        self._cancelled_requests_total += 1
+                    self._finalize_batch_slot(
+                        cand,
+                        generated_ids=[],
+                        finish_reason="cancelled",
+                        buffered_parts=[],
+                        ttft_ms=0.0,
+                        t_start=cand.enqueued_at,
+                    )
+                    n_pending -= 1
+                    continue
+                if self.request_timeout_s > 0.0 and (now - cand.enqueued_at) >= self.request_timeout_s:
+                    self._pending.popleft()
+                    with self._metrics_lock:
+                        self._cancelled_requests_total += 1
+                    cand.out_queue.put(
+                        {
+                            "type": "error",
+                            "error": TimeoutError(f"Request exceeded timeout of {self.request_timeout_s}s"),
+                        }
+                    )
+                    n_pending -= 1
+                    continue
+                if cand.req.get("seed") is not None:
+                    break
+                prompt_len = len(cand.input_ids)
+                if prompt_len < max_cache_len and (max(cur_pos, prompt_len) + max(1, cand.max_new) <= max_cache_len):
+                    return self._pending.popleft()
+                self._pending.rotate(-1)
+                checked += 1
+            if checked > 0:
+                self._pending.rotate(checked)
+        return None
+
     def _run_batch(self, batch: list[_BatchRequest]) -> None:
         import torch
         import w4a16_triton as w4
@@ -1471,61 +1729,100 @@ class W4A16ServerEngine:
             pad_id = self.eos_token_ids[0] if self.eos_token_ids else 0
         pad_id = int(pad_id)
 
-        finished = [False] * k
-        finalized = [False] * k
-        generated_ids: list[list[int]] = [[] for _ in range(k)]
-        emitted_text = [""] * k
-        buffered_parts: list[list[str]] = [[] for _ in range(k)]
-        finish_reason = ["length"] * k
-        ttft_ms: list[float | None] = [None] * k
-        logprob_entries: list[list[dict] | None] = [
-            [] if bool(item.req.get("logprobs", False)) else None for item in batch
-        ]
+        slots: list[_BatchRequest | None] = [None] * B
+        generated_ids: list[list[int]] = [[] for _ in range(B)]
+        emitted_text: list[str] = [""] * B
+        buffered_parts: list[list[str]] = [[] for _ in range(B)]
+        finish_reason: list[str] = ["length"] * B
+        ttft_ms: list[float | None] = [None] * B
+        logprob_entries: list[list[dict] | None] = [None] * B
+        generators: list[object] = [None] * B
 
+        def _init_slot(idx: int, item: _BatchRequest) -> None:
+            slots[idx] = item
+            generated_ids[idx] = []
+            emitted_text[idx] = ""
+            buffered_parts[idx] = []
+            finish_reason[idx] = "length"
+            ttft_ms[idx] = None
+            logprob_entries[idx] = [] if bool(item.req.get("logprobs", False)) else None
+            generators[idx] = w4.make_sampling_generator(item.req.get("seed"), dev)
+
+        for i, item in enumerate(batch):
+            _init_slot(i, item)
+
+        active_tracked = k
         with self._metrics_lock:
             self._active_requests += k
             self._batches_total += 1
             self._batch_size_sum += k
 
         deterministic = k == 1 and batch[0].req.get("seed") is not None
+        can_refill = (
+            self.continuous_batching
+            and not deterministic
+            and B > 1
+            and hasattr(self.decoder, "prefill_slot")
+        )
         prev_force = getattr(w4, "_FORCE_GEMV_SPLIT_K1", False)
         try:
             with self._lock:
                 if deterministic:
                     w4._FORCE_GEMV_SPLIT_K1 = True
 
-                max_steps = max((item.max_new for item in batch), default=0)
-                if max_steps <= 0:
-                    for i, item in enumerate(batch):
+                any_initial_work = False
+                for i in range(B):
+                    item = slots[i]
+                    if item is None:
+                        continue
+                    if item.cancel_event.is_set():
+                        with self._metrics_lock:
+                            self._cancelled_requests_total += 1
                         self._finalize_batch_slot(
                             item,
-                            generated_ids=generated_ids[i],
-                            finish_reason="length",
-                            buffered_parts=buffered_parts[i],
+                            generated_ids=[],
+                            finish_reason="cancelled",
+                            buffered_parts=[],
                             ttft_ms=0.0,
                             t_start=item.enqueued_at,
                         )
-                        finalized[i] = True
+                        slots[i] = None
+                    elif item.max_new <= 0:
+                        self._finalize_batch_slot(
+                            item,
+                            generated_ids=[],
+                            finish_reason="length",
+                            buffered_parts=[],
+                            ttft_ms=0.0,
+                            t_start=item.enqueued_at,
+                        )
+                        slots[i] = None
+                    else:
+                        any_initial_work = True
+
+                if not any_initial_work:
                     return
 
-                P = max(len(item.input_ids) for item in batch)
+                init_items = [s for s in slots if s is not None]
+                for i in range(B):
+                    slots[i] = None
+                for i, item in enumerate(init_items):
+                    _init_slot(i, item)
+                k_init = len(init_items)
+
+                P = max(len(item.input_ids) for item in init_items)
                 padded = torch.full((B, P), pad_id, dtype=torch.long, device=dev)
                 pad_lens = [P] * B
-                for i, item in enumerate(batch):
+                for i, item in enumerate(init_items):
                     L = len(item.input_ids)
                     pl = P - L
                     pad_lens[i] = pl
                     padded[i, pl:] = torch.tensor(item.input_ids, dtype=torch.long, device=dev)
 
-                generators = [
-                    w4.make_sampling_generator(item.req.get("seed"), dev)
-                    for item in batch
-                ]
-
                 prefill_sig = inspect.signature(self.decoder.prefill)
                 if "pad_lens" in prefill_sig.parameters:
                     logits = self.decoder.prefill(
-                        padded, reuse_prefix=False, pad_lens=pad_lens, active_slots=k
+                        padded, reuse_prefix=False, pad_lens=pad_lens, active_slots=k_init
                     )
                 else:
                     logits = self.decoder.prefill(padded)
@@ -1538,114 +1835,180 @@ class W4A16ServerEngine:
                 max_cache_len = int(getattr(self.decoder, "max_cache_len", 10**9))
                 next_tok = torch.full((B, 1), pad_id, dtype=torch.long, device=dev)
 
-                for step in range(max_steps):
-                    if step > 0:
-                        if getattr(self.decoder, "_pos", 0) >= max_cache_len:
-                            break
-                        logits = decode_fn(next_tok)
+                def _release_slot(idx: int) -> None:
+                    slots[idx] = None
+                    next_tok[idx, 0] = pad_id
+                    if hasattr(self.decoder, "deactivate_slot"):
+                        self.decoder.deactivate_slot(idx)
 
+                def _process_slot(idx: int, slot_logits_1_1_v: torch.Tensor, now_ts: float) -> None:
+                    item = slots[idx]
+                    if item is None:
+                        return
+                    if item.cancel_event.is_set():
+                        with self._metrics_lock:
+                            self._cancelled_requests_total += 1
+                        self._finalize_batch_slot(
+                            item,
+                            generated_ids=generated_ids[idx],
+                            finish_reason="cancelled",
+                            buffered_parts=buffered_parts[idx],
+                            ttft_ms=ttft_ms[idx],
+                            t_start=item.enqueued_at,
+                            logprobs_entries=logprob_entries[idx],
+                        )
+                        _release_slot(idx)
+                        return
+                    if self.request_timeout_s > 0.0 and (now_ts - item.enqueued_at) >= self.request_timeout_s:
+                        with self._metrics_lock:
+                            self._cancelled_requests_total += 1
+                        item.out_queue.put(
+                            {
+                                "type": "error",
+                                "error": TimeoutError(f"Request exceeded timeout of {self.request_timeout_s}s"),
+                            }
+                        )
+                        _release_slot(idx)
+                        return
+
+                    req = item.req
+                    rep_pen = float(req.get("repetition_penalty", 1.0) or 1.0)
+                    pres_pen = float(req.get("presence_penalty", 0.0) or 0.0)
+                    freq_pen = float(req.get("frequency_penalty", 0.0) or 0.0)
+                    want_lp = bool(req.get("logprobs", False))
+                    top_lp = int(req.get("top_logprobs", 0) or 0)
+                    seen = (item.input_ids + generated_ids[idx]) if rep_pen != 1.0 else None
+                    gen_for_pen = generated_ids[idx] if (pres_pen != 0.0 or freq_pen != 0.0) else None
+                    sampled = w4.sample_next_token(
+                        slot_logits_1_1_v[:, -1, :],
+                        do_sample=float(req["temperature"]) > 0.0,
+                        temperature=float(req["temperature"]),
+                        top_k=int(req["top_k"]),
+                        top_p=float(req["top_p"]),
+                        generator=generators[idx],
+                        repetition_penalty=rep_pen,
+                        seen_token_ids=seen,
+                        presence_penalty=pres_pen,
+                        frequency_penalty=freq_pen,
+                        generated_token_ids=gen_for_pen,
+                        return_logprobs=want_lp,
+                        top_logprobs=top_lp,
+                    )
+                    if want_lp:
+                        tok_t, lp_info = sampled
+                    else:
+                        tok_t, lp_info = sampled, None
+                    tok_id = int(tok_t[0, 0].item())
+                    if ttft_ms[idx] is None:
+                        ttft_ms[idx] = (now_ts - item.enqueued_at) * 1000.0
+                    if tok_id in eos_set:
+                        finish_reason[idx] = "stop"
+                        self._finalize_batch_slot(
+                            item,
+                            generated_ids=generated_ids[idx],
+                            finish_reason=finish_reason[idx],
+                            buffered_parts=buffered_parts[idx],
+                            ttft_ms=ttft_ms[idx],
+                            t_start=item.enqueued_at,
+                            logprobs_entries=logprob_entries[idx],
+                        )
+                        _release_slot(idx)
+                        return
+
+                    generated_ids[idx].append(tok_id)
+                    next_tok[idx, 0] = tok_id
+                    cur_lp_entry = None
+                    if want_lp and lp_info is not None:
+                        cur_lp_entry = _build_token_logprob_entry(
+                            self.tokenizer,
+                            tok_id,
+                            lp_info["token_logprobs"][0],
+                            lp_info["top_logprobs"][0],
+                        )
+                        logprob_entries[idx].append(cur_lp_entry)
+
+                    decoded = self.tokenizer.decode(generated_ids[idx], skip_special_tokens=True)
+                    delta = decoded[len(emitted_text[idx]) :] if decoded.startswith(emitted_text[idx]) else decoded
+                    emitted_text[idx] = decoded
+                    if delta:
+                        safe_delta = item.stop_filter.push(delta)
+                        if safe_delta:
+                            if item.buffered:
+                                buffered_parts[idx].append(safe_delta)
+                            else:
+                                ev_d = {"type": "delta", "text": safe_delta}
+                                if cur_lp_entry is not None:
+                                    ev_d["logprob_entry"] = cur_lp_entry
+                                item.out_queue.put(ev_d)
+
+                    slot_done = False
+                    if item.stop_filter.stopped:
+                        finish_reason[idx] = "stop"
+                        slot_done = True
+                    elif item.json_mode and _has_balanced_json_object("".join(buffered_parts[idx])):
+                        finish_reason[idx] = "stop"
+                        slot_done = True
+                    elif len(generated_ids[idx]) >= item.max_new:
+                        finish_reason[idx] = "length"
+                        slot_done = True
+
+                    if slot_done:
+                        self._finalize_batch_slot(
+                            item,
+                            generated_ids=generated_ids[idx],
+                            finish_reason=finish_reason[idx],
+                            buffered_parts=buffered_parts[idx],
+                            ttft_ms=ttft_ms[idx],
+                            t_start=item.enqueued_at,
+                            logprobs_entries=logprob_entries[idx],
+                        )
+                        _release_slot(idx)
+
+                def _try_refill_empty_slots() -> None:
+                    nonlocal active_tracked
+                    if not can_refill:
+                        return
+                    for idx in range(B):
+                        if slots[idx] is not None:
+                            continue
+                        cur_pos = int(getattr(self.decoder, "_pos", 0))
+                        if cur_pos >= max_cache_len - 1:
+                            break
+                        cand = self._pop_refill_candidate(cur_pos, max_cache_len)
+                        if cand is None:
+                            break
+                        with self._metrics_lock:
+                            self._slot_refills_total += 1
+                            self._active_requests += 1
+                            self._batch_size_sum += 1
+                        active_tracked += 1
+                        _init_slot(idx, cand)
+                        cand_ids = torch.tensor([cand.input_ids], dtype=torch.long, device=dev)
+                        slot_logits = self.decoder.prefill_slot(idx, cand_ids)
+                        _process_slot(idx, slot_logits, time.perf_counter())
+
+                # Step 0: process initial prefill logits
+                now0 = time.perf_counter()
+                for i in range(k_init):
+                    _process_slot(i, logits[i : i + 1, -1:, :], now0)
+                _try_refill_empty_slots()
+
+                # Autoregressive continuous-batching decode loop
+                while any(s is not None for s in slots):
+                    if int(getattr(self.decoder, "_pos", 0)) >= max_cache_len:
+                        break
+                    logits = decode_fn(next_tok)
                     next_tok.fill_(pad_id)
                     now = time.perf_counter()
-                    for i, item in enumerate(batch):
-                        if finished[i]:
-                            continue
-                        if item.max_new <= 0:
-                            finished[i] = True
-                            continue
-                        req = item.req
-                        rep_pen = float(req.get("repetition_penalty", 1.0) or 1.0)
-                        pres_pen = float(req.get("presence_penalty", 0.0) or 0.0)
-                        freq_pen = float(req.get("frequency_penalty", 0.0) or 0.0)
-                        want_lp = bool(req.get("logprobs", False))
-                        top_lp = int(req.get("top_logprobs", 0) or 0)
-                        seen = (item.input_ids + generated_ids[i]) if rep_pen != 1.0 else None
-                        gen_for_pen = generated_ids[i] if (pres_pen != 0.0 or freq_pen != 0.0) else None
-                        sampled = w4.sample_next_token(
-                            logits[i : i + 1, -1, :],
-                            do_sample=float(req["temperature"]) > 0.0,
-                            temperature=float(req["temperature"]),
-                            top_k=int(req["top_k"]),
-                            top_p=float(req["top_p"]),
-                            generator=generators[i],
-                            repetition_penalty=rep_pen,
-                            seen_token_ids=seen,
-                            presence_penalty=pres_pen,
-                            frequency_penalty=freq_pen,
-                            generated_token_ids=gen_for_pen,
-                            return_logprobs=want_lp,
-                            top_logprobs=top_lp,
-                        )
-                        if want_lp:
-                            tok_t, lp_info = sampled
-                        else:
-                            tok_t, lp_info = sampled, None
-                        tok_id = int(tok_t[0, 0].item())
-                        if ttft_ms[i] is None:
-                            ttft_ms[i] = (now - item.enqueued_at) * 1000.0
-                        if tok_id in eos_set:
-                            finish_reason[i] = "stop"
-                            finished[i] = True
-                            self._finalize_batch_slot(
-                                item,
-                                generated_ids=generated_ids[i],
-                                finish_reason=finish_reason[i],
-                                buffered_parts=buffered_parts[i],
-                                ttft_ms=ttft_ms[i],
-                                t_start=item.enqueued_at,
-                                logprobs_entries=logprob_entries[i],
-                            )
-                            finalized[i] = True
-                            continue
+                    for i in range(B):
+                        if slots[i] is not None:
+                            _process_slot(i, logits[i : i + 1, -1:, :], now)
+                    _try_refill_empty_slots()
 
-                        generated_ids[i].append(tok_id)
-                        next_tok[i, 0] = tok_id
-                        cur_lp_entry = None
-                        if want_lp and lp_info is not None:
-                            cur_lp_entry = _build_token_logprob_entry(
-                                self.tokenizer,
-                                tok_id,
-                                lp_info["token_logprobs"][0],
-                                lp_info["top_logprobs"][0],
-                            )
-                            logprob_entries[i].append(cur_lp_entry)
-
-                        decoded = self.tokenizer.decode(generated_ids[i], skip_special_tokens=True)
-                        delta = decoded[len(emitted_text[i]) :] if decoded.startswith(emitted_text[i]) else decoded
-                        emitted_text[i] = decoded
-                        if delta:
-                            safe_delta = item.stop_filter.push(delta)
-                            if safe_delta:
-                                if item.buffered:
-                                    buffered_parts[i].append(safe_delta)
-                                else:
-                                    ev_d = {"type": "delta", "text": safe_delta}
-                                    if cur_lp_entry is not None:
-                                        ev_d["logprob_entry"] = cur_lp_entry
-                                    item.out_queue.put(ev_d)
-                        if item.stop_filter.stopped:
-                            finish_reason[i] = "stop"
-                            finished[i] = True
-                        elif len(generated_ids[i]) >= item.max_new:
-                            finish_reason[i] = "length"
-                            finished[i] = True
-
-                        if finished[i] and not finalized[i]:
-                            self._finalize_batch_slot(
-                                item,
-                                generated_ids=generated_ids[i],
-                                finish_reason=finish_reason[i],
-                                buffered_parts=buffered_parts[i],
-                                ttft_ms=ttft_ms[i],
-                                t_start=item.enqueued_at,
-                                logprobs_entries=logprob_entries[i],
-                            )
-                            finalized[i] = True
-
-                    if all(finished):
-                        break
-
-                for i, item in enumerate(batch):
-                    if not finalized[i]:
+                # Finalize any slots remaining if max_cache_len was reached
+                for i in range(B):
+                    item = slots[i]
+                    if item is not None:
                         self._finalize_batch_slot(
                             item,
                             generated_ids=generated_ids[i],
@@ -1655,17 +2018,18 @@ class W4A16ServerEngine:
                             t_start=item.enqueued_at,
                             logprobs_entries=logprob_entries[i],
                         )
-                        finalized[i] = True
+                        _release_slot(i)
         except Exception as exc:
-            for i, item in enumerate(batch):
-                if not finalized[i]:
+            for i in range(B):
+                item = slots[i]
+                if item is not None:
                     item.out_queue.put({"type": "error", "error": exc})
-                    finalized[i] = True
+                    slots[i] = None
         finally:
             if deterministic:
                 w4._FORCE_GEMV_SPLIT_K1 = prev_force
             with self._metrics_lock:
-                self._active_requests = max(0, self._active_requests - k)
+                self._active_requests = max(0, self._active_requests - active_tracked)
 
     def record_request(
         self,
@@ -1733,6 +2097,9 @@ class W4A16ServerEngine:
                 "active_requests": self._active_requests,
                 "prefix_cache_hits_total": self._prefix_cache_hits_total,
                 "prefix_cache_misses_total": self._prefix_cache_misses_total,
+                "slot_refills_total": self._slot_refills_total,
+                "cancelled_requests_total": self._cancelled_requests_total,
+                "continuous_batching": self.continuous_batching,
                 "model": self.model_name,
             }
 
@@ -1752,9 +2119,9 @@ class W4A16ServerEngine:
 
         try:
             import w4a16_triton as w4
-            version = str(getattr(w4, "__version__", "1.4.0"))
+            version = str(getattr(w4, "__version__", "1.5.0"))
         except Exception:
-            version = "1.4.0"
+            version = "1.5.0"
 
         with self._metrics_lock:
             reqs = self._requests_total
@@ -1765,6 +2132,8 @@ class W4A16ServerEngine:
             avg_bs = (self._batch_size_sum / batches) if batches > 0 else 0.0
             hits = self._prefix_cache_hits_total
             misses = self._prefix_cache_misses_total
+            refills = self._slot_refills_total
+            cancelled = self._cancelled_requests_total
 
         kv_dtype = str(getattr(self.decoder, "kv_cache_dtype", "fp16"))
         lines = [
@@ -1792,6 +2161,12 @@ class W4A16ServerEngine:
             "# HELP w4a16_prefix_cache_misses_total Requests with zero cached prefix tokens.",
             "# TYPE w4a16_prefix_cache_misses_total counter",
             f"w4a16_prefix_cache_misses_total {misses}",
+            "# HELP w4a16_slot_refills_total Total dynamic slot refills performed during continuous batching.",
+            "# TYPE w4a16_slot_refills_total counter",
+            f"w4a16_slot_refills_total {refills}",
+            "# HELP w4a16_cancelled_requests_total Total requests cancelled due to client disconnect or timeout.",
+            "# TYPE w4a16_cancelled_requests_total counter",
+            f"w4a16_cancelled_requests_total {cancelled}",
             "# HELP w4a16_gpu_memory_allocated_bytes Current CUDA memory allocated in bytes.",
             "# TYPE w4a16_gpu_memory_allocated_bytes gauge",
             f"w4a16_gpu_memory_allocated_bytes {gpu_bytes}",
@@ -1829,8 +2204,10 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8000,
     quiet: bool = False,
+    api_key: str | None = None,
 ) -> ThreadingHTTPServer:
     """Create a ThreadingHTTPServer serving OpenAI-compatible endpoints."""
+    expected_api_key = str(api_key) if api_key else None
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1839,18 +2216,50 @@ def create_server(
             if not quiet:
                 super().log_message(format, *args)
 
-        def _send_json(self, status: int, body: dict) -> None:
+        def _send_json(self, status: int, body: dict, extra_headers: dict[str, str] | None = None) -> None:
             raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Access-Control-Allow-Origin", "*")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_error_json(self, status: int, message: str, err_type: str = "invalid_request_error") -> None:
-            self._send_json(status, {"error": {"message": message, "type": err_type}})
+        def _send_error_json(
+            self,
+            status: int,
+            message: str,
+            err_type: str = "invalid_request_error",
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            self._send_json(status, {"error": {"message": message, "type": err_type}}, extra_headers=extra_headers)
+
+        def _check_auth(self) -> bool:
+            if not expected_api_key:
+                return True
+            auth = self.headers.get("Authorization", "")
+            if not auth.startswith("Bearer "):
+                self._send_error_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    "Invalid or missing API key",
+                    "authentication_error",
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+                return False
+            provided = auth[7:].strip()
+            if not hmac.compare_digest(provided, expected_api_key):
+                self._send_error_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    "Invalid or missing API key",
+                    "authentication_error",
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+                return False
+            return True
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             self.send_response(HTTPStatus.NO_CONTENT)
@@ -1865,6 +2274,8 @@ def create_server(
             path = self.path.split("?", 1)[0]
             if path == "/health":
                 self._send_json(HTTPStatus.OK, engine.health_info())
+                return
+            if not self._check_auth():
                 return
             if path == "/v1/models":
                 self._send_json(HTTPStatus.OK, engine.models_info())
@@ -1886,6 +2297,8 @@ def create_server(
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            if not self._check_auth():
+                return
             if path not in ("/v1/chat/completions", "/v1/completions"):
                 self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}", "not_found")
                 return
@@ -1916,60 +2329,252 @@ def create_server(
             completion_id = f"{'cmpl' if is_completion else 'chatcmpl'}-{uuid.uuid4().hex[:24]}"
             created = int(time.time())
             model_id = req["model"]
+            n_choices = int(req.get("n", 1) or 1)
 
-            if not req["stream"]:
+            def _sub_req(idx: int) -> dict:
+                if n_choices == 1:
+                    return req
+                sub = dict(req)
+                sub["n"] = 1
+                if sub.get("seed") is not None:
+                    sub["seed"] = int(sub["seed"]) + idx
+                return sub
+
+            def _run_one_sync(idx: int) -> tuple[str, dict, list[dict]]:
                 parts: list[str] = []
                 done_ev: dict = {}
-                tool_calls: list[dict] = []
+                tcalls: list[dict] = []
+                for ev in engine.stream_chat(_sub_req(idx)):
+                    if ev["type"] == "delta":
+                        parts.append(ev["text"])
+                    elif ev["type"] == "tool_calls":
+                        tcalls = ev["tool_calls"]
+                    elif ev["type"] == "done":
+                        done_ev = ev
+                return "".join(parts), done_ev, tcalls
+
+            if not req["stream"]:
                 try:
-                    for ev in engine.stream_chat(req):
-                        if ev["type"] == "delta":
-                            parts.append(ev["text"])
-                        elif ev["type"] == "tool_calls":
-                            tool_calls = ev["tool_calls"]
-                        elif ev["type"] == "done":
-                            done_ev = ev
+                    if n_choices == 1:
+                        results = [_run_one_sync(0)]
+                    else:
+                        with ThreadPoolExecutor(max_workers=n_choices) as pool:
+                            futs = [pool.submit(_run_one_sync, i) for i in range(n_choices)]
+                            results = [f.result() for f in futs]
                 except ValueError as exc:
                     self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                    return
+                except TimeoutError as exc:
+                    self._send_error_json(HTTPStatus.GATEWAY_TIMEOUT, str(exc), "timeout_error")
                     return
                 except Exception as exc:
                     self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "server_error")
                     return
 
-                lp_payload = _format_logprobs_payload(
-                    done_ev.get("logprobs_entries"),
-                    completion=is_completion,
-                )
+                choices_out: list[dict] = []
+                total_comp_tokens = 0
+                for idx, (text_out, done_ev, tcalls) in enumerate(results):
+                    total_comp_tokens += int(done_ev.get("completion_tokens", 0))
+                    lp_payload = _format_logprobs_payload(
+                        done_ev.get("logprobs_entries"),
+                        completion=is_completion,
+                    )
+                    if is_completion:
+                        choices_out.append(
+                            {
+                                "index": idx,
+                                "text": text_out,
+                                "logprobs": lp_payload,
+                                "finish_reason": done_ev.get("finish_reason", "stop"),
+                            }
+                        )
+                    else:
+                        msg: dict = {"role": "assistant", "content": None if (tcalls and not text_out) else text_out}
+                        if tcalls:
+                            msg["tool_calls"] = tcalls
+                        ch: dict = {
+                            "index": idx,
+                            "message": msg,
+                            "finish_reason": done_ev.get("finish_reason", "stop"),
+                        }
+                        if lp_payload is not None:
+                            ch["logprobs"] = lp_payload
+                        choices_out.append(ch)
+
+                first_done = results[0][1]
                 resp = build_completion_response(
                     completion_id=completion_id,
                     created=created,
                     model=model_id,
-                    content="".join(parts),
-                    finish_reason=done_ev.get("finish_reason", "stop"),
-                    prompt_tokens=done_ev.get("prompt_tokens", 0),
-                    completion_tokens=done_ev.get("completion_tokens", 0),
-                    ttft_ms=done_ev.get("ttft_ms"),
-                    total_ms=done_ev.get("total_ms"),
-                    tok_per_s=done_ev.get("tok_per_s"),
-                    cached_tokens=done_ev.get("cached_tokens", 0),
+                    prompt_tokens=first_done.get("prompt_tokens", 0),
+                    completion_tokens=total_comp_tokens,
+                    ttft_ms=first_done.get("ttft_ms"),
+                    total_ms=first_done.get("total_ms"),
+                    tok_per_s=first_done.get("tok_per_s"),
+                    cached_tokens=first_done.get("cached_tokens", 0),
                     completion=is_completion,
-                    tool_calls=tool_calls or None,
-                    logprobs=lp_payload,
+                    choices=choices_out,
                 )
-                if tool_calls and not parts:
-                    resp["choices"][0]["message"]["content"] = None
                 self._send_json(HTTPStatus.OK, resp)
                 return
 
             # Streaming SSE response
-            try:
-                event_iter = engine.stream_chat(req)
-                first_ev = next(event_iter)
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            def _write_sse(frame: str) -> None:
+                self.wfile.write(frame.encode("utf-8"))
+                self.wfile.flush()
+
+            if n_choices == 1:
+                cancel_event = threading.Event()
+                try:
+                    event_iter = engine.stream_chat(req, cancel_event=cancel_event)
+                    first_ev = next(event_iter)
+                except ValueError as exc:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                    return
+                except TimeoutError as exc:
+                    self._send_error_json(HTTPStatus.GATEWAY_TIMEOUT, str(exc), "timeout_error")
+                    return
+                except Exception as exc:
+                    self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "server_error")
+                    return
+
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                try:
+                    if not is_completion:
+                        _write_sse(
+                            format_sse_chunk(
+                                completion_id=completion_id,
+                                created=created,
+                                model=model_id,
+                                delta={"role": "assistant", "content": ""},
+                            )
+                        )
+
+                    def _handle_event(ev: dict) -> None:
+                        if ev["type"] == "tool_calls":
+                            deltas = [
+                                {
+                                    "index": i,
+                                    "id": tc["id"],
+                                    "type": "function",
+                                    "function": {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]},
+                                }
+                                for i, tc in enumerate(ev["tool_calls"])
+                            ]
+                            _write_sse(
+                                format_sse_chunk(
+                                    completion_id=completion_id,
+                                    created=created,
+                                    model=model_id,
+                                    delta={"tool_calls": deltas},
+                                )
+                            )
+                        elif ev["type"] == "delta" and ev["text"]:
+                            lp_chunk = (
+                                _format_logprobs_payload([ev["logprob_entry"]], completion=is_completion)
+                                if ev.get("logprob_entry") is not None
+                                else None
+                            )
+                            _write_sse(
+                                format_sse_chunk(
+                                    completion_id=completion_id,
+                                    created=created,
+                                    model=model_id,
+                                    delta={"content": ev["text"]},
+                                    completion=is_completion,
+                                    text=ev["text"],
+                                    logprobs=lp_chunk,
+                                )
+                            )
+                        elif ev["type"] == "done":
+                            usage = {
+                                "prompt_tokens": int(ev.get("prompt_tokens", 0)),
+                                "completion_tokens": int(ev.get("completion_tokens", 0)),
+                                "total_tokens": int(ev.get("prompt_tokens", 0)) + int(ev.get("completion_tokens", 0)),
+                                "prompt_tokens_details": {"cached_tokens": int(ev.get("cached_tokens", 0))},
+                            }
+                            if req.get("include_usage"):
+                                _write_sse(
+                                    format_sse_chunk(
+                                        completion_id=completion_id,
+                                        created=created,
+                                        model=model_id,
+                                        delta={},
+                                        finish_reason=ev.get("finish_reason", "stop"),
+                                        usage=None,
+                                        completion=is_completion,
+                                        text="",
+                                    )
+                                )
+                                _write_sse(
+                                    format_sse_chunk(
+                                        completion_id=completion_id,
+                                        created=created,
+                                        model=model_id,
+                                        delta={},
+                                        usage=usage,
+                                        completion=is_completion,
+                                        choices=[],
+                                    )
+                                )
+                            else:
+                                _write_sse(
+                                    format_sse_chunk(
+                                        completion_id=completion_id,
+                                        created=created,
+                                        model=model_id,
+                                        delta={},
+                                        finish_reason=ev.get("finish_reason", "stop"),
+                                        usage=usage,
+                                        completion=is_completion,
+                                        text="",
+                                    )
+                                )
+
+                    _handle_event(first_ev)
+                    for ev in event_iter:
+                        _handle_event(ev)
+                    _write_sse(SSE_DONE)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    cancel_event.set()
+                    try:
+                        event_iter.close()
+                    except Exception:
+                        pass
                 return
-            except Exception as exc:
-                self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "server_error")
+
+            # Streaming SSE with n > 1: fan out concurrently and multiplex deltas
+            shared_q: queue.Queue = queue.Queue()
+            cancel_events = [threading.Event() for _ in range(n_choices)]
+
+            def _produce(idx: int) -> None:
+                try:
+                    for ev in engine.stream_chat(_sub_req(idx), cancel_event=cancel_events[idx]):
+                        shared_q.put((idx, ev))
+                except Exception as exc:
+                    shared_q.put((idx, {"type": "error", "error": exc}))
+
+            threads = [threading.Thread(target=_produce, args=(i,), daemon=True) for i in range(n_choices)]
+            for t in threads:
+                t.start()
+
+            first_idx, first_ev = shared_q.get()
+            if first_ev.get("type") == "error":
+                for ce in cancel_events:
+                    ce.set()
+                err = first_ev["error"]
+                if isinstance(err, ValueError):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(err))
+                elif isinstance(err, TimeoutError):
+                    self._send_error_json(HTTPStatus.GATEWAY_TIMEOUT, str(err), "timeout_error")
+                else:
+                    self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(err), "server_error")
                 return
 
             self.send_response(HTTPStatus.OK)
@@ -1979,41 +2584,28 @@ def create_server(
             self.send_header("Connection", "close")
             self.end_headers()
 
-            def _write_sse(frame: str) -> None:
-                self.wfile.write(frame.encode("utf-8"))
-                self.wfile.flush()
+            done_count = 0
+            prompt_tokens_n = 0
+            cached_tokens_n = 0
+            comp_tokens_sum = 0
 
             try:
                 if not is_completion:
-                    _write_sse(
-                        format_sse_chunk(
-                            completion_id=completion_id,
-                            created=created,
-                            model=model_id,
-                            delta={"role": "assistant", "content": ""},
-                        )
-                    )
-
-                def _handle_event(ev: dict) -> None:
-                    if ev["type"] == "tool_calls":
-                        deltas = [
-                            {
-                                "index": i,
-                                "id": tc["id"],
-                                "type": "function",
-                                "function": {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]},
-                            }
-                            for i, tc in enumerate(ev["tool_calls"])
-                        ]
+                    for idx in range(n_choices):
                         _write_sse(
                             format_sse_chunk(
                                 completion_id=completion_id,
                                 created=created,
                                 model=model_id,
-                                delta={"tool_calls": deltas},
+                                delta={"role": "assistant", "content": ""},
+                                choice_index=idx,
                             )
                         )
-                    elif ev["type"] == "delta" and ev["text"]:
+
+                def _emit_multi(idx: int, ev: dict) -> None:
+                    nonlocal done_count, prompt_tokens_n, cached_tokens_n, comp_tokens_sum
+                    et = ev.get("type")
+                    if et == "delta" and ev.get("text"):
                         lp_chunk = (
                             _format_logprobs_payload([ev["logprob_entry"]], completion=is_completion)
                             if ev.get("logprob_entry") is not None
@@ -2028,59 +2620,57 @@ def create_server(
                                 completion=is_completion,
                                 text=ev["text"],
                                 logprobs=lp_chunk,
+                                choice_index=idx,
                             )
                         )
-                    elif ev["type"] == "done":
-                        usage = {
-                            "prompt_tokens": int(ev.get("prompt_tokens", 0)),
-                            "completion_tokens": int(ev.get("completion_tokens", 0)),
-                            "total_tokens": int(ev.get("prompt_tokens", 0)) + int(ev.get("completion_tokens", 0)),
-                            "prompt_tokens_details": {"cached_tokens": int(ev.get("cached_tokens", 0))},
-                        }
-                        if req.get("include_usage"):
-                            _write_sse(
-                                format_sse_chunk(
-                                    completion_id=completion_id,
-                                    created=created,
-                                    model=model_id,
-                                    delta={},
-                                    finish_reason=ev.get("finish_reason", "stop"),
-                                    usage=None,
-                                    completion=is_completion,
-                                    text="",
-                                )
+                    elif et == "done":
+                        done_count += 1
+                        if idx == 0 or prompt_tokens_n == 0:
+                            prompt_tokens_n = int(ev.get("prompt_tokens", 0))
+                            cached_tokens_n = int(ev.get("cached_tokens", 0))
+                        comp_tokens_sum += int(ev.get("completion_tokens", 0))
+                        _write_sse(
+                            format_sse_chunk(
+                                completion_id=completion_id,
+                                created=created,
+                                model=model_id,
+                                delta={},
+                                finish_reason=ev.get("finish_reason", "stop"),
+                                completion=is_completion,
+                                text="",
+                                choice_index=idx,
                             )
-                            _write_sse(
-                                format_sse_chunk(
-                                    completion_id=completion_id,
-                                    created=created,
-                                    model=model_id,
-                                    delta={},
-                                    usage=usage,
-                                    completion=is_completion,
-                                    choices=[],
-                                )
-                            )
-                        else:
-                            _write_sse(
-                                format_sse_chunk(
-                                    completion_id=completion_id,
-                                    created=created,
-                                    model=model_id,
-                                    delta={},
-                                    finish_reason=ev.get("finish_reason", "stop"),
-                                    usage=usage,
-                                    completion=is_completion,
-                                    text="",
-                                )
-                            )
+                        )
+                    elif et == "error":
+                        done_count += 1
 
-                _handle_event(first_ev)
-                for ev in event_iter:
-                    _handle_event(ev)
+                _emit_multi(first_idx, first_ev)
+                while done_count < n_choices:
+                    idx, ev = shared_q.get()
+                    _emit_multi(idx, ev)
+
+                if req.get("include_usage"):
+                    usage = {
+                        "prompt_tokens": prompt_tokens_n,
+                        "completion_tokens": comp_tokens_sum,
+                        "total_tokens": prompt_tokens_n + comp_tokens_sum,
+                        "prompt_tokens_details": {"cached_tokens": cached_tokens_n},
+                    }
+                    _write_sse(
+                        format_sse_chunk(
+                            completion_id=completion_id,
+                            created=created,
+                            model=model_id,
+                            delta={},
+                            usage=usage,
+                            completion=is_completion,
+                            choices=[],
+                        )
+                    )
                 _write_sse(SSE_DONE)
-            except BrokenPipeError:
-                pass
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                for ce in cancel_events:
+                    ce.set()
 
     return _ReuseThreadingHTTPServer((host, int(port)), Handler)
 
@@ -2142,6 +2732,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=10.0,
         help="Max ms to coalesce concurrent requests when --max-batch-size > 1 (default: 10.0)",
     )
+    p.add_argument(
+        "--no-continuous-batching",
+        action="store_true",
+        help="Disable iteration-level dynamic slot refill when --max-batch-size > 1",
+    )
+    p.add_argument(
+        "--api-key",
+        default=None,
+        help="Require Authorization: Bearer <key> on /v1/* and /metrics* (or set W4A16_API_KEY env var)",
+    )
+    p.add_argument(
+        "--request-timeout-s",
+        type=float,
+        default=0.0,
+        help="Optional per-request timeout in seconds (0 = disabled)",
+    )
     return p
 
 
@@ -2173,6 +2779,8 @@ def main(argv: list[str] | None = None) -> int:
             max_batch_size=args.max_batch_size,
             batch_wait_ms=args.batch_wait_ms,
             revision=args.revision,
+            continuous_batching=not args.no_continuous_batching,
+            request_timeout_s=args.request_timeout_s,
         )
         return _serve_engine(engine, args)
     if not args.model:
@@ -2198,12 +2806,21 @@ def main(argv: list[str] | None = None) -> int:
         prefill_chunk_size=args.prefill_chunk_size,
         max_batch_size=args.max_batch_size,
         batch_wait_ms=args.batch_wait_ms,
+        continuous_batching=not args.no_continuous_batching,
+        request_timeout_s=args.request_timeout_s,
     )
     return _serve_engine(engine, args)
 
 
 def _serve_engine(engine: W4A16ServerEngine, args) -> int:
-    server = create_server(engine, host=args.host, port=args.port, quiet=args.quiet)
+    effective_api_key = args.api_key or os.environ.get("W4A16_API_KEY")
+    server = create_server(
+        engine,
+        host=args.host,
+        port=args.port,
+        quiet=args.quiet,
+        api_key=effective_api_key,
+    )
     actual_host, actual_port = server.server_address[:2]
     print(
         f"[w4a16-serve] ready on http://{actual_host}:{actual_port} "

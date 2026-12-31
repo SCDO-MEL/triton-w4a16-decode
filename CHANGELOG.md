@@ -2,6 +2,26 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v1.5.0
+
+- **Iteration-level continuous batching (dynamic slot refill)** in `w4a16_triton.py` (`CUDAGraphDecoder.prefill_slot()`, `deactivate_slot()`, per-slot `_batched_active_mask_t`) and `w4a16_serve.py`:
+  - Between decode steps, as soon as any slot finishes (EOS, `max_tokens`, stop sequence, balanced JSON object, client disconnect, or timeout), queued requests are immediately admitted into the freed slot(s) without waiting for the longest running request to finish.
+  - Prefills only the newly admitted slot into its own slice of the batched static KV cache (supporting both `StaticCache` FP16/BF16 and `Int8StaticCache` with exact per-layer INT8 quantization parity) without disturbing active slots' KV entries, attention masks, or RoPE positions.
+  - Adds `--no-continuous-batching` CLI toggle and exposes `slot_refills_total` / `w4a16_slot_refills_total` and `cancelled_requests_total` / `w4a16_cancelled_requests_total` on `GET /metrics` and `GET /metrics/prometheus`.
+- **OpenAI Structured Outputs (`json_schema`) & Multi-Choice (`n > 1`)**:
+  - `response_format: {"type": "json_schema", "json_schema": {"name": ..., "schema": ..., "strict": ...}}` on `/v1/chat/completions`: injects compact schema guidance, stops early on a complete balanced top-level JSON object, and provides zero-dependency `validate_json_schema()`.
+  - `n` (`1..8`, default `1`) on `/v1/chat/completions` and `/v1/completions` (both non-streaming JSON and multiplexed SSE streaming with `stream_options.include_usage`), fanning out concurrently to coalesce into the batcher with summed `usage.completion_tokens`.
+- **Production Server Hardening (`w4a16-serve`)**:
+  - `--api-key <secret>` (or `W4A16_API_KEY` env var): constant-time `hmac.compare_digest` Bearer authentication on `/v1/*` and `/metrics*` (OpenAI-formatted `401 authentication_error`), keeping `GET /health` exempt for readiness probes.
+  - **Client-disconnect cancellation**: mid-stream SSE disconnects immediately signal `cancel_event`, freeing the decode slot on the very next step and incrementing `cancelled_requests_total`.
+  - `--request-timeout-s <float>`: optional per-request timeout returning `504 timeout_error` and freeing stalled slots cleanly.
+  - Fixed missing `@torch.inference_mode()` on `CUDAGraphDecoder._decode_one_eager()` so deterministic seeded multi-choice requests run cleanly.
+- **Verified RTX 4060 results** (`Qwen/Qwen2.5-0.5B-Instruct`, `g=128`, `bf16` + `int8` KV, `B=4`, 8 concurrent mixed-length requests: 4x16 + 4x96 `max_tokens`, `bench_v150_continuous_batch.json`):
+  - **Continuous batching `B=4`**: **107.25 tok/s** (`3.83 s` wall, **1.99x** vs serial `B=1` at `54.00 tok/s`, **1.24x / +23.8%** vs static micro-batching `B=4` at `86.63 tok/s`), short-request p50 latency **`515.6 ms`** (**-66.3%** vs static `B=4` `1530.8 ms`), `slot_refills_total=4` (all 8 requests in 1 continuous batch).
+  - **Exact greedy parity**: **8/8** exact match vs serial `B=1` in `fp16` (`slot_refills_total=4`).
+  - **Live E2E**: `--api-key` (`200`/`401`/`200`), `json_schema` (`{"city": "Tokyo", "country": "Japan"}`, 0 validation errors), `n=3` multi-choice, mid-stream SSE disconnect cancellation (`cancelled_requests_total: 0 -> 1`, `active_requests: 0`), and Prometheus metrics all verified.
+  - **Regressions**: **96/96** CPU unit tests across 7 `PYTHONHASHSEED` values, `check_fused.py` **64/64 PASS**, `test_checkpoint.py` **`ALL_OK True`**.
+
 ## v1.4.0
 
 - **OpenAI API parity in `w4a16-serve` & `w4a16_triton.py`** (both `B=1` serial and `B>1` dynamic micro-batching, non-streaming JSON and SSE streaming):

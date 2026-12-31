@@ -4,6 +4,38 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v1.5.0: Iteration-level continuous batching, `json_schema` structured outputs, `n > 1`, and production server hardening
+
+v1.5.0 upgrades `w4a16-serve` from static micro-batching to **iteration-level continuous batching (dynamic slot refill)** so short requests no longer wait behind long ones, adds OpenAI `json_schema` structured outputs and `n > 1` multi-choice generation, and hardens the server with `--api-key` auth, mid-stream SSE disconnect cancellation, and `--request-timeout-s`.
+
+```bash
+# Install or upgrade from PyPI:
+pip install -U w4a16-triton
+
+# Serve with iteration-level continuous batching, INT8 KV cache, Bearer auth, and timeout:
+PYTORCH_ALLOC_CONF=backend:native PYTORCH_CUDA_ALLOC_CONF=backend:native \
+  w4a16-serve --checkpoint org/model-awq --dtype bf16 --kv-cache-dtype int8 \
+  --max-batch-size 4 --api-key "$W4A16_API_KEY" --request-timeout-s 60 --port 8000
+```
+
+- **Iteration-level continuous batching (`CUDAGraphDecoder.prefill_slot`)**: whenever any slot finishes (EOS, `max_tokens`, stop sequence, balanced JSON, or client disconnect), queued requests are immediately prefilled into the freed slot's slice of the batched `StaticCache` or `Int8StaticCache` and resume lockstep CUDA-Graph decoding without disturbing active slots.
+- **Structured Outputs (`json_schema`) & Multi-Choice (`n = 1..8`)**: supports `response_format: {"type": "json_schema", "json_schema": {...}}` with early balanced-JSON stopping and pure-Python `validate_json_schema()`, plus concurrent `n > 1` fan-out (JSON and multiplexed SSE with `include_usage`).
+- **Production hardening**: constant-time `--api-key` (`Authorization: Bearer`, `GET /health` exempt), immediate slot release on SSE client disconnect (`w4a16_cancelled_requests_total`), `--request-timeout-s`, and `w4a16_slot_refills_total` in `/metrics` and `/metrics/prometheus`.
+
+### Verified RTX 4060 results (`Qwen/Qwen2.5-0.5B-Instruct`, `g=128`, `bf16` + `int8` KV, `B=4`, `bench_v150_continuous_batch.json`)
+
+8 concurrent mixed-length requests (4 short `max_tokens=16` + 4 long `max_tokens=96`, greedy):
+
+| mode | wall time | aggregate throughput | short p50 latency | `slot_refills_total` |
+| --- | ---: | ---: | ---: | ---: |
+| Serial (`B=1`) | 7.61 s | 54.00 tok/s | 201.7 ms | 0 |
+| Static micro-batch (`B=4`, `--no-continuous-batching`) | 4.79 s | 86.63 tok/s (1.60x) | 1530.8 ms | 0 |
+| **Continuous batch (`B=4`, v1.5.0 default)** | **3.83 s** | **107.25 tok/s (1.99x / +23.8% vs static)** | **515.6 ms (-66.3% vs static)** | **4** |
+
+- **Exact greedy parity (`fp16`, `B=1` vs Continuous `B=4`, `slot_refills_total=4`)**: **8/8** exact match.
+- **Live E2E**: `--api-key` (`200`/`401`/`200`), `json_schema` (`{"city": "Tokyo", "country": "Japan"}`, 0 schema errors), `n=3` multi-choice, mid-stream SSE disconnect cancellation (`cancelled_requests_total: 0 -> 1`, `active_requests: 0`), and Prometheus counters verified.
+- **Regressions**: **96/96** CPU unit tests (7 `PYTHONHASHSEED` values), `check_fused.py` **64/64 PASS**, `test_checkpoint.py` **`ALL_OK True`**.
+
 ## v1.4.0: OpenAI API parity (`logprobs`, `stream_options`, penalties), Prometheus metrics, and HF Hub checkpoint auto-loading
 
 v1.4.0 brings `w4a16-serve` to full OpenAI client parity across both `B=1` serial and `B>1` dynamic micro-batching (JSON and SSE), adds Prometheus metrics scraping, and lets `from_checkpoint()` / `w4a16-serve --checkpoint` load pre-quantized W4A16, AutoAWQ, and GPTQ checkpoints directly by HuggingFace Hub repo ID.

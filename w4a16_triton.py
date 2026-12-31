@@ -49,7 +49,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -2917,6 +2917,16 @@ def plan_prefill_steps(
     return steps if rem == 0 else None
 
 
+def _extract_kv_pairs(past_key_values) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Extract per-layer (key, value) tensors from a Hugging Face DynamicCache/StaticCache or tuple."""
+    layers = getattr(past_key_values, "layers", None)
+    if layers is not None:
+        return [(layer.keys, layer.values) for layer in layers]
+    if hasattr(past_key_values, "key_cache") and hasattr(past_key_values, "value_cache"):
+        return list(zip(past_key_values.key_cache, past_key_values.value_cache))
+    return [(kv[0], kv[1]) for kv in past_key_values]
+
+
 class CUDAGraphDecoder:
     """Drop-in StaticCache + CUDA Graph single-token decode runner for CausalLMs.
 
@@ -3008,6 +3018,11 @@ class CUDAGraphDecoder:
             self._mask_min_val = float(torch.finfo(model_dtype).min)
             self._batched_pos_ids: torch.Tensor | None = None
             self._batched_active_slots: int = int(self.batch_size)
+            self._batched_active_mask_t: torch.Tensor | None = (
+                torch.zeros((self.batch_size,), dtype=torch.bool, device=self.device)
+                if self.batch_size > 1
+                else None
+            )
             self._static_input_ids = torch.zeros((self.batch_size, 1), dtype=torch.long, device=self.device)
             self._static_cache_position = torch.zeros((1,), dtype=torch.long, device=self.device)
             self._static_position_ids: torch.Tensor | None = (
@@ -3251,6 +3266,9 @@ class CUDAGraphDecoder:
                         cur_pos_list.append(0)
                 self._batched_pos_ids = torch.tensor(cur_pos_list, dtype=torch.long, device=self.device).unsqueeze(1)
                 self._batched_active_slots = n_active
+                if self._batched_active_mask_t is not None:
+                    self._batched_active_mask_t.zero_()
+                    self._batched_active_mask_t[:n_active] = True
                 out = self.model(
                     input_ids=run_ids,
                     past_key_values=self.cache,
@@ -3280,6 +3298,108 @@ class CUDAGraphDecoder:
         return result_logits
 
 
+    @torch.inference_mode()
+    def prefill_slot(self, slot_idx: int, input_ids: torch.Tensor) -> torch.Tensor:
+        """Prefill a single newly admitted prompt [1, seq_len] into one slot of a batched cache.
+
+        Copies the new sequence's KV states into slot_idx at positions [0, seq_len) without
+        disturbing any other active slot's KV entries, attention mask, or RoPE positions.
+        Returns last-token logits of shape [1, 1, V].
+        """
+        self._check_open()
+        if self.batch_size <= 1:
+            raise RuntimeError("prefill_slot requires batch_size > 1")
+        slot_idx = int(slot_idx)
+        if not (0 <= slot_idx < self.batch_size):
+            raise ValueError(f"slot_idx {slot_idx} out of range [0, {self.batch_size})")
+        if input_ids.dim() != 2 or input_ids.shape[0] != 1:
+            raise ValueError(f"expected input_ids of shape [1, seq_len], got {tuple(input_ids.shape)}")
+        seq_len = int(input_ids.shape[1])
+        if seq_len <= 0:
+            raise ValueError("prompt length must be positive")
+        if seq_len >= self.max_cache_len:
+            raise ValueError(f"prompt length {seq_len} must be < max_cache_len {self.max_cache_len}")
+        if input_ids.device != self.device:
+            input_ids = input_ids.to(self.device)
+
+        extra = {"logits_to_keep": 1} if self._prefill_last_logits else {}
+        pos_1d = torch.arange(seq_len, device=self.device, dtype=torch.long)
+        cache_layers = getattr(self.cache, "layers", None)
+        if cache_layers is None:
+            raise RuntimeError("Static cache does not expose .layers")
+
+        if self.kv_cache_dtype == "int8":
+            tmp_cache = Int8StaticCache(
+                config=self.model.config,
+                max_cache_len=seq_len,
+                quant_mode=self.kv_quant_mode,
+                group_size=self.kv_group_size,
+            )
+            out = self.model(
+                input_ids=input_ids,
+                past_key_values=tmp_cache,
+                cache_position=pos_1d,
+                position_ids=pos_1d.unsqueeze(0),
+                use_cache=True,
+                **extra,
+            )
+            for layer, src_layer in zip(cache_layers, tmp_cache.layers):
+                layer.keys_int8[slot_idx, :, :seq_len, :].copy_(src_layer.keys_int8[0, :, :seq_len, :])
+                layer.key_scales[slot_idx, :, :seq_len, :].copy_(src_layer.key_scales[0, :, :seq_len, :])
+                layer.values_int8[slot_idx, :, :seq_len, :].copy_(src_layer.values_int8[0, :, :seq_len, :])
+                layer.value_scales[slot_idx, :, :seq_len, :].copy_(src_layer.value_scales[0, :, :seq_len, :])
+                if layer.quant_mode == "asymmetric":
+                    layer.key_zeros[slot_idx, :, :seq_len, :].copy_(src_layer.key_zeros[0, :, :seq_len, :])
+                    layer.value_zeros[slot_idx, :, :seq_len, :].copy_(src_layer.value_zeros[0, :, :seq_len, :])
+        else:
+            out = self.model(
+                input_ids=input_ids,
+                past_key_values=None,
+                position_ids=pos_1d.unsqueeze(0),
+                use_cache=True,
+                **extra,
+            )
+            kv_pairs = _extract_kv_pairs(out.past_key_values)
+            if len(cache_layers) != len(kv_pairs):
+                raise RuntimeError("Static cache layers do not match model past_key_values")
+            for layer, (k, v) in zip(cache_layers, kv_pairs):
+                layer.keys[slot_idx, :, :seq_len, :].copy_(k[0])
+                layer.values[slot_idx, :, :seq_len, :].copy_(v[0])
+
+        self._static_attention_mask[slot_idx, 0, 0, :].fill_(self._mask_min_val)
+        self._static_attention_mask[slot_idx, 0, 0, :seq_len] = 0.0
+        if self._batched_pos_ids is None:
+            self._batched_pos_ids = torch.zeros((self.batch_size, 1), dtype=torch.long, device=self.device)
+        self._batched_pos_ids[slot_idx, 0] = seq_len
+        if self._batched_active_mask_t is not None:
+            self._batched_active_mask_t[slot_idx] = True
+        if seq_len > self._pos:
+            self._pos = seq_len
+            for layer in cache_layers:
+                cl = getattr(layer, "cumulative_length", None)
+                if isinstance(cl, torch.Tensor):
+                    cl.fill_(seq_len)
+                elif cl is not None:
+                    layer.cumulative_length = seq_len
+        return out.logits[:, -1:, :]
+
+    @torch.inference_mode()
+    def deactivate_slot(self, slot_idx: int) -> None:
+        """Mark a finished batch slot idle so future decode steps keep it masked safely."""
+        if self.batch_size <= 1:
+            return
+        slot_idx = int(slot_idx)
+        if not (0 <= slot_idx < self.batch_size):
+            return
+        if self._batched_active_mask_t is not None:
+            self._batched_active_mask_t[slot_idx] = False
+        if self._static_attention_mask is not None:
+            self._static_attention_mask[slot_idx, 0, 0, :].fill_(self._mask_min_val)
+            self._static_attention_mask[slot_idx, 0, 0, 0] = 0.0
+        if self._batched_pos_ids is not None:
+            self._batched_pos_ids[slot_idx, 0] = 0
+
+    @torch.inference_mode()
     def _decode_one_eager(self, token_ids: torch.Tensor, position: int | None = None) -> torch.Tensor:
         """One decode step without replaying the captured CUDA graph."""
         self._check_open()
@@ -3292,12 +3412,22 @@ class CUDAGraphDecoder:
         self._static_cache_position.fill_(pos)
         extra = {}
         if self.batch_size > 1:
-            self._static_attention_mask[:self._batched_active_slots, 0, 0, pos] = 0.0
+            if self._batched_active_mask_t is not None:
+                self._static_attention_mask[:, 0, 0, pos] = torch.where(
+                    self._batched_active_mask_t,
+                    0.0,
+                    self._mask_min_val,
+                )
+            else:
+                self._static_attention_mask[:self._batched_active_slots, 0, 0, pos] = 0.0
             if self._batched_pos_ids is None:
                 self._static_position_ids.fill_(pos)
             else:
                 self._static_position_ids.copy_(self._batched_pos_ids)
-                self._batched_pos_ids.add_(1)
+                if self._batched_active_mask_t is not None:
+                    self._batched_pos_ids.add_(self._batched_active_mask_t.unsqueeze(1).to(torch.long))
+                else:
+                    self._batched_pos_ids.add_(1)
             extra = {
                 "position_ids": self._static_position_ids,
                 "attention_mask": self._static_attention_mask,
@@ -3326,12 +3456,22 @@ class CUDAGraphDecoder:
         self._static_input_ids.copy_(token_ids)
         self._static_cache_position.fill_(pos)
         if self.batch_size > 1:
-            self._static_attention_mask[:self._batched_active_slots, 0, 0, pos] = 0.0
+            if self._batched_active_mask_t is not None:
+                self._static_attention_mask[:, 0, 0, pos] = torch.where(
+                    self._batched_active_mask_t,
+                    0.0,
+                    self._mask_min_val,
+                )
+            else:
+                self._static_attention_mask[:self._batched_active_slots, 0, 0, pos] = 0.0
             if self._batched_pos_ids is None:
                 self._static_position_ids.fill_(pos)
             else:
                 self._static_position_ids.copy_(self._batched_pos_ids)
-                self._batched_pos_ids.add_(1)
+                if self._batched_active_mask_t is not None:
+                    self._batched_pos_ids.add_(self._batched_active_mask_t.unsqueeze(1).to(torch.long))
+                else:
+                    self._batched_pos_ids.add_(1)
         self._graph.replay()
         self._pos = pos + 1
         if self.batch_size == 1:
