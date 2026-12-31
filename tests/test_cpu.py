@@ -1384,6 +1384,11 @@ def _match_w4a16_bias_addition(ref_model, names):
     for name in names:
         mod = ref_model.get_submodule(name)
         mod.forward = types.MethodType(_forward, mod)
+        # W4A16Linear feeds F.linear a transposed (non-contiguous) dequantized weight;
+        # fp16 GEMM can round differently for contiguous vs transposed layouts, so give
+        # the reference weight the same [N, K] transposed layout.
+        with torch.no_grad():
+            mod.weight = torch.nn.Parameter(mod.weight.data.t().contiguous().t(), requires_grad=False)
 
 
 @pytest.mark.parametrize("sharded", [False, True])
