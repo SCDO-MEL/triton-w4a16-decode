@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""w4a16-bench: One-command GPU benchmark CLI for w4a16-triton INT4 kernels."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import statistics
+import sys
+import time
+from typing import Sequence
+
+PRESETS: dict[str, list[tuple[str, int, int]]] = {
+    "qwen0.5b": [
+        ("q_proj", 896, 896),
+        ("k_proj", 896, 128),
+        ("gate_up", 896, 4864),
+        ("down_proj", 4864, 896),
+    ],
+    "qwen7b": [
+        ("q_proj", 3584, 3584),
+        ("k_proj", 3584, 512),
+        ("gate_up", 3584, 18944),
+        ("down_proj", 18944, 3584),
+    ],
+    "llama8b": [
+        ("q_proj", 4096, 4096),
+        ("k_proj", 4096, 1024),
+        ("gate_up", 4096, 14336),
+        ("down_proj", 14336, 4096),
+    ],
+}
+
+
+def parse_shapes(shapes_str: str) -> list[tuple[str, int, int]]:
+    """Parse comma-separated KxN or label:KxN shape specs."""
+    out: list[tuple[str, int, int]] = []
+    for raw in shapes_str.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if ":" in item:
+            label, dims = item.split(":", 1)
+            label = label.strip()
+        else:
+            label, dims = "", item
+        parts = dims.lower().split("x")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid shape {item!r}; expected KxN (e.g. 4096x4096)")
+        try:
+            k, n = int(parts[0].strip()), int(parts[1].strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer dimensions in shape {item!r}") from exc
+        if k <= 0 or n <= 0:
+            raise ValueError(f"Shape dimensions must be positive, got {k}x{n}")
+        if not label:
+            label = f"{k}x{n}"
+        out.append((label, k, n))
+    if not out:
+        raise ValueError("No valid shapes provided")
+    return out
+
+
+def parse_batches(batch_str: str) -> list[int]:
+    """Parse comma-separated positive batch sizes M."""
+    out: list[int] = []
+    for raw in batch_str.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            val = int(item)
+        except ValueError as exc:
+            raise ValueError(f"Invalid batch size {item!r}") from exc
+        if val <= 0:
+            raise ValueError(f"Batch size must be positive, got {val}")
+        out.append(val)
+    if not out:
+        raise ValueError("No valid batch sizes provided")
+    return out
+
+
+def resolve_shapes(preset: str, shapes_str: str | None) -> list[tuple[str, int, int]]:
+    """Resolve benchmark shapes from --preset and optional --shapes."""
+    if shapes_str:
+        return parse_shapes(shapes_str)
+    if preset == "custom":
+        raise ValueError("--preset custom requires --shapes KxN,...")
+    if preset not in PRESETS:
+        raise ValueError(f"Unknown preset {preset!r}; choose from {', '.join(sorted(PRESETS))} or custom")
+    return list(PRESETS[preset])
+
+
+def effective_bytes(m: int, k: int, n: int, group_size: int, elem_bytes: int = 2) -> int:
+    """Minimum memory traffic (bytes) for one W4A16 linear matmul [M, K] x [K, N]."""
+    qweight_bytes = (k // 8) * n * 4
+    n_groups = k // group_size
+    scale_zero_bytes = 2 * n_groups * n * elem_bytes
+    act_bytes = (m * k + m * n) * elem_bytes
+    return qweight_bytes + scale_zero_bytes + act_bytes
+
+
+def format_markdown_table(rows: Sequence[dict], *, include_compile: bool = False) -> str:
+    """Render benchmark result rows as a crisp Markdown table."""
+    headers = [
+        "GPU",
+        "Dtype",
+        "Shape (KxN)",
+        "M",
+        "W4A16 (us)",
+        "Eff. GB/s",
+        "Eager (us)",
+        "vs Eager",
+    ]
+    if include_compile:
+        headers.extend(["Compile (us)", "vs Compile"])
+
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for r in rows:
+        shape_label = f"{r['name']} ({r['K']}x{r['N']})" if r.get("name") and r["name"] != f"{r['K']}x{r['N']}" else f"{r['K']}x{r['N']}"
+        cols = [
+            str(r["gpu"]),
+            str(r["dtype"]),
+            shape_label,
+            str(r["M"]),
+            f"{r['w4a16_us']:.1f}",
+            f"{r['effective_gb_s']:.1f}",
+            f"{r['eager_us']:.1f}",
+            f"{r['speedup_vs_eager']:.2f}x",
+        ]
+        if include_compile:
+            comp_us = r.get("compile_us")
+            comp_sp = r.get("speedup_vs_compile")
+            cols.append(f"{comp_us:.1f}" if comp_us is not None else "n/a")
+            cols.append(f"{comp_sp:.2f}x" if comp_sp is not None else "n/a")
+        lines.append("| " + " | ".join(cols) + " |")
+    return "\n".join(lines)
+
+
+def build_json_report(meta: dict, rows: Sequence[dict]) -> dict:
+    """Build structured JSON report payload."""
+    return {
+        "meta": dict(meta),
+        "results": [dict(r) for r in rows],
+    }
+
+
+def _bench_cuda_fn(fn, warmup: int, iters: int) -> float:
+    """Benchmark a CUDA callable and return median latency in microseconds."""
+    import torch
+
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    times_ms: list[float] = []
+    for _ in range(iters):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize()
+        times_ms.append(start.elapsed_time(end))
+    return statistics.median(times_ms) * 1000.0
+
+
+def run_benchmark(args: argparse.Namespace) -> dict:
+    """Execute the GPU benchmark suite and return the structured report."""
+    import torch
+    import torch.nn.functional as F
+    import w4a16_triton as w4
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("w4a16-bench requires a CUDA GPU (torch.cuda.is_available() is False)")
+
+    shapes = resolve_shapes(args.preset, args.shapes)
+    batches = parse_batches(args.batch)
+    group_size = int(args.group_size)
+    if group_size <= 0 or group_size % 8 != 0:
+        raise ValueError(f"--group-size must be a positive multiple of 8, got {group_size}")
+
+    torch_dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
+    if torch_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        raise RuntimeError("bfloat16 is not supported on this CUDA device")
+
+    gpu_name = torch.cuda.get_device_name(0)
+    rows: list[dict] = []
+
+    with torch.inference_mode():
+        for name, k, n in shapes:
+            if k % group_size != 0:
+                raise ValueError(f"Shape {name} ({k}x{n}): K={k} is not divisible by group_size={group_size}")
+            w_dense = torch.randn((n, k), device="cuda", dtype=torch_dtype) * 0.02
+            lin = torch.nn.Linear(k, n, bias=False, device="cuda", dtype=torch_dtype)
+            lin.weight.data.copy_(w_dense)
+            q_mod = w4.W4A16Linear.from_linear(lin, group_size=group_size)
+
+            compiled_fn = None
+            if args.compare_compile:
+                def _dense_mm(x_in, w_in=w_dense):
+                    return F.linear(x_in, w_in)
+                compiled_fn = torch.compile(_dense_mm, mode='max-autotune')
+
+            for m in batches:
+                x = torch.randn((m, k), device="cuda", dtype=torch_dtype)
+
+                w4_us = _bench_cuda_fn(lambda: q_mod(x), args.warmup, args.iters)
+                eager_us = _bench_cuda_fn(lambda: F.linear(x, w_dense), args.warmup, args.iters)
+
+                n_bytes = effective_bytes(m, k, n, group_size, elem_bytes=2)
+                eff_gb_s = (n_bytes / (w4_us * 1e-6)) / 1e9 if w4_us > 0 else 0.0
+                sp_eager = eager_us / w4_us if w4_us > 0 else 0.0
+
+                row: dict = {
+                    "gpu": gpu_name,
+                    "dtype": args.dtype,
+                    "name": name,
+                    "K": k,
+                    "N": n,
+                    "M": m,
+                    "group_size": group_size,
+                    "w4a16_us": round(w4_us, 3),
+                    "effective_gb_s": round(eff_gb_s, 3),
+                    "eager_us": round(eager_us, 3),
+                    "speedup_vs_eager": round(sp_eager, 3),
+                }
+                if compiled_fn is not None:
+                    comp_us = _bench_cuda_fn(lambda: compiled_fn(x), max(args.warmup, 5), args.iters)
+                    row["compile_us"] = round(comp_us, 3)
+                    row["speedup_vs_compile"] = round(comp_us / w4_us, 3) if w4_us > 0 else 0.0
+                rows.append(row)
+
+            del w_dense, lin, q_mod
+            torch.cuda.empty_cache()
+
+    meta = {
+        "gpu": gpu_name,
+        "dtype": args.dtype,
+        "preset": args.preset,
+        "group_size": group_size,
+        "warmup": int(args.warmup),
+        "iters": int(args.iters),
+        "compare_compile": bool(args.compare_compile),
+        "torch_version": torch.__version__,
+        "triton_available": w4.triton_available(),
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    report = build_json_report(meta, rows)
+    print(format_markdown_table(rows, include_compile=bool(args.compare_compile)))
+
+    if args.json:
+        out_path = os.path.abspath(args.json)
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(report, f, indent=2)
+            f.write("\n")
+        print(f"\nSaved JSON report to {out_path}")
+
+    return report
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="w4a16-bench",
+        description="Benchmark w4a16-triton INT4 weight-only decode kernels on CUDA GPUs.",
+    )
+    p.add_argument(
+        "--preset",
+        choices=["qwen0.5b", "llama8b", "qwen7b", "custom"],
+        default="qwen0.5b",
+        help="Model projection shape preset (default: qwen0.5b)",
+    )
+    p.add_argument(
+        "--shapes",
+        default=None,
+        help="Comma-separated KxN (or label:KxN) shapes; required for --preset custom",
+    )
+    p.add_argument(
+        "--batch",
+        default="1,4,8",
+        help="Comma-separated batch sizes M (default: 1,4,8)",
+    )
+    p.add_argument(
+        "--dtype",
+        choices=["fp16", "bf16"],
+        default="fp16",
+        help="Activation/scale dtype (default: fp16)",
+    )
+    p.add_argument(
+        "--group-size",
+        type=int,
+        default=128,
+        help="INT4 quantization group size (default: 128)",
+    )
+    p.add_argument(
+        "--warmup",
+        type=int,
+        default=10,
+        help="Warmup iterations per shape/batch (default: 10)",
+    )
+    p.add_argument(
+        "--iters",
+        type=int,
+        default=50,
+        help="Timed iterations per shape/batch (default: 50)",
+    )
+    p.add_argument(
+        "--compare-compile",
+        action="store_true",
+        help="Also benchmark torch.compile(mode='max-autotune') dense baseline",
+    )
+    p.add_argument(
+        "--json",
+        default=None,
+        help="Optional output path to write JSON benchmark report",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    try:
+        run_benchmark(args)
+    except (ValueError, RuntimeError) as exc:
+        print(f"w4a16-bench: error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

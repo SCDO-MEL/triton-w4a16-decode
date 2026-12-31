@@ -2,6 +2,21 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v1.3.0
+
+- Added `w4a16-bench` (`w4a16_bench.py`), a zero-extra-dependency GPU benchmark CLI registered in `[project.scripts]` and shipped inside the wheel (`--preset qwen0.5b|qwen7b|llama8b|custom`, `--shapes KxN,...`, `--batch 1,4,8`, `--dtype fp16|bf16`, `--group-size`, `--warmup`, `--iters`, `--compare-compile`, `--json`). Prints a Markdown table with latency, effective GB/s, and speedup vs eager (and optional `torch.compile(mode='max-autotune')`).
+- Completed end-to-end `bfloat16` (`--dtype bf16` / `torch.bfloat16`) support across `W4A16Linear`, `Int8StaticCache`, `CUDAGraphDecoder`, `load_w4a16_checkpoint` / `from_checkpoint` (native, AutoAWQ, and GPTQ including `desc_act=True`), and `w4a16-serve`. Exposed `dtype` (`fp16` / `bf16`) in `GET /health` and `GET /metrics`.
+- Fixed `CUDAGraphDecoder` initialization with Hugging Face `StaticCache` (`transformers` 5.x) by resetting `self.cache` before chunked-prefill warmup and graph capture so small `max_cache_len` values never overflow `cumulative_length`.
+- Verified batched INT8 KV-cache serving (`w4a16-serve --max-batch-size 4 --kv-cache-dtype int8`) in both `fp16` and `bf16`.
+- Added PyPI-ready packaging metadata (`pyproject.toml` `[project.urls]` / `w4a16-bench`), `twine check dist/*` validation in `.github/workflows/ci.yml`, and an OIDC Trusted Publishing `publish-pypi` job in `.github/workflows/release.yml` (gated by `vars.PYPI_PUBLISH_ENABLED == 'true'` or manual `workflow_dispatch` `publish_pypi=true`).
+- Verified on RTX 4060 with `Qwen/Qwen2.5-0.5B-Instruct` (`g=128`, `bench_v130_bf16_cli.json`):
+  - `w4a16-bench --preset qwen0.5b --batch 1,4,8`: up to **2.36x** vs eager in `fp16` (`gate_up` `896x4864` `M=1`: 23.0 us vs 54.3 us, 101.0 GB/s) and up to **1.89x** vs eager in `bf16` (`gate_up` `M=1`: 28.7 us vs 54.3 us, 81.2 GB/s; `down_proj` `M=1`: 36.4 us vs 50.2 us, 1.38x).
+  - Native `from_checkpoint(..., dtype=torch.bfloat16)`: 168/168 `W4A16Linear` layers in `bfloat16`, 0 leftover meta tensors, peak load VRAM 647.29 MB (2.605 s), exact `0.0` max dequantized weight diff, 0 NaN logits, and 19/19 greedy decode match.
+  - Live `w4a16-serve --max-batch-size 4 --kv-cache-dtype int8` (4 concurrent `/v1/chat/completions`, `max_tokens=64`, 2 SSE + 2 JSON, shared GPU):
+    - `fp16`: 7.63 tok/s (`B=1`, 21.89 s) -> 18.69 tok/s (`B=4`, 8.08 s, **2.45x**), avg client TTFT -58.4%, peak VRAM 946.37 MB (-30.8% vs FP16 KV).
+    - `bf16`: 7.35 tok/s (`B=1`, 21.63 s) -> 18.69 tok/s (`B=4`, 8.08 s, **2.54x**), avg client TTFT -53.6%, peak VRAM 873.09 MB (-36.2% vs FP16 KV).
+- Regression: 86 CPU tests passed across 7 `PYTHONHASHSEED` values, `check_fused.py` passed 64/64, and `test_checkpoint.py` reported `ALL_OK True`.
+
 ## v1.2.0
 
 - Added dynamic concurrent request micro-batching to `w4a16-serve` and `W4A16ServerEngine` via `--max-batch-size <int>` (default `1` for backward compatibility) and `--batch-wait-ms <float>` (default `10.0`).

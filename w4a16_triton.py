@@ -1323,7 +1323,7 @@ def _assign_tensor(model: nn.Module, name: str, tensor: torch.Tensor, kind: str 
         raise KeyError(f"checkpoint tensor {name} has no matching parameter or buffer in the model")
 
 
-def load_w4a16_checkpoint(model: nn.Module, path: str, device=None) -> nn.Module:
+def load_w4a16_checkpoint(model: nn.Module, path: str, device=None, dtype: torch.dtype | None = None) -> nn.Module:
     """Load a checkpoint written by save_w4a16_checkpoint into a model with the same architecture.
 
     model may be the original fp16 model (for example loaded on CPU) or a model
@@ -1334,19 +1334,21 @@ def load_w4a16_checkpoint(model: nn.Module, path: str, device=None) -> nn.Module
     norms, lm_head) are read straight onto device (CPU when device is None).
     Tied tensors are re-tied. Returns model.
     """
+    if dtype is not None and dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError(f"dtype must be float16 or bfloat16, got {dtype}")
     manifest, tensors = _read_checkpoint(path, device)
     target = torch.device("cpu") if device is None else torch.device(device)
 
     for full, spec in manifest["quantized_modules"].items():
         parent, child = _resolve_parent(model, full)
         old = getattr(parent, child)
-        dtype = getattr(torch, spec["dtype"])
+        mod_dtype = dtype if dtype is not None else getattr(torch, spec["dtype"])
         if isinstance(old, W4A16Linear):
             if (old.in_features, old.out_features, old.group_size) != (spec["in_features"], spec["out_features"], spec["group_size"]):
                 raise ValueError(f"{full}: checkpoint shape/group size does not match the existing W4A16Linear")
             mod = old
             if spec["has_input_scale"] and mod.input_scale is None:
-                mod.register_buffer("input_scale", torch.empty(spec["in_features"], dtype=dtype, device=target))
+                mod.register_buffer("input_scale", torch.empty(spec["in_features"], dtype=mod_dtype, device=target))
             if spec.get("has_in_perm") and mod.in_perm is None:
                 mod.register_buffer("in_perm", torch.empty(spec["in_features"], dtype=torch.long, device=target))
         elif isinstance(old, nn.Linear):
@@ -1354,9 +1356,9 @@ def load_w4a16_checkpoint(model: nn.Module, path: str, device=None) -> nn.Module
                 raise ValueError(f"{full}: checkpoint expects Linear {spec['in_features']}->{spec['out_features']}, "
                                  f"model has {old.in_features}->{old.out_features}")
             mod = W4A16Linear(spec["in_features"], spec["out_features"], bias=spec["bias"],
-                              group_size=spec["group_size"], dtype=dtype, device=target,
+                              group_size=spec["group_size"], dtype=mod_dtype, device=target,
                               prefill_threshold=spec.get("prefill_threshold", PREFILL_M_THRESHOLD),
-                              input_scale=(torch.empty(spec["in_features"], dtype=dtype, device=target)
+                              input_scale=(torch.empty(spec["in_features"], dtype=mod_dtype, device=target)
                                            if spec["has_input_scale"] else None),
                               in_perm=(torch.empty(spec["in_features"], dtype=torch.long, device=target)
                                        if spec.get("has_in_perm") else None))
@@ -1368,7 +1370,10 @@ def load_w4a16_checkpoint(model: nn.Module, path: str, device=None) -> nn.Module
     kinds = manifest.get("tensor_kinds", {})
     loaded = {}
     for name, t in tensors.items():
-        t = t.to(target)
+        if dtype is not None and t.is_floating_point():
+            t = t.to(device=target, dtype=dtype)
+        else:
+            t = t.to(target)
         _assign_tensor(model, name, t, kinds.get(name))
         loaded[name] = t
     for alias, primary in manifest.get("tied_tensors", {}).items():
@@ -1989,7 +1994,7 @@ def from_checkpoint(
                 raise ValueError(
                     f"Cannot construct model skeleton for {path}: no config.json or base_model in manifest"
                 )
-    return load_w4a16_checkpoint(model, path, device=device)
+    return load_w4a16_checkpoint(model, path, device=device, dtype=dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -2898,6 +2903,8 @@ class CUDAGraphDecoder:
                 for sz in self.prefill_chunk_sizes:
                     sin, spos = prefill_inputs[sz]
                     for _ in range(max(1, int(warmup_steps))):
+                        if hasattr(self.cache, "reset"):
+                            self.cache.reset()
                         model(
                             input_ids=sin,
                             past_key_values=self.cache,
@@ -2911,6 +2918,8 @@ class CUDAGraphDecoder:
             # Capture largest chunk first into a single shared graph memory pool for minimal VRAM.
             pool = torch.cuda.graphs.graph_pool_handle()
             for sz in self.prefill_chunk_sizes:
+                if hasattr(self.cache, "reset"):
+                    self.cache.reset()
                 sin, spos = prefill_inputs[sz]
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=pool):
@@ -2926,6 +2935,8 @@ class CUDAGraphDecoder:
                 if self._prefill_graph is None:
                     self._prefill_graph = g
 
+            if hasattr(self.cache, "reset"):
+                self.cache.reset()
             self._graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(self._graph, pool=pool):
                 self._static_logits = model(

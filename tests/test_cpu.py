@@ -1856,3 +1856,260 @@ def test_serve_cli_batch_flags():
     custom = p.parse_args(["--model", "demo", "--max-batch-size", "4", "--batch-wait-ms", "15.5"])
     assert custom.max_batch_size == 4
     assert custom.batch_wait_ms == 15.5
+
+
+# ---------------------------------------------------------------------------
+# v1.3.0 tests: w4a16-bench CLI, end-to-end bfloat16 on CPU, serve --dtype bf16
+# ---------------------------------------------------------------------------
+
+
+def test_bench_cli_parser_and_presets():
+    import w4a16_bench as bench
+
+    p = bench.build_arg_parser()
+    defaults = p.parse_args([])
+    assert defaults.preset == "qwen0.5b"
+    assert defaults.shapes is None
+    assert defaults.batch == "1,4,8"
+    assert defaults.dtype == "fp16"
+    assert defaults.group_size == 128
+    assert defaults.warmup == 10
+    assert defaults.iters == 50
+    assert defaults.compare_compile is False
+    assert defaults.json is None
+
+    custom = p.parse_args([
+        "--preset", "custom",
+        "--shapes", "proj1:512x256,1024x512",
+        "--batch", "1,4,16",
+        "--dtype", "bf16",
+        "--group-size", "64",
+        "--warmup", "3",
+        "--iters", "10",
+        "--compare-compile",
+        "--json", "/tmp/out.json",
+    ])
+    assert custom.preset == "custom"
+    assert custom.dtype == "bf16"
+    assert custom.group_size == 64
+    assert custom.compare_compile is True
+    assert custom.json == "/tmp/out.json"
+    assert bench.resolve_shapes(custom.preset, custom.shapes) == [
+        ("proj1", 512, 256),
+        ("1024x512", 1024, 512),
+    ]
+    assert bench.parse_batches(custom.batch) == [1, 4, 16]
+
+    for preset_name in ("qwen0.5b", "qwen7b", "llama8b"):
+        shapes = bench.resolve_shapes(preset_name, None)
+        assert len(shapes) == 4
+        for label, k, n in shapes:
+            assert label and k % 128 == 0 and n > 0
+
+    with pytest.raises(ValueError):
+        bench.resolve_shapes("custom", None)
+    with pytest.raises(ValueError):
+        bench.parse_shapes("bad_shape")
+    with pytest.raises(ValueError):
+        bench.parse_batches("0,1")
+
+
+def test_bench_formatting_and_cpu_graceful_exit(monkeypatch, capsys):
+    import w4a16_bench as bench
+
+    n_bytes = bench.effective_bytes(m=4, k=896, n=896, group_size=128, elem_bytes=2)
+    assert n_bytes == (896 // 8) * 896 * 4 + 2 * (896 // 128) * 896 * 2 + (4 * 896 + 4 * 896) * 2
+
+    rows = [
+        {
+            "gpu": "Test GPU",
+            "dtype": "bf16",
+            "name": "q_proj",
+            "K": 896,
+            "N": 896,
+            "M": 1,
+            "group_size": 128,
+            "w4a16_us": 42.5,
+            "effective_gb_s": 120.4,
+            "eager_us": 65.0,
+            "speedup_vs_eager": 1.53,
+            "compile_us": 51.2,
+            "speedup_vs_compile": 1.20,
+        }
+    ]
+    md = bench.format_markdown_table(rows, include_compile=False)
+    assert "| GPU | Dtype | Shape (KxN) | M | W4A16 (us) | Eff. GB/s | Eager (us) | vs Eager |" in md
+    assert "q_proj (896x896)" in md
+    assert "Compile (us)" not in md
+
+    md_comp = bench.format_markdown_table(rows, include_compile=True)
+    assert "Compile (us)" in md_comp
+    assert "51.2" in md_comp
+    assert "1.20x" in md_comp
+
+    rep = bench.build_json_report({"gpu": "Test GPU", "dtype": "bf16"}, rows)
+    assert rep["meta"]["dtype"] == "bf16"
+    assert len(rep["results"]) == 1
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    rc = bench.main(["--preset", "qwen0.5b", "--batch", "1"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "requires a CUDA GPU" in err
+
+
+def test_bf16_w4a16_linear_and_int8_cache_cpu():
+    torch.manual_seed(130)
+    lin = nn.Linear(128, 64, bias=True, dtype=torch.bfloat16)
+    q = w4.W4A16Linear.from_linear(lin, group_size=64)
+    assert q.scales.dtype == torch.bfloat16
+    assert q.zeros.dtype == torch.bfloat16
+    assert q.bias.dtype == torch.bfloat16
+
+    x = torch.randn(3, 128, dtype=torch.bfloat16)
+    y = q(x)
+    assert y.dtype == torch.bfloat16
+    assert not torch.isnan(y).any()
+    ref = torch.nn.functional.linear(x, q.dequantized_weight().to(torch.bfloat16), q.bias)
+    assert (y - ref).abs().max().item() <= 1e-2
+
+    for batch_size in (1, 4):
+        for mode in ("symmetric", "asymmetric"):
+            for gs in (None, 16):
+                cache = w4.Int8StaticCache(
+                    num_hidden_layers=2,
+                    max_cache_len=32,
+                    quant_mode=mode,
+                    group_size=gs,
+                )
+                k = torch.randn(batch_size, 2, 6, 32, dtype=torch.bfloat16)
+                v = torch.randn(batch_size, 2, 6, 32, dtype=torch.bfloat16)
+                pos = torch.arange(6, dtype=torch.long)
+                ko, vo = cache.update(k, v, 0, {"cache_position": pos})
+                assert ko.dtype == torch.bfloat16
+                assert vo.dtype == torch.bfloat16
+                assert ko.shape == (batch_size, 2, 32, 32)
+                assert not torch.isnan(ko).any()
+                assert not torch.isnan(vo).any()
+
+
+def test_bf16_checkpoints_native_awq_gptq_cpu(tmp_path):
+    from safetensors.torch import save_file
+
+    class TinyBF16Model(nn.Module):
+        def __init__(self, dtype=torch.bfloat16):
+            super().__init__()
+            self.proj = nn.Linear(128, 64, bias=True, dtype=dtype)
+            self.norm = nn.LayerNorm(64, dtype=dtype)
+
+        def forward(self, x):
+            return self.norm(self.proj(x))
+
+    # 1. Native w4a16 checkpoint saved in fp16, loaded as bf16 via from_checkpoint(dtype=torch.bfloat16)
+    torch.manual_seed(131)
+    m_fp16 = TinyBF16Model(dtype=torch.float16).eval()
+    m_fp16, _ = w4.quantize_model_w4a16(m_fp16, group_size=64)
+    native_dir = tmp_path / "native_fp16"
+    w4.save_w4a16_checkpoint(m_fp16, str(native_dir))
+
+    skel = TinyBF16Model(dtype=torch.bfloat16).eval()
+    loaded_native = w4.from_checkpoint(str(native_dir), model=skel, device="cpu", dtype=torch.bfloat16)
+    assert isinstance(loaded_native.proj, w4.W4A16Linear)
+    assert loaded_native.proj.scales.dtype == torch.bfloat16
+    assert loaded_native.proj.zeros.dtype == torch.bfloat16
+    assert loaded_native.proj.bias.dtype == torch.bfloat16
+    assert loaded_native.norm.weight.dtype == torch.bfloat16
+    x = torch.randn(2, 128, dtype=torch.bfloat16)
+    out = loaded_native(x)
+    assert out.dtype == torch.bfloat16 and not torch.isnan(out).any()
+
+    # 2. AutoAWQ checkpoint loaded in bf16
+    awq_dir = tmp_path / "awq_bf16"
+    awq_dir.mkdir()
+    q_int = torch.randint(0, 16, (128, 64), dtype=torch.int32)
+    z_int = torch.randint(0, 16, (2, 64), dtype=torch.int32)
+    scales_fp16 = (torch.rand(2, 64, dtype=torch.float16) * 0.05 + 0.01).contiguous()
+    bias_fp16 = torch.randn(64, dtype=torch.float16)
+    save_file(
+        {
+            "proj.qweight": w4.pack_awq_int4(q_int),
+            "proj.qzeros": w4.pack_awq_int4(z_int),
+            "proj.scales": scales_fp16,
+            "proj.bias": bias_fp16,
+            "norm.weight": torch.ones(64, dtype=torch.float16),
+            "norm.bias": torch.zeros(64, dtype=torch.float16),
+        },
+        str(awq_dir / "model.safetensors"),
+    )
+    (awq_dir / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 64, "zero_point": True, "version": "gemm"}}),
+        encoding="utf-8",
+    )
+    loaded_awq = w4.from_checkpoint(str(awq_dir), model=TinyBF16Model(dtype=torch.bfloat16), device="cpu", dtype=torch.bfloat16)
+    assert loaded_awq.proj.scales.dtype == torch.bfloat16
+    assert loaded_awq.proj.zeros.dtype == torch.bfloat16
+    assert loaded_awq.proj.bias.dtype == torch.bfloat16
+    assert loaded_awq(x).dtype == torch.bfloat16
+
+    # 3. GPTQ checkpoint (desc_act=False and desc_act=True) loaded in bf16
+    for desc_act in (False, True):
+        gptq_dir = tmp_path / f"gptq_bf16_{int(desc_act)}"
+        gptq_dir.mkdir()
+        g_idx = torch.arange(128, dtype=torch.int32) // 64
+        if desc_act:
+            g_idx = g_idx[torch.randperm(128)]
+        save_file(
+            {
+                "proj.qweight": w4.pack_int4(q_int),
+                "proj.qzeros": w4.pack_int4((z_int - 1).clamp(min=0).t()).t().contiguous(),
+                "proj.scales": scales_fp16,
+                "proj.g_idx": g_idx,
+                "proj.bias": bias_fp16,
+                "norm.weight": torch.ones(64, dtype=torch.float16),
+                "norm.bias": torch.zeros(64, dtype=torch.float16),
+            },
+            str(gptq_dir / "model.safetensors"),
+        )
+        (gptq_dir / "config.json").write_text(
+            json.dumps({"quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": 64, "desc_act": desc_act, "sym": False}}),
+            encoding="utf-8",
+        )
+        loaded_gptq = w4.from_checkpoint(str(gptq_dir), model=TinyBF16Model(dtype=torch.bfloat16), device="cpu", dtype=torch.bfloat16)
+        assert loaded_gptq.proj.scales.dtype == torch.bfloat16
+        assert loaded_gptq.proj.zeros.dtype == torch.bfloat16
+        assert (loaded_gptq.proj.in_perm is not None) == desc_act
+        assert loaded_gptq(x).dtype == torch.bfloat16
+
+
+def test_serve_dtype_bf16_health_metrics_and_cli():
+    import w4a16_serve as srv
+
+    p = srv.build_arg_parser()
+    args = p.parse_args(["--model", "demo", "--dtype", "bf16"])
+    assert args.dtype == "bf16"
+
+    class DummyDec:
+        kv_cache_dtype = "int8"
+        kv_quant_mode = "asymmetric"
+        kv_group_size = None
+        max_cache_len = 256
+        prefill_chunk_size = None
+
+    class DummyTok:
+        eos_token_id = 2
+
+    eng = srv.W4A16ServerEngine(
+        decoder=DummyDec(),
+        tokenizer=DummyTok(),
+        model_name="demo-bf16",
+        dtype="bf16",
+    )
+    try:
+        h = eng.health_info()
+        m = eng.metrics_info()
+        assert h["dtype"] == "bf16"
+        assert m["dtype"] == "bf16"
+        assert h["kv_cache_dtype"] == "int8"
+        assert m["kv_cache_dtype"] == "int8"
+    finally:
+        eng.close()

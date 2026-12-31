@@ -2,6 +2,12 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: "Publish distributions to PyPI via OIDC Trusted Publishing"
+        required: false
+        type: boolean
+        default: false
   release:
     types: [published]
 
@@ -24,11 +30,18 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install pytest build safetensors numpy
+          python -m pip install pytest build twine safetensors numpy
       - name: Run CPU tests
         run: pytest -v tests/test_cpu.py
       - name: Build distributions
         run: python -m build
+      - name: Validate PyPI metadata
+        run: twine check dist/*
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
       - name: Upload distributions to the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -39,3 +52,19 @@ jobs:
           else
             echo "No release named $tag yet; distributions were built but not uploaded."
           fi
+
+  publish-pypi:
+    needs: build-and-upload
+    if: vars.PYPI_PUBLISH_ENABLED == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true)
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

@@ -4,6 +4,48 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v1.3.0: `w4a16-bench` CLI, end-to-end `bfloat16`, batched INT8 KV serving, and PyPI Trusted Publishing
+
+v1.3.0 ships a one-command GPU benchmark CLI (`w4a16-bench`), full end-to-end `bfloat16` support across kernels, checkpoints, and `w4a16-serve`, verified batched INT8 KV-cache serving, and PyPI-ready packaging with OIDC Trusted Publishing.
+
+```bash
+# Install from PyPI (once published) or directly from GitHub Releases wheel:
+pip install w4a16-triton
+
+# One-command GPU benchmark in FP16 or BF16:
+w4a16-bench --preset qwen0.5b --batch 1,4,8 --dtype fp16
+w4a16-bench --preset qwen0.5b --batch 1,4,8 --dtype bf16 --json bench_bf16.json
+
+# Serve in bfloat16 with batched INT8 KV cache:
+PYTORCH_ALLOC_CONF=backend:native PYTORCH_CUDA_ALLOC_CONF=backend:native \
+  w4a16-serve --checkpoint ./qwen05b-w4a16 --dtype bf16 --kv-cache-dtype int8 --max-batch-size 4 --port 8000
+```
+
+- **`w4a16-bench`**: supports `--preset qwen0.5b|qwen7b|llama8b|custom`, `--shapes KxN,...`, `--batch`, `--dtype fp16|bf16`, `--group-size`, `--warmup`, `--iters`, `--compare-compile`, and `--json`.
+- **End-to-end `bfloat16`**: `W4A16Linear`, `Int8StaticCache`, `CUDAGraphDecoder`, `from_checkpoint()` (native, AutoAWQ, and GPTQ including `desc_act=True`), and `w4a16-serve --dtype bf16` all run natively in `torch.bfloat16`. `GET /health` and `GET /metrics` report `dtype`.
+- **PyPI packaging & OIDC**: `ci.yml` runs `twine check dist/*` on every push, and `release.yml` includes an OIDC Trusted Publishing `publish-pypi` job (enabled via repository variable `PYPI_PUBLISH_ENABLED=true` or manual `workflow_dispatch` with `publish_pypi=true`).
+
+### Verified RTX 4060 results (Qwen/Qwen2.5-0.5B-Instruct, g=128, `bench_v130_bf16_cli.json`)
+
+**`w4a16-bench --preset qwen0.5b --batch 1,4,8` (`M=1` highlights):**
+
+| projection (`KxN`) | `fp16` W4A16 (us) | `fp16` vs eager | `bf16` W4A16 (us) | `bf16` vs eager |
+| --- | --- | --- | --- | --- |
+| `q_proj` (`896x896`) | 17.4 | 1.41x | 16.4 | 1.25x |
+| `gate_up` (`896x4864`) | 23.0 (101.0 GB/s) | **2.36x** | 28.7 (81.2 GB/s) | **1.89x** |
+| `down_proj` (`4864x896`) | 41.0 | 1.23x | 36.4 (64.0 GB/s) | **1.38x** |
+
+**End-to-end `bfloat16` `from_checkpoint()`:** 168/168 `W4A16Linear` layers loaded in `bfloat16`, 0 leftover meta tensors, peak load VRAM `647.29 MB` (`2.605 s`), `0.0` max dequantized weight diff, `0` NaN logits, and `19/19` greedy decode match.
+
+**Concurrent HTTP serving with INT8 KV cache (`--max-batch-size 4 --kv-cache-dtype int8`, 4 concurrent `/v1/chat/completions`, `max_tokens=64`, 2 SSE + 2 JSON, shared GPU):**
+
+| dtype | `B=1` serial | `B=4` batched | speedup | avg client TTFT | peak VRAM |
+| --- | --- | --- | --- | --- | --- |
+| `fp16` + INT8 KV | 7.63 tok/s (21.89 s) | **18.69 tok/s (8.08 s)** | **2.45x** | -58.4% | 946.37 MB (-30.8% vs FP16 KV) |
+| `bf16` + INT8 KV | 7.35 tok/s (21.63 s) | **18.69 tok/s (8.08 s)** | **2.54x** | -53.6% | 873.09 MB (-36.2% vs FP16 KV) |
+
+Regression checks: 86 CPU tests passed across 7 `PYTHONHASHSEED` values, `check_fused.py` passed 64/64, and `test_checkpoint.py` reported `ALL_OK True`.
+
 ## v1.2.0: Dynamic concurrent micro-batching and GPTQ `desc_act=True`
 
 v1.2.0 adds concurrent request micro-batching to `w4a16-serve` (`--max-batch-size`, `--batch-wait-ms`) and native support for GPTQ `desc_act=True` (`g_idx` activation-order) checkpoints.

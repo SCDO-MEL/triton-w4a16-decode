@@ -700,6 +700,7 @@ class W4A16ServerEngine:
         prefix_cache: bool = True,
         max_batch_size: int = 1,
         batch_wait_ms: float = 10.0,
+        dtype: str | None = None,
     ):
         max_batch_size = int(max_batch_size)
         if max_batch_size < 1:
@@ -711,6 +712,21 @@ class W4A16ServerEngine:
         self.prefix_cache = bool(prefix_cache)
         self.max_batch_size = max_batch_size
         self.batch_wait_ms = batch_wait_ms
+        if dtype is None:
+            inferred = "fp16"
+            model_obj = getattr(decoder, "model", None)
+            if model_obj is not None and hasattr(model_obj, "parameters"):
+                try:
+                    import torch
+                    for p in model_obj.parameters():
+                        if p.is_floating_point():
+                            inferred = "bf16" if p.dtype == torch.bfloat16 else "fp16"
+                            break
+                except Exception:
+                    pass
+            self.dtype = inferred
+        else:
+            self.dtype = "bf16" if str(dtype).lower() in ("bf16", "bfloat16") else "fp16"
         self.tokenizer = tokenizer
         self.model_name = model_name
         self.group_size = group_size
@@ -832,6 +848,7 @@ class W4A16ServerEngine:
             prefix_cache=prefix_cache,
             max_batch_size=max_batch_size,
             batch_wait_ms=batch_wait_ms,
+            dtype=dtype,
         )
 
 
@@ -906,7 +923,7 @@ class W4A16ServerEngine:
                 except Exception:
                     pass
                 model = w4.build_model_skeleton(cfg, dtype=torch_dtype)
-            model = w4.load_w4a16_checkpoint(model, checkpoint_dir, device=device)
+            model = w4.load_w4a16_checkpoint(model, checkpoint_dir, device=device, dtype=torch_dtype)
 
         detected_gs = next(
             (m.group_size for m in model.modules() if isinstance(m, w4.W4A16Linear)),
@@ -948,6 +965,7 @@ class W4A16ServerEngine:
             prefix_cache=prefix_cache,
             max_batch_size=max_batch_size,
             batch_wait_ms=batch_wait_ms,
+            dtype=dtype,
         )
         engine.loaded_from_checkpoint = True
         engine.checkpoint_format = ckpt_format
@@ -958,6 +976,7 @@ class W4A16ServerEngine:
         return {
             "status": "ok",
             "model": self.model_name,
+            "dtype": self.dtype,
             "kv_cache_dtype": getattr(self.decoder, "kv_cache_dtype", "fp16"),
             "kv_quant_mode": getattr(self.decoder, "kv_quant_mode", "asymmetric"),
             "kv_group_size": getattr(self.decoder, "kv_group_size", None),
@@ -1481,6 +1500,7 @@ class W4A16ServerEngine:
                 "completion_tokens_total": self._completion_tokens_total,
                 "avg_ttft_ms": round(avg_ttft, 3),
                 "avg_decode_tok_s": round(avg_decode, 3),
+                "dtype": self.dtype,
                 "kv_cache_dtype": getattr(self.decoder, "kv_cache_dtype", "fp16"),
                 "prefill_chunk_size": getattr(self.decoder, "prefill_chunk_size", None),
                 "loaded_from_checkpoint": bool(self.loaded_from_checkpoint),
