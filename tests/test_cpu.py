@@ -2564,3 +2564,487 @@ def test_from_checkpoint_hf_hub_repo_id_dispatch_and_offline_error(tmp_path, mon
     # 4. CLI --revision flag
     args = srv.build_arg_parser().parse_args(["--checkpoint", "acme/tiny-awq", "--revision", "main"])
     assert args.checkpoint == "acme/tiny-awq" and args.revision == "main"
+
+
+# ---------------------------------------------------------------------------
+# v1.5.0: Continuous batching (slot refill), json_schema, n>1, --api-key, cancel, timeout
+# ---------------------------------------------------------------------------
+
+
+import threading
+import time
+
+
+class _FakeContinuousTokenizer:
+    eos_token_id = 0
+    pad_token_id = 0
+    chat_template = None
+
+    def __init__(self, vocab=None):
+        self.vocab = vocab or {
+            0: "",
+            1: "A",
+            2: "B",
+            3: "C",
+            4: "D",
+            5: "E",
+            6: "F",
+            7: "G",
+            8: "H",
+            9: "{",
+            10: '"city":"Tokyo"',
+            11: "}",
+            12: " trailing",
+        }
+
+    def __call__(self, text, return_tensors=None):
+        # Encode prompt deterministically based on length / content tag
+        ids = [1 + (ord(ch) % 7) for ch in text[:12]] or [1]
+        return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(self.vocab.get(int(i), f"[{i}]") for i in ids if not (skip_special_tokens and int(i) == 0))
+
+
+class _FakeContinuousBatchedDecoder:
+    """Deterministic per-slot stateful fake decoder supporting prefill_slot & deactivate_slot."""
+
+    def __init__(self, batch_size=2, max_cache_len=64, vocab_size=16, step_delay_s=0.0, fixed_seq=None):
+        self.batch_size = batch_size
+        self.max_cache_len = max_cache_len
+        self.vocab_size = vocab_size
+        self.kv_cache_dtype = "int8"
+        self.device = torch.device("cpu")
+        self._pos = 0
+        self.step_delay_s = float(step_delay_s)
+        self.fixed_seq = list(fixed_seq) if fixed_seq is not None else None
+        self.slot_state = [None] * batch_size
+        self.prefill_slot_calls = 0
+        self.deactivate_calls = 0
+
+    def _next_logits_for_slot(self, b):
+        st = self.slot_state[b]
+        logits = torch.full((1, 1, self.vocab_size), -10.0)
+        if st is None:
+            logits[0, 0, 1] = 10.0
+            return logits
+        step = st["step"]
+        st["step"] += 1
+        if self.fixed_seq is not None:
+            tok = self.fixed_seq[step] if step < len(self.fixed_seq) else 0
+        else:
+            tok = 1 + ((st["seed"] + step) % 8)
+        logits[0, 0, tok] = 10.0
+        return logits
+
+    def prefill(self, input_ids, reuse_prefix=False, pad_lens=None, active_slots=None):
+        B, P = input_ids.shape
+        n_act = B if active_slots is None else int(active_slots)
+        self._pos = int(P)
+        out = torch.full((B, 1, self.vocab_size), -10.0)
+        for b in range(B):
+            if b < n_act:
+                pl = int(pad_lens[b]) if pad_lens is not None else 0
+                real_ids = input_ids[b, pl:].tolist()
+                self.slot_state[b] = {"seed": sum(real_ids) % 8, "step": 0}
+                out[b : b + 1] = self._next_logits_for_slot(b)
+            else:
+                self.slot_state[b] = None
+        return out
+
+    def prefill_slot(self, slot_idx, input_ids):
+        self.prefill_slot_calls += 1
+        real_ids = input_ids[0].tolist()
+        self.slot_state[slot_idx] = {"seed": sum(real_ids) % 8, "step": 0}
+        if input_ids.shape[1] > self._pos:
+            self._pos = int(input_ids.shape[1])
+        return self._next_logits_for_slot(slot_idx)
+
+    def deactivate_slot(self, slot_idx):
+        self.deactivate_calls += 1
+        self.slot_state[slot_idx] = None
+
+    def decode_one(self, next_tok):
+        if self.step_delay_s > 0.0:
+            time.sleep(self.step_delay_s)
+        self._pos += 1
+        out = torch.full((self.batch_size, 1, self.vocab_size), -10.0)
+        for b in range(self.batch_size):
+            out[b : b + 1] = self._next_logits_for_slot(b)
+        return out
+
+    def stream_generate(self, input_ids, max_new_tokens=16, **kwargs):
+        real_ids = input_ids[0].tolist()
+        seed = sum(real_ids) % 8
+        for step in range(max_new_tokens):
+            if self.step_delay_s > 0.0:
+                time.sleep(self.step_delay_s)
+            if self.fixed_seq is not None:
+                tok = self.fixed_seq[step] if step < len(self.fixed_seq) else 0
+            else:
+                tok = 1 + ((seed + step) % 8)
+            yield torch.tensor([[tok]], dtype=torch.long)
+
+
+def test_continuous_batching_slot_refill_and_exact_serial_match():
+    import concurrent.futures
+    import w4a16_serve as srv
+
+    tok = _FakeContinuousTokenizer()
+    prompts = [
+        ("short-1", 2),
+        ("long-1-longer-prompt", 8),
+        ("short-2-refill", 2),
+        ("long-2-refill", 6),
+    ]
+
+    # Serial B=1 reference outputs
+    ref_dec = _FakeContinuousBatchedDecoder(batch_size=1, max_cache_len=64)
+    ref_eng = srv.W4A16ServerEngine(
+        decoder=ref_dec, tokenizer=tok, model_name="fake-cb", max_batch_size=1, prefix_cache=False
+    )
+    serial_out = {}
+    for p, mtok in prompts:
+        req = srv.parse_chat_completion_request(
+            {"messages": [{"role": "user", "content": p}], "max_tokens": mtok, "temperature": 0.0},
+            default_model="fake-cb",
+        )
+        serial_out[p] = "".join(ev["text"] for ev in ref_eng.stream_chat(req) if ev["type"] == "delta")
+    ref_eng.close()
+
+    # Batched B=2 with continuous_batching=True
+    cb_dec = _FakeContinuousBatchedDecoder(batch_size=2, max_cache_len=64, step_delay_s=0.005)
+    cb_eng = srv.W4A16ServerEngine(
+        decoder=cb_dec,
+        tokenizer=tok,
+        model_name="fake-cb",
+        max_batch_size=2,
+        batch_wait_ms=25.0,
+        continuous_batching=True,
+    )
+    try:
+        def _call(p, mtok):
+            req = srv.parse_chat_completion_request(
+                {"messages": [{"role": "user", "content": p}], "max_tokens": mtok, "temperature": 0.0},
+                default_model="fake-cb",
+            )
+            return p, "".join(ev["text"] for ev in cb_eng.stream_chat(req) if ev["type"] == "delta")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_call, p, mtok) for p, mtok in prompts]
+            batched_out = dict(f.result() for f in futs)
+
+        assert batched_out == serial_out
+        m = cb_eng.metrics_info()
+        assert m["continuous_batching"] is True
+        assert m["slot_refills_total"] >= 2, f"Expected >=2 slot refills, got {m}"
+        assert cb_dec.prefill_slot_calls == m["slot_refills_total"]
+        prom = cb_eng.prometheus_metrics()
+        assert f"w4a16_slot_refills_total {m['slot_refills_total']}" in prom
+        assert "w4a16_cancelled_requests_total 0" in prom
+    finally:
+        cb_eng.close()
+
+    # Batched B=2 with continuous_batching=False => 0 slot refills
+    static_dec = _FakeContinuousBatchedDecoder(batch_size=2, max_cache_len=64, step_delay_s=0.002)
+    static_eng = srv.W4A16ServerEngine(
+        decoder=static_dec,
+        tokenizer=tok,
+        model_name="fake-cb",
+        max_batch_size=2,
+        batch_wait_ms=20.0,
+        continuous_batching=False,
+    )
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(
+                    lambda p, mtok: "".join(
+                        ev["text"]
+                        for ev in static_eng.stream_chat(
+                            srv.parse_chat_completion_request(
+                                {"messages": [{"role": "user", "content": p}], "max_tokens": mtok, "temperature": 0.0},
+                                default_model="fake-cb",
+                            )
+                        )
+                        if ev["type"] == "delta"
+                    ),
+                    p,
+                    mtok,
+                )
+                for p, mtok in prompts
+            ]
+            for f in futs:
+                f.result()
+        assert static_eng.metrics_info()["slot_refills_total"] == 0
+        assert static_dec.prefill_slot_calls == 0
+    finally:
+        static_eng.close()
+
+
+def test_json_schema_parsing_validation_and_balanced_stop():
+    import w4a16_serve as srv
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "city": {"type": "string", "minLength": 1},
+            "population_m": {"type": "number", "minimum": 0},
+            "rank": {"type": "integer"},
+            "capital": {"type": "boolean"},
+            "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "tier": {"type": "string", "enum": ["A", "B"]},
+        },
+        "required": ["city", "rank"],
+        "additionalProperties": False,
+    }
+    req = srv.parse_chat_completion_request(
+        {
+            "messages": [{"role": "user", "content": "Give Tokyo info"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "city_info", "schema": schema, "strict": True},
+            },
+        },
+        default_model="m",
+    )
+    assert req["response_format"] == "json_schema"
+    assert req["json_schema"]["name"] == "city_info"
+    assert req["json_schema"]["strict"] is True
+
+    prompt = srv.format_chat_prompt(
+        req["messages"],
+        response_format=req["response_format"],
+        json_schema=req["json_schema"],
+    )
+    assert "city_info" in prompt and '"required":["city","rank"]' in prompt
+
+    # Valid data
+    assert srv.validate_json_schema(
+        {"city": "Tokyo", "population_m": 14.0, "rank": 1, "capital": True, "tags": ["asia"], "tier": "A"},
+        schema,
+    ) == []
+    # Rejects bool as integer, missing required, additionalProperties, enum mismatch
+    errs = srv.validate_json_schema({"city": "Tokyo", "rank": True, "extra": 1, "tier": "Z"}, schema)
+    assert len(errs) >= 3
+    # Rejects malformed response_format
+    with pytest.raises(ValueError):
+        srv.normalize_response_format({"type": "json_schema", "json_schema": {"name": "bad"}})
+
+    # Balanced JSON detector handles nested & quoted braces
+    assert not srv._has_balanced_json_object('{"a": "}"')
+    assert srv._has_balanced_json_object('{"a": "}"}')
+    assert srv._has_balanced_json_object('{"a": {"b": 1}}')
+
+    # End-to-end balanced JSON early stop avoids emitting trailing token 12 (" trailing")
+    tok = _FakeContinuousTokenizer()
+    dec = _FakeContinuousBatchedDecoder(batch_size=1, fixed_seq=[9, 10, 11, 12, 12, 12])
+    eng = srv.W4A16ServerEngine(decoder=dec, tokenizer=tok, model_name="fake-json", max_batch_size=1)
+    try:
+        req2 = srv.parse_chat_completion_request(
+            {
+                "messages": [{"role": "user", "content": "city"}],
+                "max_tokens": 6,
+                "temperature": 0.0,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "city_only",
+                        "schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+                    },
+                },
+            },
+            default_model="fake-json",
+        )
+        events = list(eng.stream_chat(req2))
+        text = "".join(ev["text"] for ev in events if ev["type"] == "delta")
+        done = [ev for ev in events if ev["type"] == "done"][0]
+        assert json.loads(text) == {"city": "Tokyo"}
+        assert done["finish_reason"] == "stop"
+        assert done["completion_tokens"] == 3  # stopped immediately after '}'
+    finally:
+        eng.close()
+
+
+def test_multi_choice_n_json_and_sse():
+    import urllib.request
+    import w4a16_serve as srv
+
+    with pytest.raises(ValueError):
+        srv.parse_chat_completion_request({"messages": [{"role": "user", "content": "hi"}], "n": 0}, "m")
+    with pytest.raises(ValueError):
+        srv.parse_chat_completion_request({"messages": [{"role": "user", "content": "hi"}], "n": 9}, "m")
+    with pytest.raises(ValueError):
+        srv.parse_chat_completion_request({"messages": [{"role": "user", "content": "hi"}], "n": True}, "m")
+
+    tok = _FakeContinuousTokenizer()
+    dec = _FakeContinuousBatchedDecoder(batch_size=4, max_cache_len=64)
+    eng = srv.W4A16ServerEngine(decoder=dec, tokenizer=tok, model_name="fake-n", max_batch_size=4, batch_wait_ms=15.0)
+    server = srv.create_server(eng, host="127.0.0.1", port=0, quiet=True)
+    port = server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. Chat completions JSON n=3
+        body = json.dumps({
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "n": 3,
+        }).encode("utf-8")
+        req = urllib.request.Request(f"{base}/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        assert len(data["choices"]) == 3
+        assert [c["index"] for c in data["choices"]] == [0, 1, 2]
+        assert data["usage"]["completion_tokens"] == 12
+        assert data["usage"]["total_tokens"] == data["usage"]["prompt_tokens"] + 12
+
+        # 2. Chat completions SSE n=3 with stream_options.include_usage
+        body_s = json.dumps({
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 3,
+            "temperature": 0.0,
+            "n": 3,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }).encode("utf-8")
+        req_s = urllib.request.Request(f"{base}/v1/chat/completions", data=body_s, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req_s, timeout=5) as r:
+            raw_sse = r.read().decode("utf-8")
+        frames = [
+            json.loads(line[6:])
+            for line in raw_sse.splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        seen_indices = {c["index"] for f in frames for c in f["choices"]}
+        assert seen_indices == {0, 1, 2}
+        usage_frames = [f for f in frames if f.get("choices") == [] and "usage" in f]
+        assert len(usage_frames) == 1
+        assert usage_frames[0]["usage"]["completion_tokens"] == 9
+        assert "data: [DONE]" in raw_sse
+
+        # 3. Text completions JSON n=2
+        body_c = json.dumps({"prompt": "hi", "max_tokens": 3, "temperature": 0.0, "n": 2}).encode("utf-8")
+        req_c = urllib.request.Request(f"{base}/v1/completions", data=body_c, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req_c, timeout=5) as r:
+            dc = json.loads(r.read().decode("utf-8"))
+        assert len(dc["choices"]) == 2
+        assert dc["usage"]["completion_tokens"] == 6
+    finally:
+        server.shutdown()
+        server.server_close()
+        eng.close()
+        th.join(timeout=5)
+
+
+def test_api_key_auth_client_disconnect_cancel_and_timeout():
+    import http.client
+    import urllib.error
+    import urllib.request
+    import w4a16_serve as srv
+
+    tok = _FakeContinuousTokenizer()
+    dec = _FakeContinuousBatchedDecoder(batch_size=2, max_cache_len=64, step_delay_s=0.02)
+    eng = srv.W4A16ServerEngine(decoder=dec, tokenizer=tok, model_name="fake-sec", max_batch_size=2, batch_wait_ms=5.0)
+    server = srv.create_server(eng, host="127.0.0.1", port=0, quiet=True, api_key="top-secret-key")
+    port = server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. /health is exempt from auth
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+            assert r.status == 200
+
+        # 2. /v1/models and /metrics require Bearer token
+        for ep in ("/v1/models", "/metrics", "/metrics/prometheus"):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(f"{base}{ep}", timeout=5)
+            assert exc_info.value.code == 401
+            err_body = json.loads(exc_info.value.read().decode("utf-8"))
+            assert err_body["error"]["type"] == "authentication_error"
+
+        # Wrong key => 401
+        bad_req = urllib.request.Request(f"{base}/v1/models", headers={"Authorization": "Bearer wrong"})
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req, timeout=5)
+        assert exc_info.value.code == 401
+
+        # Correct key => 200
+        ok_req = urllib.request.Request(f"{base}/v1/models", headers={"Authorization": "Bearer top-secret-key"})
+        with urllib.request.urlopen(ok_req, timeout=5) as r:
+            assert r.status == 200
+
+        # 3. Mid-stream SSE client disconnect cancels slot cleanly
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        payload = json.dumps({
+            "messages": [{"role": "user", "content": "long stream"}],
+            "max_tokens": 40,
+            "temperature": 0.0,
+            "stream": True,
+        })
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=payload,
+            headers={"Content-Type": "application/json", "Authorization": "Bearer top-secret-key"},
+        )
+        resp = conn.getresponse()
+        assert resp.status == 200
+        # Read first line then abruptly drop connection
+        _ = resp.readline()
+        resp.close()
+        conn.close()
+
+        # Wait briefly for decode loop to observe disconnect and free slot
+        deadline = time.perf_counter() + 2.0
+        while time.perf_counter() < deadline:
+            m = eng.metrics_info()
+            if m["cancelled_requests_total"] >= 1 and m["active_requests"] == 0:
+                break
+            time.sleep(0.02)
+        m = eng.metrics_info()
+        assert m["cancelled_requests_total"] >= 1, f"Expected cancellation, got {m}"
+        assert m["active_requests"] == 0
+        assert f"w4a16_cancelled_requests_total {m['cancelled_requests_total']}" in eng.prometheus_metrics()
+    finally:
+        server.shutdown()
+        server.server_close()
+        eng.close()
+        th.join(timeout=5)
+
+    # 4. request_timeout_s cancels stalled requests with 504
+    slow_dec = _FakeContinuousBatchedDecoder(batch_size=1, max_cache_len=64, step_delay_s=0.05)
+    slow_eng = srv.W4A16ServerEngine(
+        decoder=slow_dec, tokenizer=tok, model_name="fake-to", max_batch_size=1, request_timeout_s=0.04
+    )
+    to_server = srv.create_server(slow_eng, host="127.0.0.1", port=0, quiet=True)
+    to_port = to_server.server_address[1]
+    to_th = threading.Thread(target=to_server.serve_forever, daemon=True)
+    to_th.start()
+    try:
+        body = json.dumps({"messages": [{"role": "user", "content": "slow"}], "max_tokens": 10, "temperature": 0.0}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{to_port}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc_info.value.code == 504
+        assert slow_eng.metrics_info()["cancelled_requests_total"] >= 1
+    finally:
+        to_server.shutdown()
+        to_server.server_close()
+        slow_eng.close()
+        to_th.join(timeout=5)
+
+    # 5. CLI flags parse cleanly
+    args = srv.build_arg_parser().parse_args([
+        "--model", "m", "--api-key", "k1", "--request-timeout-s", "12.5", "--no-continuous-batching"
+    ])
+    assert args.api_key == "k1"
+    assert args.request_timeout_s == 12.5
+    assert args.no_continuous_batching is True
