@@ -860,7 +860,8 @@ class W4A16Linear(nn.Module):
     def __init__(self, in_features: int, out_features: int, bias: bool = True,
                  group_size: int = GROUP_SIZE, dtype=torch.float16, device=None,
                  prefill_threshold: int = PREFILL_M_THRESHOLD,
-                 input_scale: torch.Tensor | None = None):
+                 input_scale: torch.Tensor | None = None,
+                 in_perm: torch.Tensor | None = None):
         super().__init__()
         assert in_features % group_size == 0
         self.in_features = in_features
@@ -887,6 +888,16 @@ class W4A16Linear(nn.Module):
             if sc.numel() != in_features:
                 raise ValueError(f"input_scale must have {in_features} elements, got {sc.numel()}")
             self.register_buffer("input_scale", sc)
+        # Optional input-channel permutation [K] (int64) for GPTQ desc_act=True.
+        # When set, packed weights are stored in group-sorted order and inputs
+        # are gathered via x.index_select(-1, in_perm) before the W4A16 matmul.
+        if in_perm is None:
+            self.register_buffer("in_perm", None)
+        else:
+            perm = in_perm.detach().reshape(-1).to(device=device, dtype=torch.long).contiguous()
+            if perm.numel() != in_features:
+                raise ValueError(f"in_perm must have {in_features} elements, got {perm.numel()}")
+            self.register_buffer("in_perm", perm)
 
     @classmethod
     def from_linear(cls, linear: nn.Linear, group_size: int = GROUP_SIZE):
@@ -905,14 +916,25 @@ class W4A16Linear(nn.Module):
             mod.bias.data.copy_(linear.bias.detach().to(dtype))
         return mod
 
-    def dequantized_weight(self):
-        """Dense weight [N, K] (nn.Linear layout)."""
+    def _dequantized_weight_packed(self):
+        """Dense weight [N, K] in the packed (possibly permuted) input-channel order."""
         return fast_dequant(self.qweight, self.scales, self.zeros, self.group_size, self.scales.dtype).t()
+
+    def dequantized_weight(self):
+        """Dense weight [N, K] (nn.Linear layout, original input-channel order)."""
+        w = fast_dequant(self.qweight, self.scales, self.zeros, self.group_size, self.scales.dtype)
+        if self.in_perm is not None:
+            w_orig = torch.empty_like(w)
+            w_orig.index_copy_(0, self.in_perm, w)
+            w = w_orig
+        return w.t()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         K = self.in_features
         if x.shape[-1] != K:
             raise ValueError(f"expected last dim {K}, got {x.shape[-1]}")
+        if self.in_perm is not None:
+            x = x.index_select(-1, self.in_perm)
         rows = x.numel() // K
         use_fallback = (
             (not x.is_cuda) or (not _HAS_TRITON) or rows > self.prefill_threshold
@@ -922,7 +944,7 @@ class W4A16Linear(nn.Module):
             # Prefill: dequantize + cuBLAS. Apply the AWQ scale in PyTorch.
             if self.input_scale is not None:
                 x = x * self.input_scale.to(dtype=x.dtype)
-            y = F.linear(x, self.dequantized_weight().to(x.dtype))
+            y = F.linear(x, self._dequantized_weight_packed().to(x.dtype))
         elif self.input_scale is not None and self.fuse_input_scale:
             # Decode: the AWQ scale is fused into the Triton kernel.
             y = w4a16_linear_op(x, self.qweight, self.scales, self.zeros, self.group_size,
@@ -1209,6 +1231,7 @@ def save_w4a16_checkpoint(model: nn.Module, path: str, meta: dict | None = None)
                 group_size=int(mod.group_size),
                 bias=mod.bias is not None,
                 has_input_scale=mod.input_scale is not None,
+                has_in_perm=mod.in_perm is not None,
                 dtype=_dtype_name(mod.scales.dtype),
                 prefill_threshold=int(mod.prefill_threshold),
             )
@@ -1324,6 +1347,8 @@ def load_w4a16_checkpoint(model: nn.Module, path: str, device=None) -> nn.Module
             mod = old
             if spec["has_input_scale"] and mod.input_scale is None:
                 mod.register_buffer("input_scale", torch.empty(spec["in_features"], dtype=dtype, device=target))
+            if spec.get("has_in_perm") and mod.in_perm is None:
+                mod.register_buffer("in_perm", torch.empty(spec["in_features"], dtype=torch.long, device=target))
         elif isinstance(old, nn.Linear):
             if (old.in_features, old.out_features) != (spec["in_features"], spec["out_features"]):
                 raise ValueError(f"{full}: checkpoint expects Linear {spec['in_features']}->{spec['out_features']}, "
@@ -1332,7 +1357,9 @@ def load_w4a16_checkpoint(model: nn.Module, path: str, device=None) -> nn.Module
                               group_size=spec["group_size"], dtype=dtype, device=target,
                               prefill_threshold=spec.get("prefill_threshold", PREFILL_M_THRESHOLD),
                               input_scale=(torch.empty(spec["in_features"], dtype=dtype, device=target)
-                                           if spec["has_input_scale"] else None))
+                                           if spec["has_input_scale"] else None),
+                              in_perm=(torch.empty(spec["in_features"], dtype=torch.long, device=target)
+                                       if spec.get("has_in_perm") else None))
             setattr(parent, child, mod)
         else:
             raise TypeError(f"{full}: expected nn.Linear or W4A16Linear, found {type(old).__name__}")
@@ -1519,14 +1546,23 @@ def repack_gptq_to_w4a16(
     group_size: int = GROUP_SIZE,
     sym: bool = False,
     dtype: torch.dtype | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Repack HuggingFace GPTQ (4-bit, desc_act=False) tensors into W4A16Linear (qweight, scales, zeros).
+    g_idx: torch.Tensor | None = None,
+    return_perm: bool = False,
+):
+    """Repack HuggingFace GPTQ (4-bit, desc_act=False or desc_act=True) tensors into W4A16Linear.
 
     GPTQ layout:
       qweight : int32 [K // 8, N] (8 uint4 values packed sequentially along K)
       qzeros  : int32 [K // group_size, N // 8] (8 uint4 values along N, with +1 offset)
       scales  : fp16/bf16 [K // group_size, N]
-      dequant : w = (q - z) * scale, where z = (unpacked_qzeros + 1) & 0xF
+      g_idx   : optional int32 [K] mapping each input channel k to its group (desc_act=True)
+      dequant : w[k, n] = (q[k, n] - z[g_idx[k], n]) * scale[g_idx[k], n]
+
+    When g_idx is non-monotonic, qweight is unpacked, reordered by
+    perm = argsort(g_idx, stable=True) into contiguous groups, and repacked;
+    the caller stores perm as W4A16Linear.in_perm. When return_perm=True,
+    returns (qweight, scales, zeros, in_perm); otherwise returns
+    (qweight, scales, zeros).
     """
     if qweight.ndim != 2:
         raise ValueError(f"GPTQ qweight must be 2D [K//8, N], got {tuple(qweight.shape)}")
@@ -1553,6 +1589,26 @@ def repack_gptq_to_w4a16(
     else:
         raise ValueError("GPTQ qzeros is required when sym=False")
 
+    in_perm: torch.Tensor | None = None
+    if g_idx is not None:
+        if g_idx.ndim != 1 or g_idx.shape[0] != K:
+            raise ValueError(f"GPTQ g_idx must be 1D of length {K}, got {tuple(g_idx.shape)}")
+        g_idx_i64 = g_idx.to(torch.int64)
+        expected = torch.arange(K, device=g_idx_i64.device, dtype=torch.int64) // group_size
+        if not torch.equal(g_idx_i64, expected):
+            perm = torch.argsort(g_idx_i64, stable=True)
+            if not torch.equal(g_idx_i64.index_select(0, perm), expected):
+                raise ValueError(
+                    f"GPTQ g_idx does not partition K={K} channels into "
+                    f"{n_groups} equal groups of size {group_size}"
+                )
+            q_unpacked = unpack_gptq_qweight(w4_qweight)
+            q_reordered = q_unpacked.index_select(0, perm.to(device=q_unpacked.device))
+            w4_qweight = pack_int4(q_reordered).contiguous()
+            in_perm = perm.to(device=w4_qweight.device, dtype=torch.long).contiguous()
+
+    if return_perm:
+        return w4_qweight, w4_scales, w4_zeros, in_perm
     return w4_qweight, w4_scales, w4_zeros
 
 
@@ -1620,8 +1676,6 @@ def _parse_gptq_quant_config(cfg: dict) -> dict:
     if bits != 4:
         raise ValueError(f"Unsupported GPTQ bits={bits}; only 4-bit checkpoints are supported")
     desc_act = bool(qcfg.get("desc_act", False))
-    if desc_act:
-        raise ValueError("Unsupported GPTQ desc_act=True (act-order); only desc_act=False is supported")
     group_size = int(qcfg.get("group_size", GROUP_SIZE))
     if group_size <= 0 or group_size % 8 != 0:
         raise ValueError(f"Unsupported GPTQ group_size={group_size}; must be positive and divisible by 8")
@@ -1741,7 +1795,8 @@ def _load_hf_quantized_checkpoint(
         raise ValueError(f"No .qweight tensors found in {method.upper()} checkpoint at {path}")
 
     # Determine expected keys per quantized module so we can repack as soon as ready.
-    quant_suffixes = ("qweight", "qzeros", "scales", "bias")
+    use_g_idx = method == "gptq" and bool(qspec.get("desc_act", False))
+    quant_suffixes = ("qweight", "qzeros", "scales", "bias", "g_idx") if use_g_idx else ("qweight", "qzeros", "scales", "bias")
     expected_per_mod: dict[str, set[str]] = {m: set() for m in quant_modules}
     key_to_quant_mod: dict[str, tuple[str, str]] = {}
     ignored_keys: set[str] = set()
@@ -1780,6 +1835,7 @@ def _load_hf_quantized_checkpoint(
         qz = parts.get("qzeros")
         bias = parts.get("bias")
 
+        in_perm: torch.Tensor | None = None
         if method == "awq":
             w4_qw, w4_sc, w4_z = repack_awq_to_w4a16(
                 qw, sc, qz,
@@ -1788,11 +1844,16 @@ def _load_hf_quantized_checkpoint(
                 dtype=out_dtype,
             )
         else:
-            w4_qw, w4_sc, w4_z = repack_gptq_to_w4a16(
+            g_idx = parts.get("g_idx") if use_g_idx else None
+            if use_g_idx and g_idx is None:
+                raise ValueError(f"{mod_name}: GPTQ desc_act=True checkpoint is missing {mod_name}.g_idx")
+            w4_qw, w4_sc, w4_z, in_perm = repack_gptq_to_w4a16(
                 qw, sc, qz,
                 group_size=group_size,
                 sym=qspec["sym"],
                 dtype=out_dtype,
+                g_idx=g_idx,
+                return_perm=True,
             )
 
         K = w4_qw.shape[0] * 8
@@ -1807,6 +1868,7 @@ def _load_hf_quantized_checkpoint(
             group_size=group_size,
             dtype=out_dtype,
             device=target,
+            in_perm=in_perm.to(target) if in_perm is not None else None,
         )
         w4_mod.qweight.copy_(w4_qw.to(target))
         w4_mod.scales.copy_(w4_sc.to(target))
@@ -2774,8 +2836,28 @@ class CUDAGraphDecoder:
             else:
                 from transformers import StaticCache
                 self.cache = StaticCache(config=model.config, max_cache_len=self.max_cache_len)
+            model_dtype = next((p.dtype for p in model.parameters() if p.is_floating_point()), torch.float16)
+            self._model_dtype = model_dtype
+            self._mask_min_val = float(torch.finfo(model_dtype).min)
+            self._batched_pos_ids: torch.Tensor | None = None
+            self._batched_active_slots: int = int(self.batch_size)
             self._static_input_ids = torch.zeros((self.batch_size, 1), dtype=torch.long, device=self.device)
             self._static_cache_position = torch.zeros((1,), dtype=torch.long, device=self.device)
+            self._static_position_ids: torch.Tensor | None = (
+                torch.zeros((self.batch_size, 1), dtype=torch.long, device=self.device)
+                if self.batch_size > 1
+                else None
+            )
+            self._static_attention_mask: torch.Tensor | None = (
+                torch.zeros((self.batch_size, 1, 1, self.max_cache_len), dtype=model_dtype, device=self.device)
+                if self.batch_size > 1
+                else None
+            )
+            decode_extra = (
+                {"position_ids": self._static_position_ids, "attention_mask": self._static_attention_mask}
+                if self.batch_size > 1
+                else {}
+            )
             self._prefill_graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
             self._prefill_graph: torch.cuda.CUDAGraph | None = None
             self._prefill_arange: torch.Tensor | None = (
@@ -2798,6 +2880,7 @@ class CUDAGraphDecoder:
                 past_key_values=self.cache,
                 cache_position=self._static_cache_position,
                 use_cache=True,
+                **decode_extra,
             )
 
             # Warm up ALL kernels/workspaces (1-token + chunked prefill) on a side stream before capture.
@@ -2810,6 +2893,7 @@ class CUDAGraphDecoder:
                         past_key_values=self.cache,
                         cache_position=self._static_cache_position,
                         use_cache=True,
+                        **decode_extra,
                     )
                 for sz in self.prefill_chunk_sizes:
                     sin, spos = prefill_inputs[sz]
@@ -2849,6 +2933,7 @@ class CUDAGraphDecoder:
                     past_key_values=self.cache,
                     cache_position=self._static_cache_position,
                     use_cache=True,
+                    **decode_extra,
                 ).logits
         torch.cuda.synchronize(self.device)
         self.capture_s = _time.perf_counter() - t0
@@ -2882,7 +2967,14 @@ class CUDAGraphDecoder:
         self._pos = 0
 
     @torch.inference_mode()
-    def prefill(self, input_ids: torch.Tensor, reuse_prefix: bool = False) -> torch.Tensor:
+    def prefill(
+        self,
+        input_ids: torch.Tensor,
+        reuse_prefix: bool = False,
+        *,
+        pad_lens: Sequence[int] | None = None,
+        active_slots: int | None = None,
+    ) -> torch.Tensor:
         """Prefill input_ids [B, prompt_len] into the static cache and return last-token logits [B, 1, V].
 
         With reuse_prefix=True and B == 1, the longest common prefix between the tokens
@@ -2944,14 +3036,66 @@ class CUDAGraphDecoder:
             extra = {"logits_to_keep": 1} if self._prefill_last_logits else {}
             run_ids = input_ids[:, lcp:] if lcp > 0 else input_ids
             prefill_pos = torch.arange(lcp, seq_len, device=self.device, dtype=torch.long)
-            out = self.model(
-                input_ids=run_ids,
-                past_key_values=self.cache,
-                cache_position=prefill_pos,
-                position_ids=prefill_pos.unsqueeze(0),
-                use_cache=True,
-                **extra,
-            )
+            if self.batch_size > 1:
+                B = self.batch_size
+                n_active = B if active_slots is None else max(1, min(int(active_slots), B))
+                if pad_lens is None:
+                    pl_list = [0] * B
+                else:
+                    pl_list = [int(x) for x in pad_lens]
+                    if len(pl_list) != B:
+                        raise ValueError(f"pad_lens length {len(pl_list)} != batch_size {B}")
+                pos_ids = torch.zeros((B, seq_len), dtype=torch.long, device=self.device)
+                prefill_mask = torch.full(
+                    (B, 1, seq_len, self.max_cache_len),
+                    self._mask_min_val,
+                    dtype=self._model_dtype,
+                    device=self.device,
+                )
+                causal = torch.triu(
+                    torch.full((seq_len, seq_len), self._mask_min_val, dtype=self._model_dtype, device=self.device),
+                    diagonal=1,
+                )
+                diag_idx = torch.arange(seq_len, device=self.device)
+                self._static_attention_mask.fill_(self._mask_min_val)
+                cur_pos_list = []
+                for b in range(B):
+                    if b < n_active:
+                        pl = pl_list[b]
+                        if pl < 0 or pl >= seq_len:
+                            raise ValueError(f"invalid pad_len {pl} for seq_len {seq_len}")
+                        real_len = seq_len - pl
+                        pos_ids[b, pl:] = torch.arange(real_len, device=self.device, dtype=torch.long)
+                        prefill_mask[b, 0, :, :seq_len] = causal
+                        if pl > 0:
+                            prefill_mask[b, 0, :, :pl] = self._mask_min_val
+                            prefill_mask[b, 0, diag_idx[:pl], diag_idx[:pl]] = 0.0
+                        self._static_attention_mask[b, 0, 0, pl:seq_len] = 0.0
+                        cur_pos_list.append(real_len)
+                    else:
+                        prefill_mask[b, 0, diag_idx, diag_idx] = 0.0
+                        self._static_attention_mask[b, 0, 0, 0] = 0.0
+                        cur_pos_list.append(0)
+                self._batched_pos_ids = torch.tensor(cur_pos_list, dtype=torch.long, device=self.device).unsqueeze(1)
+                self._batched_active_slots = n_active
+                out = self.model(
+                    input_ids=run_ids,
+                    past_key_values=self.cache,
+                    cache_position=prefill_pos,
+                    position_ids=pos_ids,
+                    attention_mask=prefill_mask,
+                    use_cache=True,
+                    **extra,
+                )
+            else:
+                out = self.model(
+                    input_ids=run_ids,
+                    past_key_values=self.cache,
+                    cache_position=prefill_pos,
+                    position_ids=prefill_pos.unsqueeze(0),
+                    use_cache=True,
+                    **extra,
+                )
             self._last_prefill_mode = "eager"
             result_logits = out.logits[:, -1:, :]
 
@@ -2973,11 +3117,24 @@ class CUDAGraphDecoder:
             token_ids = token_ids.to(self.device)
         self._static_input_ids.copy_(token_ids)
         self._static_cache_position.fill_(pos)
+        extra = {}
+        if self.batch_size > 1:
+            self._static_attention_mask[:self._batched_active_slots, 0, 0, pos] = 0.0
+            if self._batched_pos_ids is None:
+                self._static_position_ids.fill_(pos)
+            else:
+                self._static_position_ids.copy_(self._batched_pos_ids)
+                self._batched_pos_ids.add_(1)
+            extra = {
+                "position_ids": self._static_position_ids,
+                "attention_mask": self._static_attention_mask,
+            }
         logits = self.model(
             input_ids=self._static_input_ids,
             past_key_values=self.cache,
             cache_position=self._static_cache_position,
             use_cache=True,
+            **extra,
         ).logits
         self._pos = pos + 1
         if self.batch_size == 1:
@@ -2991,8 +3148,17 @@ class CUDAGraphDecoder:
         pos = self._pos if position is None else int(position)
         if pos >= self.max_cache_len:
             raise ValueError(f"decode position {pos} exceeds max_cache_len {self.max_cache_len}")
+        if token_ids.device != self.device:
+            token_ids = token_ids.to(self.device)
         self._static_input_ids.copy_(token_ids)
         self._static_cache_position.fill_(pos)
+        if self.batch_size > 1:
+            self._static_attention_mask[:self._batched_active_slots, 0, 0, pos] = 0.0
+            if self._batched_pos_ids is None:
+                self._static_position_ids.fill_(pos)
+            else:
+                self._static_position_ids.copy_(self._batched_pos_ids)
+                self._batched_pos_ids.add_(1)
         self._graph.replay()
         self._pos = pos + 1
         if self.batch_size == 1:
@@ -3155,7 +3321,7 @@ class CUDAGraphDecoder:
         if self._closed:
             return
         self._closed = True
-        for attr in ("_graph", "_prefill_graph", "_prefill_graphs", "_prefill_arange", "_static_logits", "_static_input_ids", "_static_cache_position", "cache"):
+        for attr in ("_graph", "_prefill_graph", "_prefill_graphs", "_prefill_arange", "_static_logits", "_static_input_ids", "_static_cache_position", "_static_position_ids", "_static_attention_mask", "_batched_pos_ids", "cache"):
             if hasattr(self, attr):
                 delattr(self, attr)
 

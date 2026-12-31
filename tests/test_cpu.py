@@ -1485,8 +1485,8 @@ def test_checkpoint_autodetect_and_validation_errors(tmp_path):
 
     # Unsupported GPTQ configs
     for bad_qcfg, match in [
-        ({"quant_method": "gptq", "bits": 4, "desc_act": True, "group_size": 128}, "desc_act=True"),
         ({"quant_method": "gptq", "bits": 8, "desc_act": False, "group_size": 128}, "bits=8"),
+        ({"quant_method": "gptq", "bits": 4, "desc_act": False, "group_size": 12}, "group_size=12"),
     ]:
         d = tmp_path / f"bad_gptq_{match}"
         d.mkdir()
@@ -1515,3 +1515,344 @@ def test_serve_health_and_metrics_expose_checkpoint_format():
     eng.checkpoint_format = "awq"
     assert eng.health_info()["checkpoint_format"] == "awq"
     assert eng.metrics_info()["checkpoint_format"] == "awq"
+@pytest.mark.parametrize("sym", [False, True])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_gptq_desc_act_checkpoint_loader_and_roundtrip(tmp_path, sym, sharded):
+    from safetensors.torch import save_file
+
+    torch.manual_seed(120 + int(sym) * 10 + int(sharded))
+    K, N, gs = 64, 32, 16
+    n_groups = K // gs
+
+    base_g_idx = torch.arange(K, dtype=torch.int32) // gs
+    perm_shuffle = torch.randperm(K)
+    g_idx = base_g_idx[perm_shuffle].contiguous()
+    assert not torch.equal(g_idx, base_g_idx)
+
+    q_orig = torch.randint(0, 16, (K, N), dtype=torch.int32)
+    scales = (torch.rand(n_groups, N, dtype=torch.float16) * 0.08 + 0.01).contiguous()
+    if sym:
+        zeros = torch.full((n_groups, N), 8, dtype=torch.int32)
+        qzeros = None
+    else:
+        zeros = torch.randint(0, 16, (n_groups, N), dtype=torch.int32)
+        qzeros = w4.pack_gptq_qzeros(zeros)
+
+    g_long = g_idx.to(torch.long)
+    w_ref_kn = (q_orig.to(torch.float16) - zeros[g_long].to(torch.float16)) * scales[g_long]
+    w_ref_nk = w_ref_kn.t().contiguous()
+    qweight = w4.pack_int4(q_orig)
+    bias = torch.randn(N, dtype=torch.float16) * 0.1
+
+    w4_qw, w4_sc, w4_z, in_perm = w4.repack_gptq_to_w4a16(
+        qweight, scales, qzeros, group_size=gs, sym=sym, dtype=torch.float16, g_idx=g_idx, return_perm=True
+    )
+    assert in_perm is not None and in_perm.shape == (K,)
+    mod = w4.W4A16Linear(K, N, bias=True, group_size=gs, dtype=torch.float16, in_perm=in_perm)
+    mod.qweight.copy_(w4_qw)
+    mod.scales.copy_(w4_sc)
+    mod.zeros.copy_(w4_z)
+    mod.bias.data.copy_(bias)
+    assert float((mod.dequantized_weight() - w_ref_nk).abs().max().item()) == 0.0
+
+    x = torch.randn(3, K, dtype=torch.float16)
+    with torch.inference_mode():
+        y_mod = mod(x)
+        y_ref_orig = torch.nn.functional.linear(x, w_ref_nk) + bias
+    assert float((y_mod - y_ref_orig).abs().max().item()) <= 1e-2
+
+    _, _, _, mono_perm = w4.repack_gptq_to_w4a16(
+        qweight, scales, qzeros, group_size=gs, sym=sym, dtype=torch.float16, g_idx=base_g_idx, return_perm=True
+    )
+    assert mono_perm is None
+
+    class TinyDescAct(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(K, N, bias=True)
+
+        def forward(self, inp):
+            return self.proj(inp)
+
+    ckpt_dir = tmp_path / f"gptq_desc_act_sym{int(sym)}_sh{int(sharded)}"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "quantization_config": {
+                    "quant_method": "gptq",
+                    "bits": 4,
+                    "group_size": gs,
+                    "desc_act": True,
+                    "sym": sym,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tensors = {
+        "proj.qweight": qweight,
+        "proj.scales": scales,
+        "proj.bias": bias,
+        "proj.g_idx": g_idx,
+    }
+    if qzeros is not None:
+        tensors["proj.qzeros"] = qzeros
+
+    if sharded:
+        s1_keys = ["proj.qweight", "proj.g_idx"]
+        s2_keys = [k for k in tensors if k not in s1_keys]
+        save_file({k: tensors[k] for k in s1_keys}, str(ckpt_dir / "model-00001-of-00002.safetensors"))
+        save_file({k: tensors[k] for k in s2_keys}, str(ckpt_dir / "model-00002-of-00002.safetensors"))
+        wmap = {k: "model-00001-of-00002.safetensors" for k in s1_keys}
+        wmap.update({k: "model-00002-of-00002.safetensors" for k in s2_keys})
+        (ckpt_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"metadata": {}, "weight_map": wmap}), encoding="utf-8"
+        )
+    else:
+        save_file(tensors, str(ckpt_dir / "model.safetensors"))
+
+    with torch.device("meta"):
+        skel = TinyDescAct()
+    loaded = w4.from_checkpoint(str(ckpt_dir), model=skel, device="cpu", dtype=torch.float16)
+    assert isinstance(loaded.proj, w4.W4A16Linear)
+    assert loaded.proj.in_perm is not None
+    assert float((loaded.proj.dequantized_weight() - w_ref_nk).abs().max().item()) == 0.0
+
+    native_dir = tmp_path / f"native_rt_sym{int(sym)}_sh{int(sharded)}"
+    w4.save_w4a16_checkpoint(loaded, str(native_dir))
+    with torch.device("meta"):
+        skel2 = TinyDescAct()
+    reloaded = w4.load_w4a16_checkpoint(skel2, str(native_dir), device="cpu")
+    assert reloaded.proj.in_perm is not None
+    assert torch.equal(reloaded.proj.in_perm, loaded.proj.in_perm)
+    assert float((reloaded.proj.dequantized_weight() - w_ref_nk).abs().max().item()) == 0.0
+
+
+def test_gptq_desc_act_validation_errors(tmp_path):
+    from safetensors.torch import save_file
+
+    K, N, gs = 32, 16, 16
+    q = torch.zeros((K, N), dtype=torch.int32)
+    qw = w4.pack_int4(q)
+    sc = torch.ones((K // gs, N), dtype=torch.float16)
+    qz = w4.pack_gptq_qzeros(torch.full((K // gs, N), 8, dtype=torch.int32))
+
+    bad_g_idx = torch.zeros(K, dtype=torch.int32)
+    with pytest.raises(ValueError, match="equal groups"):
+        w4.repack_gptq_to_w4a16(qw, sc, qz, group_size=gs, g_idx=bad_g_idx, return_perm=True)
+
+    with pytest.raises(ValueError, match="1D of length"):
+        w4.repack_gptq_to_w4a16(qw, sc, qz, group_size=gs, g_idx=torch.zeros(K - 1, dtype=torch.int32), return_perm=True)
+
+    d = tmp_path / "missing_g_idx"
+    d.mkdir()
+    (d / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": gs, "desc_act": True}}),
+        encoding="utf-8",
+    )
+    save_file({"proj.qweight": qw, "proj.scales": sc, "proj.qzeros": qz}, str(d / "model.safetensors"))
+
+    class Tiny(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(K, N, bias=False)
+
+    with pytest.raises(ValueError, match="missing proj.g_idx"):
+        w4.from_gptq_checkpoint(str(d), model=Tiny(), device="cpu")
+
+
+def test_serve_dynamic_micro_batching_concurrent_http():
+    import concurrent.futures
+    import threading
+    import time
+    import urllib.request
+    import w4a16_serve as srv
+
+    vocab = {
+        0: "",
+        1: "<eos>",
+        2: "alpha ",
+        3: "beta ",
+        4: "gamma ",
+        5: "delta ",
+        6: "END",
+        7: "one ",
+        8: "two ",
+        9: "three ",
+        10: "four ",
+        11: "hello ",
+        12: "world ",
+    }
+
+    class _BatchStubTokenizer:
+        eos_token_id = 1
+        pad_token_id = 0
+
+        def __call__(self, text, return_tensors="pt"):
+            ids = [2 + (ord(c) % 8) for c in str(text)]
+            if not ids:
+                ids = [2]
+            return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+
+        def decode(self, ids, skip_special_tokens=True):
+            out = []
+            for tid in ids:
+                t = int(tid)
+                if skip_special_tokens and t in (0, 1):
+                    continue
+                out.append(vocab.get(t, f"t{t} "))
+            return "".join(out)
+
+    class _BatchStubDecoder:
+        def __init__(self, batch_size=4):
+            self.batch_size = batch_size
+            self.max_cache_len = 256
+            self.device = torch.device("cpu")
+            self.kv_cache_dtype = "fp16"
+            self.kv_quant_mode = "asymmetric"
+            self.kv_group_size = None
+            self.prefill_chunk_size = None
+            self._pos = 0
+            self.prefill_calls = []
+            self._slot_seqs = []
+            self._step = 0
+
+        def _make_logits(self):
+            B, V = self.batch_size, 20
+            logits = torch.full((B, 1, V), -10.0, dtype=torch.float32)
+            for b in range(B):
+                seq = self._slot_seqs[b]
+                tok = seq[min(self._step, len(seq) - 1)]
+                logits[b, 0, tok] = 10.0
+            self._step += 1
+            return logits
+
+        def prefill(self, input_ids, reuse_prefix=False, *, pad_lens=None, active_slots=None):
+            B, P = input_ids.shape
+            self.prefill_calls.append((B, P, list(pad_lens) if pad_lens is not None else None, active_slots))
+            self._pos = P
+            self._step = 0
+            self._slot_seqs = []
+            n_act = B if active_slots is None else active_slots
+            for b in range(B):
+                if b < n_act:
+                    pl = pad_lens[b] if pad_lens is not None else 0
+                    real_len = P - pl
+                    if real_len % 4 == 1:
+                        self._slot_seqs.append([2, 3, 6, 4, 1])
+                    elif real_len % 4 == 2:
+                        self._slot_seqs.append([7, 8, 9, 10, 1])
+                    elif real_len % 4 == 3:
+                        self._slot_seqs.append([11, 12, 1])
+                    else:
+                        self._slot_seqs.append([4, 5, 4, 5, 1])
+                else:
+                    self._slot_seqs.append([1])
+            time.sleep(0.01)
+            return self._make_logits()
+
+        def decode_one(self, token_ids, position=None):
+            self._pos += 1
+            return self._make_logits()
+
+        def _decode_one_eager(self, token_ids, position=None):
+            return self.decode_one(token_ids, position=position)
+
+        def close(self):
+            pass
+
+    dec = _BatchStubDecoder(batch_size=4)
+    eng = srv.W4A16ServerEngine(
+        decoder=dec,
+        tokenizer=_BatchStubTokenizer(),
+        model_name="batch-demo",
+        max_batch_size=4,
+        batch_wait_ms=80.0,
+    )
+    server = srv.create_server(eng, host="127.0.0.1", port=0, quiet=True)
+    port = server.server_address[1]
+    t_srv = threading.Thread(target=server.serve_forever, daemon=True)
+    t_srv.start()
+
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base}/health") as r:
+            health = json.loads(r.read().decode("utf-8"))
+        assert health["max_batch_size"] == 4
+        assert health["batch_wait_ms"] == 80.0
+
+        def post_json(path, payload):
+            req = urllib.request.Request(
+                f"{base}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                raw = r.read().decode("utf-8")
+            if payload.get("stream"):
+                text = ""
+                finish = None
+                for line in raw.splitlines():
+                    if line.startswith("data: ") and line != "data: [DONE]":
+                        obj = json.loads(line[6:])
+                        ch = obj["choices"][0]
+                        if "delta" in ch and ch["delta"].get("content"):
+                            text += ch["delta"]["content"]
+                        elif ch.get("text"):
+                            text += ch["text"]
+                        if ch.get("finish_reason"):
+                            finish = ch["finish_reason"]
+                return text, finish
+            obj = json.loads(raw)
+            ch = obj["choices"][0]
+            txt = ch["message"]["content"] if "message" in ch else ch["text"]
+            return txt, ch["finish_reason"]
+
+        tasks = [
+            ("/v1/completions", {"model": "batch-demo", "prompt": "a", "max_tokens": 10, "temperature": 0.0, "stop": "END", "stream": False}),
+            ("/v1/completions", {"model": "batch-demo", "prompt": "ab", "max_tokens": 3, "temperature": 0.0, "stream": True}),
+            ("/v1/completions", {"model": "batch-demo", "prompt": "abc", "max_tokens": 10, "temperature": 0.0, "stream": False}),
+            ("/v1/completions", {"model": "batch-demo", "prompt": "abcd", "max_tokens": 10, "temperature": 0.0, "stream": True}),
+        ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(post_json, path, payload) for path, payload in tasks]
+            results = [f.result(timeout=10) for f in futs]
+
+        assert results[0] == ("alpha beta ", "stop")
+        assert results[1] == ("one two three ", "length")
+        assert results[2] == ("hello world ", "stop")
+        assert results[3] == ("gamma delta gamma delta ", "stop")
+
+        seeded_txt, seeded_fin = post_json(
+            "/v1/completions",
+            {"model": "batch-demo", "prompt": "abc", "max_tokens": 10, "temperature": 0.8, "seed": 42, "stream": False},
+        )
+        assert seeded_txt == "hello world "
+        assert seeded_fin == "stop"
+
+        with urllib.request.urlopen(f"{base}/metrics") as r:
+            metrics = json.loads(r.read().decode("utf-8"))
+        assert metrics["max_batch_size"] == 4
+        assert metrics["requests_total"] == 5
+        assert metrics["batches_total"] >= 2
+        assert metrics["avg_batch_size"] > 1.0
+        assert metrics["active_requests"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        eng.close()
+
+
+def test_serve_cli_batch_flags():
+    import w4a16_serve as srv
+
+    p = srv.build_arg_parser()
+    defaults = p.parse_args(["--model", "demo"])
+    assert defaults.max_batch_size == 1
+    assert defaults.batch_wait_ms == 10.0
+
+    custom = p.parse_args(["--model", "demo", "--max-batch-size", "4", "--batch-wait-ms", "15.5"])
+    assert custom.max_batch_size == 4
+    assert custom.batch_wait_ms == 15.5

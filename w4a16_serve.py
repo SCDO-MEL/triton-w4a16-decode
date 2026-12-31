@@ -23,10 +23,14 @@ os.environ.setdefault("PYTORCH_ALLOC_CONF", "backend:native")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "backend:native")
 
 import argparse
+from collections import deque
 from collections.abc import Iterator
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
+import queue
 import re
 import sys
 import threading
@@ -669,6 +673,19 @@ def save_serving_checkpoint(
     return manifest
 
 
+@dataclass
+class _BatchRequest:
+    req: dict
+    input_ids: list[int]
+    max_new: int
+    stop_filter: StopSequenceFilter
+    tools_active: bool
+    json_mode: bool
+    buffered: bool
+    out_queue: queue.Queue
+    enqueued_at: float
+
+
 class W4A16ServerEngine:
     """Thread-safe inference engine wrapping a CUDAGraphDecoder + tokenizer."""
 
@@ -681,9 +698,19 @@ class W4A16ServerEngine:
         group_size: int | None = 128,
         eos_token_ids: tuple[int, ...] | None = None,
         prefix_cache: bool = True,
+        max_batch_size: int = 1,
+        batch_wait_ms: float = 10.0,
     ):
+        max_batch_size = int(max_batch_size)
+        if max_batch_size < 1:
+            raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size}")
+        batch_wait_ms = float(batch_wait_ms)
+        if batch_wait_ms < 0.0:
+            raise ValueError(f"batch_wait_ms must be >= 0, got {batch_wait_ms}")
         self.decoder = decoder
         self.prefix_cache = bool(prefix_cache)
+        self.max_batch_size = max_batch_size
+        self.batch_wait_ms = batch_wait_ms
         self.tokenizer = tokenizer
         self.model_name = model_name
         self.group_size = group_size
@@ -699,8 +726,16 @@ class W4A16ServerEngine:
         self._ttft_ms_sum = 0.0
         self._decode_seconds_sum = 0.0
         self._decode_tokens_total = 0
+        self._batches_total = 0
+        self._batch_size_sum = 0
+        self._active_requests = 0
         self.loaded_from_checkpoint = False
         self.checkpoint_format: str | None = None
+        self._closed = False
+        self._pending: deque[_BatchRequest] = deque()
+        self._queue_cond = threading.Condition()
+        self._stop_batcher = False
+        self._batcher_thread: threading.Thread | None = None
 
         if eos_token_ids is None:
             raw_eos = getattr(tokenizer, "eos_token_id", None)
@@ -712,6 +747,13 @@ class W4A16ServerEngine:
                 self.eos_token_ids = tuple(int(x) for x in raw_eos)
         else:
             self.eos_token_ids = tuple(int(x) for x in eos_token_ids)
+        if self.max_batch_size > 1:
+            self._batcher_thread = threading.Thread(
+                target=self._batcher_loop,
+                name="w4a16-micro-batcher",
+                daemon=True,
+            )
+            self._batcher_thread.start()
 
     @classmethod
     def from_pretrained(
@@ -728,6 +770,8 @@ class W4A16ServerEngine:
         device: str = "cuda",
         prefix_cache: bool = True,
         prefill_chunk_size: int | None = 32,
+        max_batch_size: int = 1,
+        batch_wait_ms: float = 10.0,
     ) -> "W4A16ServerEngine":
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -754,7 +798,7 @@ class W4A16ServerEngine:
 
         decoder = w4.CUDAGraphDecoder(
             model,
-            batch_size=1,
+            batch_size=int(max_batch_size),
             max_cache_len=max_cache_len,
             device=device,
             kv_cache_dtype=kv_cache_dtype,
@@ -786,6 +830,8 @@ class W4A16ServerEngine:
             group_size=effective_group_size,
             eos_token_ids=tuple(eos_set),
             prefix_cache=prefix_cache,
+            max_batch_size=max_batch_size,
+            batch_wait_ms=batch_wait_ms,
         )
 
 
@@ -804,6 +850,8 @@ class W4A16ServerEngine:
         device: str = "cuda",
         prefix_cache: bool = True,
         prefill_chunk_size: int | None = 32,
+        max_batch_size: int = 1,
+        batch_wait_ms: float = 10.0,
     ) -> "W4A16ServerEngine":
         """Load a pre-quantized W4A16 checkpoint directly onto the GPU.
 
@@ -867,7 +915,7 @@ class W4A16ServerEngine:
 
         decoder = w4.CUDAGraphDecoder(
             model,
-            batch_size=1,
+            batch_size=int(max_batch_size),
             max_cache_len=max_cache_len,
             device=device,
             kv_cache_dtype=kv_cache_dtype,
@@ -898,6 +946,8 @@ class W4A16ServerEngine:
             group_size=detected_gs,
             eos_token_ids=tuple(eos_set),
             prefix_cache=prefix_cache,
+            max_batch_size=max_batch_size,
+            batch_wait_ms=batch_wait_ms,
         )
         engine.loaded_from_checkpoint = True
         engine.checkpoint_format = ckpt_format
@@ -916,6 +966,8 @@ class W4A16ServerEngine:
             "prefix_cache": self.prefix_cache,
             "prefill_chunk_size": getattr(self.decoder, "prefill_chunk_size", None),
             "checkpoint_format": self.checkpoint_format,
+            "max_batch_size": self.max_batch_size,
+            "batch_wait_ms": self.batch_wait_ms,
         }
 
     def models_info(self) -> dict:
@@ -961,6 +1013,32 @@ class W4A16ServerEngine:
                 f"Prompt length ({prompt_tokens}) must be < max_cache_len ({max_cache_len})"
             )
         max_new = min(int(req["max_tokens"]), max_cache_len - prompt_tokens)
+
+        if self.max_batch_size > 1:
+            if self._closed:
+                raise RuntimeError("W4A16ServerEngine has been closed")
+            item = _BatchRequest(
+                req=req,
+                input_ids=[int(t) for t in input_ids[0].tolist()],
+                max_new=max_new,
+                stop_filter=stop_filter,
+                tools_active=tools_active,
+                json_mode=json_mode,
+                buffered=buffered,
+                out_queue=queue.Queue(),
+                enqueued_at=time.perf_counter(),
+            )
+            with self._queue_cond:
+                self._pending.append(item)
+                self._queue_cond.notify()
+            while True:
+                ev = item.out_queue.get()
+                if ev["type"] == "error":
+                    raise ev["error"]
+                yield ev
+                if ev["type"] == "done":
+                    return
+
         do_sample = float(req["temperature"]) > 0.0
 
         eos_set = set(self.eos_token_ids)
@@ -968,7 +1046,10 @@ class W4A16ServerEngine:
         emitted_text = ""
         finish_reason = "length"
 
-        with self._lock:
+        with self._metrics_lock:
+            self._active_requests += 1
+        try:
+          with self._lock:
             generator = None
             seed = req.get("seed")
             repetition_penalty = float(req.get("repetition_penalty", 1.0) or 1.0)
@@ -1057,6 +1138,11 @@ class W4A16ServerEngine:
             total_ms = total_s * 1000.0
             n_comp = len(generated_ids)
             tok_per_s = (n_comp / total_s) if total_s > 0 else 0.0
+        finally:
+            with self._metrics_lock:
+                self._active_requests = max(0, self._active_requests - 1)
+                self._batches_total += 1
+                self._batch_size_sum += 1
 
         self.record_request(
             streaming=bool(req.get("stream", False)),
@@ -1078,6 +1164,274 @@ class W4A16ServerEngine:
             "tok_per_s": tok_per_s,
             "tool_calls": tool_calls,
         }
+
+    def _batcher_loop(self) -> None:
+        """Background micro-batcher collecting up to max_batch_size concurrent requests."""
+        while True:
+            batch: list[_BatchRequest] = []
+            with self._queue_cond:
+                while not self._pending and not self._stop_batcher:
+                    self._queue_cond.wait()
+                if self._stop_batcher and not self._pending:
+                    return
+                if len(self._pending) < self.max_batch_size and self.batch_wait_ms > 0.0:
+                    deadline = time.perf_counter() + self.batch_wait_ms / 1000.0
+                    while len(self._pending) < self.max_batch_size and not self._stop_batcher:
+                        remaining = deadline - time.perf_counter()
+                        if remaining <= 0.0:
+                            break
+                        self._queue_cond.wait(timeout=remaining)
+                if not self._pending:
+                    continue
+                # Isolate seeded requests onto single-item deterministic batches.
+                first = self._pending.popleft()
+                batch.append(first)
+                if first.req.get("seed") is None:
+                    while self._pending and len(batch) < self.max_batch_size:
+                        if self._pending[0].req.get("seed") is not None:
+                            break
+                        batch.append(self._pending.popleft())
+            self._run_batch(batch)
+
+    def _finalize_batch_slot(
+        self,
+        item: _BatchRequest,
+        *,
+        generated_ids: list[int],
+        finish_reason: str,
+        buffered_parts: list[str],
+        ttft_ms: float | None,
+        t_start: float,
+    ) -> None:
+        tail = item.stop_filter.flush()
+        if tail:
+            if item.buffered:
+                buffered_parts.append(tail)
+            else:
+                item.out_queue.put({"type": "delta", "text": tail})
+
+        tool_calls = None
+        if item.buffered:
+            full_text = "".join(buffered_parts)
+            if item.tools_active:
+                tool_calls = parse_tool_calls(full_text)
+                if tool_calls:
+                    finish_reason = "tool_calls"
+                    item.out_queue.put({"type": "tool_calls", "tool_calls": tool_calls})
+                elif full_text:
+                    item.out_queue.put({"type": "delta", "text": full_text})
+            elif full_text:
+                cleaned, _valid = extract_json_object(full_text)
+                item.out_queue.put({"type": "delta", "text": cleaned})
+
+        total_s = time.perf_counter() - t_start
+        total_ms = total_s * 1000.0
+        n_comp = len(generated_ids)
+        tok_per_s = (n_comp / total_s) if total_s > 0 else 0.0
+        eff_ttft = ttft_ms if ttft_ms is not None else total_ms
+
+        self.record_request(
+            streaming=bool(item.req.get("stream", False)),
+            prompt_tokens=len(item.input_ids),
+            cached_tokens=0,
+            completion_tokens=n_comp,
+            ttft_ms=eff_ttft,
+            total_ms=total_ms,
+        )
+        item.out_queue.put(
+            {
+                "type": "done",
+                "finish_reason": finish_reason,
+                "prompt_tokens": len(item.input_ids),
+                "completion_tokens": n_comp,
+                "cached_tokens": 0,
+                "ttft_ms": eff_ttft,
+                "total_ms": total_ms,
+                "tok_per_s": tok_per_s,
+                "tool_calls": tool_calls,
+            }
+        )
+
+    def _run_batch(self, batch: list[_BatchRequest]) -> None:
+        import torch
+        import w4a16_triton as w4
+
+        k = len(batch)
+        B = int(getattr(self.decoder, "batch_size", self.max_batch_size))
+        if B < k:
+            B = k
+        dev = getattr(self.decoder, "device", torch.device("cpu"))
+        if not isinstance(dev, torch.device):
+            dev = torch.device(dev)
+
+        eos_set = set(self.eos_token_ids)
+        pad_id = getattr(self.tokenizer, "pad_token_id", None)
+        if pad_id is None:
+            pad_id = self.eos_token_ids[0] if self.eos_token_ids else 0
+        pad_id = int(pad_id)
+
+        finished = [False] * k
+        finalized = [False] * k
+        generated_ids: list[list[int]] = [[] for _ in range(k)]
+        emitted_text = [""] * k
+        buffered_parts: list[list[str]] = [[] for _ in range(k)]
+        finish_reason = ["length"] * k
+        ttft_ms: list[float | None] = [None] * k
+
+        with self._metrics_lock:
+            self._active_requests += k
+            self._batches_total += 1
+            self._batch_size_sum += k
+
+        deterministic = k == 1 and batch[0].req.get("seed") is not None
+        prev_force = getattr(w4, "_FORCE_GEMV_SPLIT_K1", False)
+        try:
+            with self._lock:
+                if deterministic:
+                    w4._FORCE_GEMV_SPLIT_K1 = True
+
+                max_steps = max((item.max_new for item in batch), default=0)
+                if max_steps <= 0:
+                    for i, item in enumerate(batch):
+                        self._finalize_batch_slot(
+                            item,
+                            generated_ids=generated_ids[i],
+                            finish_reason="length",
+                            buffered_parts=buffered_parts[i],
+                            ttft_ms=0.0,
+                            t_start=item.enqueued_at,
+                        )
+                        finalized[i] = True
+                    return
+
+                P = max(len(item.input_ids) for item in batch)
+                padded = torch.full((B, P), pad_id, dtype=torch.long, device=dev)
+                pad_lens = [P] * B
+                for i, item in enumerate(batch):
+                    L = len(item.input_ids)
+                    pl = P - L
+                    pad_lens[i] = pl
+                    padded[i, pl:] = torch.tensor(item.input_ids, dtype=torch.long, device=dev)
+
+                generators = [
+                    w4.make_sampling_generator(item.req.get("seed"), dev)
+                    for item in batch
+                ]
+
+                prefill_sig = inspect.signature(self.decoder.prefill)
+                if "pad_lens" in prefill_sig.parameters:
+                    logits = self.decoder.prefill(
+                        padded, reuse_prefix=False, pad_lens=pad_lens, active_slots=k
+                    )
+                else:
+                    logits = self.decoder.prefill(padded)
+
+                decode_fn = (
+                    self.decoder._decode_one_eager
+                    if (deterministic and hasattr(self.decoder, "_decode_one_eager"))
+                    else self.decoder.decode_one
+                )
+                max_cache_len = int(getattr(self.decoder, "max_cache_len", 10**9))
+                next_tok = torch.full((B, 1), pad_id, dtype=torch.long, device=dev)
+
+                for step in range(max_steps):
+                    if step > 0:
+                        if getattr(self.decoder, "_pos", 0) >= max_cache_len:
+                            break
+                        logits = decode_fn(next_tok)
+
+                    next_tok.fill_(pad_id)
+                    now = time.perf_counter()
+                    for i, item in enumerate(batch):
+                        if finished[i]:
+                            continue
+                        if item.max_new <= 0:
+                            finished[i] = True
+                            continue
+                        req = item.req
+                        rep_pen = float(req.get("repetition_penalty", 1.0) or 1.0)
+                        seen = (item.input_ids + generated_ids[i]) if rep_pen != 1.0 else None
+                        tok_t = w4.sample_next_token(
+                            logits[i : i + 1, -1, :],
+                            do_sample=float(req["temperature"]) > 0.0,
+                            temperature=float(req["temperature"]),
+                            top_k=int(req["top_k"]),
+                            top_p=float(req["top_p"]),
+                            generator=generators[i],
+                            repetition_penalty=rep_pen,
+                            seen_token_ids=seen,
+                        )
+                        tok_id = int(tok_t[0, 0].item())
+                        if ttft_ms[i] is None:
+                            ttft_ms[i] = (now - item.enqueued_at) * 1000.0
+                        if tok_id in eos_set:
+                            finish_reason[i] = "stop"
+                            finished[i] = True
+                            self._finalize_batch_slot(
+                                item,
+                                generated_ids=generated_ids[i],
+                                finish_reason=finish_reason[i],
+                                buffered_parts=buffered_parts[i],
+                                ttft_ms=ttft_ms[i],
+                                t_start=item.enqueued_at,
+                            )
+                            finalized[i] = True
+                            continue
+
+                        generated_ids[i].append(tok_id)
+                        next_tok[i, 0] = tok_id
+                        decoded = self.tokenizer.decode(generated_ids[i], skip_special_tokens=True)
+                        delta = decoded[len(emitted_text[i]) :] if decoded.startswith(emitted_text[i]) else decoded
+                        emitted_text[i] = decoded
+                        if delta:
+                            safe_delta = item.stop_filter.push(delta)
+                            if safe_delta:
+                                if item.buffered:
+                                    buffered_parts[i].append(safe_delta)
+                                else:
+                                    item.out_queue.put({"type": "delta", "text": safe_delta})
+                        if item.stop_filter.stopped:
+                            finish_reason[i] = "stop"
+                            finished[i] = True
+                        elif len(generated_ids[i]) >= item.max_new:
+                            finish_reason[i] = "length"
+                            finished[i] = True
+
+                        if finished[i] and not finalized[i]:
+                            self._finalize_batch_slot(
+                                item,
+                                generated_ids=generated_ids[i],
+                                finish_reason=finish_reason[i],
+                                buffered_parts=buffered_parts[i],
+                                ttft_ms=ttft_ms[i],
+                                t_start=item.enqueued_at,
+                            )
+                            finalized[i] = True
+
+                    if all(finished):
+                        break
+
+                for i, item in enumerate(batch):
+                    if not finalized[i]:
+                        self._finalize_batch_slot(
+                            item,
+                            generated_ids=generated_ids[i],
+                            finish_reason=finish_reason[i],
+                            buffered_parts=buffered_parts[i],
+                            ttft_ms=ttft_ms[i],
+                            t_start=item.enqueued_at,
+                        )
+                        finalized[i] = True
+        except Exception as exc:
+            for i, item in enumerate(batch):
+                if not finalized[i]:
+                    item.out_queue.put({"type": "error", "error": exc})
+                    finalized[i] = True
+        finally:
+            if deterministic:
+                w4._FORCE_GEMV_SPLIT_K1 = prev_force
+            with self._metrics_lock:
+                self._active_requests = max(0, self._active_requests - k)
 
     def record_request(
         self,
@@ -1131,10 +1485,24 @@ class W4A16ServerEngine:
                 "prefill_chunk_size": getattr(self.decoder, "prefill_chunk_size", None),
                 "loaded_from_checkpoint": bool(self.loaded_from_checkpoint),
                 "checkpoint_format": self.checkpoint_format,
+                "max_batch_size": self.max_batch_size,
+                "batches_total": self._batches_total,
+                "avg_batch_size": round(
+                    (self._batch_size_sum / self._batches_total) if self._batches_total > 0 else 0.0,
+                    3,
+                ),
+                "active_requests": self._active_requests,
                 "model": self.model_name,
             }
 
     def close(self) -> None:
+        self._closed = True
+        if self._batcher_thread is not None:
+            with self._queue_cond:
+                self._stop_batcher = True
+                self._queue_cond.notify_all()
+            self._batcher_thread.join(timeout=5.0)
+            self._batcher_thread = None
         if hasattr(self.decoder, "close"):
             self.decoder.close()
 
@@ -1404,6 +1772,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable multi-turn prefix KV-cache reuse (enabled by default)",
     )
+    p.add_argument(
+        "--max-batch-size",
+        type=int,
+        default=1,
+        help="Maximum concurrent requests per micro-batch (default: 1)",
+    )
+    p.add_argument(
+        "--batch-wait-ms",
+        type=float,
+        default=10.0,
+        help="Max ms to coalesce concurrent requests when --max-batch-size > 1 (default: 10.0)",
+    )
     return p
 
 
@@ -1432,6 +1812,8 @@ def main(argv: list[str] | None = None) -> int:
             device=args.device,
             prefix_cache=not args.no_prefix_cache,
             prefill_chunk_size=args.prefill_chunk_size,
+            max_batch_size=args.max_batch_size,
+            batch_wait_ms=args.batch_wait_ms,
         )
         return _serve_engine(engine, args)
     if not args.model:
@@ -1455,6 +1837,8 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         prefix_cache=not args.no_prefix_cache,
         prefill_chunk_size=args.prefill_chunk_size,
+        max_batch_size=args.max_batch_size,
+        batch_wait_ms=args.batch_wait_ms,
     )
     return _serve_engine(engine, args)
 

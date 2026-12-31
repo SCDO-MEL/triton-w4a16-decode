@@ -4,6 +4,32 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v1.2.0: Dynamic concurrent micro-batching and GPTQ `desc_act=True`
+
+v1.2.0 adds concurrent request micro-batching to `w4a16-serve` (`--max-batch-size`, `--batch-wait-ms`) and native support for GPTQ `desc_act=True` (`g_idx` activation-order) checkpoints.
+
+```bash
+# Serve up to 4 concurrent requests in a single captured B=4 CUDA Graph.
+PYTORCH_ALLOC_CONF=backend:native PYTORCH_CUDA_ALLOC_CONF=backend:native \
+  w4a16-serve --checkpoint ./qwen05b-w4a16 --max-batch-size 4 --batch-wait-ms 10 --port 8000
+```
+
+- Heterogeneous prompt lengths are left-padded with 4D causal/pad attention masks and per-slot RoPE `position_ids` inside the captured `B = max_batch_size` CUDA Graph.
+- Each slot supports independent `temperature`, `top_k`, `top_p`, `repetition_penalty`, `max_tokens`, `stop` sequences, `tools` / `tool_calls`, `json_object`, and SSE streaming with immediate per-slot completion. Seeded requests (`seed`) are isolated onto the deterministic `SPLIT_K=1` path.
+- `GET /metrics` exposes `max_batch_size`, `batches_total`, `avg_batch_size`, and `active_requests`.
+- `from_checkpoint()` and `from_gptq_checkpoint()` now load 4-bit GPTQ `desc_act=True` checkpoints directly by reordering packed weights by `argsort(g_idx)` and storing an optional CUDA-Graph-safe `in_perm` buffer on `W4A16Linear` (zero overhead when `desc_act=False`).
+
+### Verified RTX 4060 results (Qwen/Qwen2.5-0.5B-Instruct, g=128, `bench_v120_batch_serve.json`)
+
+**Concurrent HTTP serving (4 simultaneous `/v1/chat/completions` requests, `max_tokens=64`, 2 SSE + 2 JSON, heterogeneous prompts):**
+
+| mode | wall time | aggregate throughput | avg client TTFT | peak VRAM | greedy text match vs B=1 |
+| --- | --- | --- | --- | --- | --- |
+| `--max-batch-size 1` (serial) | 2.724 s | 56.53 tok/s | 1,577.65 ms | 1,351.66 MB | baseline |
+| `--max-batch-size 4` (batched) | 1.420 s | **108.46 tok/s (1.92x)** | **518.03 ms (-67.2%)** | 1,367.91 MB | **4/4 exact** |
+
+**GPTQ `desc_act=True` (shuffled `g_idx`, 168 layers):** peak load VRAM `756.80 MB` (-37.2% vs `1,204.70 MB` FP16 load+quantize), `0.0` max dequantized weight diff, `0` leftover meta tensors, `32/32` greedy decode match. Regression checks: 81 CPU tests passed, `check_fused.py` passed 64/64, and `test_checkpoint.py` reported `ALL_OK True`.
+
 ## v1.1.0: Native AutoAWQ and GPTQ checkpoint loading
 
 v1.1.0 loads Hugging Face AutoAWQ (4-bit GEMM) and GPTQ (4-bit, `desc_act=False`) safetensors checkpoints directly into `W4A16Linear`. `from_checkpoint()` detects the format (`w4a16`, `awq`, or `gptq`), builds the model on the meta device, and repacks the INT4 weights, so the dense FP16 weights are never materialized. Single-file and sharded (`model.safetensors.index.json`) checkpoints are supported. `w4a16-serve --checkpoint` accepts the same directories.
@@ -24,7 +50,7 @@ PYTORCH_ALLOC_CONF=backend:native PYTORCH_CUDA_ALLOC_CONF=backend:native \
   w4a16-serve --checkpoint ./Qwen2.5-0.5B-Instruct-AWQ --port 8000
 ```
 
-Limits: 4-bit only; AutoAWQ `version="gemm"` only; GPTQ `desc_act=False` only. Group size must be divisible by 8.
+Limits: 4-bit only; AutoAWQ `version="gemm"` only (GPTQ `desc_act=True` added in v1.2.0). Group size must be divisible by 8.
 
 ### Verified RTX 4060 results (Qwen/Qwen2.5-0.5B-Instruct exported as AutoAWQ and GPTQ, g=128, `bench_v110_awq_gptq.json`)
 

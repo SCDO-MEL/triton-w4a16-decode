@@ -2,6 +2,17 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v1.2.0
+
+- Added dynamic concurrent request micro-batching to `w4a16-serve` and `W4A16ServerEngine` via `--max-batch-size <int>` (default `1` for backward compatibility) and `--batch-wait-ms <float>` (default `10.0`).
+- When `max_batch_size > 1`, a background micro-batcher coalesces concurrent `/v1/chat/completions` and `/v1/completions` requests (mix of streaming SSE and non-streaming JSON), left-pads heterogeneous prompt lengths, replays a single `B = max_batch_size` CUDA Graph with 4D causal/left-pad attention masks and per-slot RoPE `position_ids` in `CUDAGraphDecoder`, and streams per-slot tokens back with early completion on `eos_token_id`, `max_tokens`, and `stop` sequences. Requests specifying `seed` are isolated onto the deterministic `SPLIT_K=1` path.
+- Added batching telemetry (`max_batch_size`, `batches_total`, `avg_batch_size`, `active_requests`) to `GET /metrics` and `max_batch_size` / `batch_wait_ms` to `GET /health`.
+- Added native Hugging Face GPTQ `desc_act=True` (`g_idx` activation-order) checkpoint support in `repack_gptq_to_w4a16`, `from_gptq_checkpoint`, `from_checkpoint`, and `W4A16Linear` (via an optional `in_perm` input-channel permutation buffer with zero overhead when `desc_act=False` or `g_idx` is monotonic, plus native `save_w4a16_checkpoint` / `load_w4a16_checkpoint` roundtrip).
+- Verified on RTX 4060 with `Qwen/Qwen2.5-0.5B-Instruct` (`g=128`, `bench_v120_batch_serve.json`):
+  - 4 concurrent HTTP `/v1/chat/completions` requests (`max_tokens=64`, heterogeneous prompt lengths, 2 SSE + 2 JSON): `--max-batch-size 4` increased aggregate throughput from 56.53 tok/s (`B=1` serial, 2.724 s wall) to 108.46 tok/s (`B=4` batched, 1.420 s wall) — a **1.92x speedup** — while cutting average client TTFT by 67.2% (518.03 ms vs 1,577.65 ms) with 4/4 exact greedy text matches and +16.25 MB peak VRAM (1,367.91 MB vs 1,351.66 MB).
+  - Native GPTQ `desc_act=True` (shuffled `g_idx` across all 168 linear layers): peak load VRAM 756.80 MB vs 1,204.70 MB for `from_pretrained()` + quantize (-37.2%), exact 0.0 max dequantized weight diff across all 168 layers, 0 leftover meta tensors, and 32/32 greedy decode match.
+- Regression: 81 CPU tests passed across 7 `PYTHONHASHSEED` values, `check_fused.py` passed 64/64, and `test_checkpoint.py` reported `ALL_OK True`.
+
 ## v1.1.0
 
 - Added native loading of Hugging Face AutoAWQ (4-bit GEMM, `zero_point` true or false) and GPTQ (4-bit, `desc_act=False`) safetensors checkpoints. `from_awq_checkpoint`, `from_gptq_checkpoint`, and the auto-detecting `from_checkpoint` unpack and repack the INT4 weights into `W4A16Linear`, including sharded `model.safetensors.index.json` checkpoints. Unsupported layouts (AWQ non-GEMM versions, GPTQ act-order, bits other than 4) raise a clear error.
