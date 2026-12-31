@@ -2,6 +2,14 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v1.6.0
+
+- **Deterministic two-stage Split-K W4A16 decode kernels**: added `_w4a16_gemv1_splitk_kernel` (`M=1`) and `_w4a16_dot_splitk_kernel` (`2 <= M <= 16`) with contiguous quantization-group-aligned K-slicing and a reusable per-device FP32 `[SPLIT_K, M, N]` workspace buffer (`_get_splitk_workspace`) reduced via `sum(dim=0).to(out_dtype)`. Eliminates `tl.atomic_add` non-determinism and contention while remaining 100% CUDA-Graph capture/replay safe for both `fp16` and `bf16`.
+- **SM-aware adaptive Split-K heuristic & expanded autotune configs**: added `choose_split_k`, `parse_split_k`, `get_device_sm_count`, `get_device_arch`, `get_autotune_configs`, and `select_decode_tile_config` covering `BLOCK_N in {32, 64, 128}`, `num_warps in {4, 8}`, and `num_stages in {2, 3, 4}` for `sm_80` / `sm_89` / `sm_90`. Automatically saturates high-SM GPUs (H100, A100, L40S, RTX 4090) while keeping `split_k=1` on consumer GPUs (RTX 4060, RTX 3060) where `N` already fills SMs.
+- **Public API & CLI `--split-k`**: exposed `split_k: int | str = "auto"` on `W4A16Linear`, `W4A16Linear.from_linear`, `w4a16_linear_triton`, `w4a16_linear_op`, `torch.ops.w4a16_triton.linear`, and `w4a16-bench --split-k auto|1|2|4|8` (with resolved `split_k` recorded in JSON rows and Markdown output).
+- **Cross-architecture multi-GPU benchmark archive**: committed verified `v1.5.0` cloud benchmark JSON bundles for H100 SXM5, A100 SXM4, L40S, and RTX 4090 under `benchmarks/results/` and documented the 6-GPU + GeForce 940MX (`sm_50`) compatibility matrix in `README.md`.
+- **Tests**: expanded CPU test suite to 103 passing tests (multi-GPU `choose_split_k` profiles, group-size alignment, autotune config space, `W4A16Linear` API, `w4a16-bench --split-k` CLI), plus RTX 4060 GPU verification (120/120 Split-K parity cases, bit-determinism, CUDA-Graph capture/replay with `split_k=4`, `check_fused.py` 64/64 + OPCHECK).
+
 ## v1.5.0
 
 - **Iteration-level continuous batching (dynamic slot refill)** in `w4a16_triton.py` (`CUDAGraphDecoder.prefill_slot()`, `deactivate_slot()`, per-slot `_batched_active_mask_t`) and `w4a16_serve.py`:

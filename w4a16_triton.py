@@ -49,7 +49,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -182,6 +182,188 @@ def w4a16_linear_fp32_ref(x, qweight, scales, zeros, group_size: int = GROUP_SIZ
 
 def triton_available() -> bool:
     return _HAS_TRITON and torch.cuda.is_available()
+
+
+# ---------------------------------------------------------------------------
+# v1.6.0: Device SM/arch detection, expanded autotune space & Split-K heuristic
+# ---------------------------------------------------------------------------
+_DEVICE_PROPS_CACHE: dict[int, tuple[int, tuple[int, int]]] = {}
+_SPLITK_WORKSPACES: dict[int, torch.Tensor] = {}
+
+# Expanded autotune config space targeting sm_80 (A100), sm_89 (L40S/4090/4060),
+# and sm_90 (H100): BLOCK_N in {32, 64, 128}, num_warps in {4, 8}, num_stages in {2, 3, 4}.
+SPLITK_AUTOTUNE_CONFIGS: tuple[dict, ...] = tuple(
+    dict(BLOCK_N=bn, num_warps=nw, num_stages=ns)
+    for bn in (32, 64, 128)
+    for nw in (4, 8)
+    for ns in (2, 3, 4)
+)
+
+
+def _get_device_props(device=None) -> tuple[int, tuple[int, int]]:
+    """Return cached (sm_count, (major, minor)) for a CUDA device, or (0, (0, 0))."""
+    if not torch.cuda.is_available():
+        return 0, (0, 0)
+    if device is None:
+        idx = torch.cuda.current_device()
+    elif isinstance(device, torch.device):
+        if device.type != "cuda":
+            return 0, (0, 0)
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+    else:
+        idx = int(device)
+    cached = _DEVICE_PROPS_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    props = torch.cuda.get_device_properties(idx)
+    val = (int(props.multi_processor_count), (int(props.major), int(props.minor)))
+    _DEVICE_PROPS_CACHE[idx] = val
+    return val
+
+
+def get_device_sm_count(device=None) -> int:
+    """Return multi_processor_count for the given CUDA device, or 0 on CPU."""
+    return _get_device_props(device)[0]
+
+
+def get_device_arch(device=None) -> tuple[int, int]:
+    """Return (major, minor) compute capability for the CUDA device, or (0, 0)."""
+    return _get_device_props(device)[1]
+
+
+def get_autotune_configs(arch: tuple[int, int] | None = None) -> list[dict]:
+    """Return Split-K autotune configs tailored to the target compute capability."""
+    if arch is None:
+        arch = get_device_arch()
+    if arch >= (8, 0) or arch == (0, 0):
+        return [dict(c) for c in SPLITK_AUTOTUNE_CONFIGS]
+    return [dict(c) for c in SPLITK_AUTOTUNE_CONFIGS if c["num_stages"] <= 3 and c["BLOCK_N"] <= 64]
+
+
+def parse_split_k(split_k: int | str | None = "auto") -> int | str:
+    """Validate and normalize split_k ('auto' or a positive integer)."""
+    if split_k is None:
+        return "auto"
+    if isinstance(split_k, bool):
+        raise ValueError(f"split_k must be 'auto' or a positive integer, got {split_k!r}")
+    if isinstance(split_k, int):
+        if split_k < 1:
+            raise ValueError(f"split_k must be >= 1, got {split_k}")
+        return split_k
+    if isinstance(split_k, str):
+        s = split_k.strip().lower()
+        if s == "auto":
+            return "auto"
+        try:
+            v = int(s)
+        except ValueError as exc:
+            raise ValueError(f"Invalid split_k {split_k!r}; expected 'auto' or a positive integer") from exc
+        if v < 1:
+            raise ValueError(f"split_k must be >= 1, got {v}")
+        return v
+    raise ValueError(f"split_k must be 'auto' or a positive integer, got {split_k!r}")
+
+
+def select_decode_tile_config(
+    m: int,
+    k: int,
+    n: int,
+    group_size: int = GROUP_SIZE,
+    sm_count: int | None = None,
+    arch: tuple[int, int] | None = None,
+) -> dict:
+    """Select architecture-aware tile/warp/stage config for W4A16 decode."""
+    if sm_count is None:
+        sm_count = get_device_sm_count()
+    if arch is None:
+        arch = get_device_arch()
+    high_sm = sm_count >= 80
+    if m == 1:
+        bk = 128 if (group_size % 128 == 0 and k % 128 == 0) else group_size
+        if high_sm:
+            bn = 64 if n >= 4096 else 32
+            nw = 4
+            ns = 4 if arch >= (9, 0) else 3
+            return dict(BLOCK_N=bn, BLOCK_K=bk, EVICT_FIRST=True, num_warps=nw, num_stages=ns)
+        # Consumer / low-SM GPUs (e.g. RTX 4060 24 SMs, RTX 3060 28 SMs): preserve v1.5.0 tiles
+        if bk < 128:
+            bn = 64 if (n >= 4096 or k * n > 5_000_000) else 16
+            return dict(BLOCK_N=bn, BLOCK_K=bk, EVICT_FIRST=True, num_warps=2, num_stages=2)
+        if k <= 2048:
+            bn = 64 if n >= 4096 else 16
+            nw = 4 if bn >= 32 else 2
+            return dict(BLOCK_N=bn, BLOCK_K=128, EVICT_FIRST=True, num_warps=nw, num_stages=2)
+        if (k, n) == (4096, 4096):
+            return dict(BLOCK_N=64, BLOCK_K=128, EVICT_FIRST=False, num_warps=4, num_stages=2)
+        return dict(BLOCK_N=32, BLOCK_K=128, EVICT_FIRST=True, num_warps=4, num_stages=2)
+    # 2 <= M <= PREFILL_M_THRESHOLD
+    bk = 64 if (group_size % 64 == 0 and k % 64 == 0) else 32
+    if high_sm:
+        bn = 64 if n <= 4096 else 128
+        nw = 8 if bn == 128 else 4
+        ns = 4 if arch >= (9, 0) else 3
+        return dict(BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, EVICT_FIRST=True, num_warps=nw, num_stages=ns)
+    bn = 128 if n >= 4096 else 64
+    return dict(BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, EVICT_FIRST=True, num_warps=4, num_stages=3)
+
+
+def choose_split_k(
+    m: int,
+    k: int,
+    n: int,
+    group_size: int = GROUP_SIZE,
+    block_n: int = 64,
+    sm_count: int | None = None,
+    split_k: int | str = "auto",
+) -> int:
+    """Choose group-aligned Split-K factor for W4A16 decode.
+
+    In 'auto' mode:
+      - Uses split_k=1 when M > 16 (prefill) or K < 2048.
+      - Computes num_n_blocks = cdiv(N, block_n) against 2 * sm_count.
+      - When num_n_blocks < 2 * sm_count, picks split_k in {2, 4, 8} so
+        num_n_blocks * split_k saturates SMs while keeping at least 2 full
+        quantization groups per K-slice (K // group_size >= 2 * split_k).
+      - On consumer / low-SM GPUs where N already fills >= 2 * sm_count,
+        returns split_k=1 for zero launch/reduction overhead.
+    """
+    mode = parse_split_k(split_k)
+    n_groups = max(1, k // group_size)
+    if isinstance(mode, int):
+        return max(1, min(mode, n_groups))
+    if _FORCE_GEMV_SPLIT_K1 and m == 1:
+        return 1
+    if m > PREFILL_M_THRESHOLD or k < 2048:
+        return 1
+    if sm_count is None:
+        sm_count = get_device_sm_count()
+    if sm_count <= 0:
+        return 1
+    num_n_blocks = (n + block_n - 1) // block_n
+    target_ctas = 2 * sm_count
+    if num_n_blocks >= target_ctas:
+        return 1
+    best = 1
+    for sk in (2, 4, 8):
+        if n_groups < 2 * sk:
+            break
+        best = sk
+        if num_n_blocks * sk >= target_ctas:
+            return sk
+    return best
+
+
+def _get_splitk_workspace(sk: int, m: int, n: int, device: torch.device) -> torch.Tensor:
+    """Return a reusable FP32 [sk, m, n] workspace buffer (100% CUDA-Graph safe)."""
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return torch.empty((sk, m, n), device=device, dtype=torch.float32)
+    idx = device.index if (device.type == "cuda" and device.index is not None) else 0
+    needed = sk * m * n
+    buf = _SPLITK_WORKSPACES.get(idx)
+    if buf is None or buf.device != device or buf.numel() < needed:
+        buf = torch.empty(needed, device=device, dtype=torch.float32)
+        _SPLITK_WORKSPACES[idx] = buf
+    return buf[:needed].view(sk, m, n)
 
 
 # Proven tl.dot config (BLOCK_M=16, BLOCK_N=32, BLOCK_K=32, 2 warps, 3 stages).
@@ -516,6 +698,154 @@ if _HAS_TRITON:
             tl.atomic_add(out_ptr + offs_n, acc, mask=n_mask, sem="relaxed")
 
 
+    @triton.jit
+    def _w4a16_gemv1_splitk_kernel(
+        x_ptr, qw_ptr, s_ptr, z_ptr, out_ptr, in_scale_ptr,
+        N, K,
+        stride_qk, stride_qn,
+        stride_sg, stride_sn,
+        stride_zg, stride_zn,
+        stride_ps,
+        GROUP: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        EVICT_FIRST: tl.constexpr,
+        HAS_INPUT_SCALE: tl.constexpr,
+    ):
+        """Deterministic two-stage Split-K M=1 GEMV with contiguous group-aligned K-slices.
+
+        Each K-slice processes aligned quantization groups and writes FP32 partial
+        sums to out_ptr[pid_k, 0, offs_n] (no atomics -> bit-deterministic & CUDA-Graph safe).
+        When SPLIT_K == 1, stores directly in out_ptr's fp16/bf16 dtype.
+        """
+        pid_n = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < N
+        offs_kp = tl.arange(0, BLOCK_K // 8)
+        shifts = (tl.arange(0, 8) * 4).to(tl.int32)
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        n_groups = K // GROUP
+        tiles_per_group = GROUP // BLOCK_K
+        groups_per_split = tl.cdiv(n_groups, SPLIT_K)
+        g_start = pid_k * groups_per_split
+        g_end = tl.minimum(n_groups, g_start + groups_per_split)
+        tile_start = g_start * tiles_per_group
+        tile_end = g_end * tiles_per_group
+
+        for tile in range(tile_start, tile_end):
+            k0 = tile * BLOCK_K
+            prow = k0 // 8 + offs_kp
+            if EVICT_FIRST:
+                qw = tl.load(
+                    qw_ptr + prow[:, None] * stride_qk + offs_n[None, :] * stride_qn,
+                    mask=n_mask[None, :], other=0, eviction_policy="evict_first",
+                )
+            else:
+                qw = tl.load(
+                    qw_ptr + prow[:, None] * stride_qk + offs_n[None, :] * stride_qn,
+                    mask=n_mask[None, :], other=0,
+                )
+            q = (qw[:, None, :] >> shifts[None, :, None]) & 0xF
+            q = tl.reshape(q, (BLOCK_K, BLOCK_N)).to(tl.float32)
+            kidx = k0 + tl.arange(0, BLOCK_K)
+            xv = tl.load(x_ptr + kidx).to(tl.float32)
+            if HAS_INPUT_SCALE:
+                xv = xv * tl.load(in_scale_ptr + kidx).to(tl.float32)
+            g = k0 // GROUP
+            sc = tl.load(s_ptr + g * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0).to(tl.float32)
+            ze = tl.load(z_ptr + g * stride_zg + offs_n * stride_zn, mask=n_mask, other=0.0).to(tl.float32)
+            dot_xq = tl.sum(q * xv[:, None], axis=0)
+            sum_x = tl.sum(xv, axis=0)
+            acc += sc * (dot_xq - ze * sum_x)
+
+        if SPLIT_K == 1:
+            tl.store(out_ptr + offs_n, acc.to(out_ptr.dtype.element_ty), mask=n_mask)
+        else:
+            tl.store(out_ptr + pid_k * stride_ps + offs_n, acc, mask=n_mask)
+
+
+    @triton.jit
+    def _w4a16_dot_splitk_kernel(
+        x_ptr, qw_ptr, s_ptr, z_ptr, out_ptr, in_scale_ptr,
+        M, N, K,
+        stride_xm, stride_xk,
+        stride_qk, stride_qn,
+        stride_sg, stride_sn,
+        stride_zg, stride_zn,
+        stride_ps, stride_om, stride_on,
+        GROUP: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        EVICT_FIRST: tl.constexpr,
+        HAS_INPUT_SCALE: tl.constexpr,
+    ):
+        """Deterministic two-stage Split-K tl.dot kernel for 2 <= M <= 16."""
+        pid_n = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        offs_m = tl.arange(0, BLOCK_M)
+        m_mask = offs_m < M
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < N
+        offs_kp = tl.arange(0, BLOCK_K // 8)
+        shifts = (tl.arange(0, 8) * 4).to(tl.int32)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        n_groups = K // GROUP
+        tiles_per_group = GROUP // BLOCK_K
+        groups_per_split = tl.cdiv(n_groups, SPLIT_K)
+        g_start = pid_k * groups_per_split
+        g_end = tl.minimum(n_groups, g_start + groups_per_split)
+        tile_start = g_start * tiles_per_group
+        tile_end = g_end * tiles_per_group
+
+        for tile in range(tile_start, tile_end):
+            k0 = tile * BLOCK_K
+            prow = k0 // 8 + offs_kp
+            if EVICT_FIRST:
+                qw = tl.load(
+                    qw_ptr + prow[:, None] * stride_qk + offs_n[None, :] * stride_qn,
+                    mask=n_mask[None, :], other=0, eviction_policy="evict_first",
+                )
+            else:
+                qw = tl.load(
+                    qw_ptr + prow[:, None] * stride_qk + offs_n[None, :] * stride_qn,
+                    mask=n_mask[None, :], other=0,
+                )
+            q = (qw[:, None, :] >> shifts[None, :, None]) & 0xF
+            q = tl.reshape(q, (BLOCK_K, BLOCK_N))
+            g = k0 // GROUP
+            sc = tl.load(s_ptr + g * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0)
+            ze = tl.load(z_ptr + g * stride_zg + offs_n * stride_zn, mask=n_mask, other=0.0)
+            w = ((q.to(tl.float32) - ze[None, :].to(tl.float32)) * sc[None, :].to(tl.float32)).to(sc.dtype)
+            kidx = k0 + tl.arange(0, BLOCK_K)
+            xv = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm + kidx[None, :] * stride_xk,
+                mask=m_mask[:, None], other=0.0,
+            )
+            if HAS_INPUT_SCALE:
+                ins = tl.load(in_scale_ptr + kidx).to(xv.dtype)
+                xv = xv * ins[None, :]
+            acc = tl.dot(xv, w, acc)
+
+        if SPLIT_K == 1:
+            tl.store(
+                out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                acc.to(out_ptr.dtype.element_ty),
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+        else:
+            tl.store(
+                out_ptr + pid_k * stride_ps + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                acc,
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+
+
 def w4a16_gemv1_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None, out=None):
     """Single-token (M=1) fused W4A16 GEMV without split-K."""
     if (not _HAS_TRITON) or (not x.is_cuda):
@@ -580,8 +910,8 @@ def gemv1_grouped_config(K, N):
 
 
 def w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None, out=None,
-                              input_scale=None):
-    """Single-token fused W4A16 GEMV with grouped scaling."""
+                              input_scale=None, split_k: int | str = "auto"):
+    """Single-token fused W4A16 GEMV with grouped scaling and deterministic Split-K."""
     if (not _HAS_TRITON) or (not x.is_cuda):
         if input_scale is not None:
             x = x * input_scale.to(x.dtype)
@@ -591,37 +921,38 @@ def w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size: int = GROU
     N = qweight.shape[1]
     assert qweight.shape[0] * 8 == K
     assert K % group_size == 0
-    cfg = gemv1_grouped_config(K, N)
+    sm_count, arch = _get_device_props(x.device)
+    cfg = select_decode_tile_config(1, K, N, group_size=group_size, sm_count=sm_count, arch=arch)
+    explicit_sk_in_cfg = False
     if config:
+        explicit_sk_in_cfg = "SPLIT_K" in config
         cfg.update({k: v for k, v in config.items() if k != "kernel"})
-    BN, BK, SK = cfg["BLOCK_N"], cfg["BLOCK_K"], cfg.get("SPLIT_K", 1)
+    BN, BK = cfg["BLOCK_N"], cfg["BLOCK_K"]
     if BK > group_size:
-        # group_size=64 with the default BLOCK_K=128: shrink the K tile so it
-        # stays inside one quantization group. With the shorter tile, 2 warps
-        # avoids slowdown (especially with a fused input_scale). Keep SPLIT_K=1
-        # on small matrices (K * N <= 5M) to avoid 3-kernel launch overhead.
         BK = group_size
         if config is None:
-            if K <= 2048 and K * N <= 5_000_000:
-                BN = 64 if N >= 4096 else 16
-                SK = 1
-            else:
-                BN, SK = 64, 8
             cfg["num_warps"] = 2
     assert group_size % BK == 0, "BLOCK_K must divide the group size for grouped scaling"
+    if explicit_sk_in_cfg and split_k == "auto":
+        SK = choose_split_k(1, K, N, group_size=group_size, block_n=BN, sm_count=sm_count, split_k=cfg["SPLIT_K"])
+    else:
+        SK = choose_split_k(1, K, N, group_size=group_size, block_n=BN, sm_count=sm_count, split_k=split_k)
     if SK == 1:
         if out is None:
             out = torch.empty((1, N), device=x.device, dtype=x.dtype)
         dst = out
+        stride_ps = 0
     else:
-        dst = torch.zeros((1, N), device=x.device, dtype=torch.float32)
-    _w4a16_gemv1_grouped_kernel[(triton.cdiv(N, BN), SK)](
+        dst = _get_splitk_workspace(SK, 1, N, x.device)
+        stride_ps = dst.stride(0)
+    _w4a16_gemv1_splitk_kernel[(triton.cdiv(N, BN), SK)](
         x, qweight, scales, zeros, dst,
         x if input_scale is None else input_scale,
         N, K,
         qweight.stride(0), qweight.stride(1),
         scales.stride(0), scales.stride(1),
         zeros.stride(0), zeros.stride(1),
+        stride_ps,
         GROUP=group_size, BLOCK_N=BN, BLOCK_K=BK, SPLIT_K=SK,
         EVICT_FIRST=bool(cfg.get("EVICT_FIRST", False)),
         HAS_INPUT_SCALE=input_scale is not None,
@@ -629,7 +960,7 @@ def w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size: int = GROU
     )
     if SK == 1:
         return out
-    y = dst.to(x.dtype)
+    y = dst.sum(dim=0).to(x.dtype)
     if out is not None:
         out.copy_(y)
         return out
@@ -683,25 +1014,34 @@ def dot_grouped_config(M, K, N, group_size: int = GROUP_SIZE):
 
 
 def w4a16_dot_grouped_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE,
-                             config: dict | None = None, input_scale=None):
-    """Grouped tl.dot kernel for 2 <= M <= 16 (single-launch for small K, atomic_add for large K)."""
+                             config: dict | None = None, input_scale=None, split_k: int | str = "auto"):
+    """Grouped tl.dot kernel for 2 <= M <= 16 with deterministic two-stage Split-K."""
     M, K = x.shape
     N = qweight.shape[1]
     if (group_size % 32 != 0) or (K % 32 != 0) or (K % group_size != 0):
         return w4a16_dot_triton(x, qweight, scales, zeros, group_size,
                                 config=dict(dot_config(M, K, N), **(config or {})),
-                                input_scale=input_scale)
-    cfg = dot_grouped_config(M, K, N, group_size)
+                                input_scale=input_scale, split_k=split_k)
+    sm_count, arch = _get_device_props(x.device)
+    cfg = select_decode_tile_config(M, K, N, group_size=group_size, sm_count=sm_count, arch=arch)
+    explicit_sk_in_cfg = False
     if config:
+        explicit_sk_in_cfg = "SPLIT_K" in config
         cfg.update(config)
-    BM, BN, BK, SK = cfg["BLOCK_M"], cfg["BLOCK_N"], cfg["BLOCK_K"], cfg["SPLIT_K"]
+    BM, BN, BK = cfg["BLOCK_M"], cfg["BLOCK_N"], cfg["BLOCK_K"]
     assert group_size % BK == 0 and K % BK == 0
+    if explicit_sk_in_cfg and split_k == "auto":
+        SK = choose_split_k(M, K, N, group_size=group_size, block_n=BN, sm_count=sm_count, split_k=cfg["SPLIT_K"])
+    else:
+        SK = choose_split_k(M, K, N, group_size=group_size, block_n=BN, sm_count=sm_count, split_k=split_k)
     grid = (triton.cdiv(N, BN), SK)
     if SK == 1:
         dst = torch.empty((M, N), device=x.device, dtype=x.dtype)
+        stride_ps = 0
     else:
-        dst = torch.zeros((M, N), device=x.device, dtype=torch.float32)
-    _w4a16_dot_grouped_kernel[grid](
+        dst = _get_splitk_workspace(SK, M, N, x.device)
+        stride_ps = dst.stride(0)
+    _w4a16_dot_splitk_kernel[grid](
         x, qweight, scales, zeros, dst,
         x if input_scale is None else input_scale,
         M, N, K,
@@ -709,36 +1049,37 @@ def w4a16_dot_grouped_triton(x, qweight, scales, zeros, group_size: int = GROUP_
         qweight.stride(0), qweight.stride(1),
         scales.stride(0), scales.stride(1),
         zeros.stride(0), zeros.stride(1),
-        dst.stride(0), dst.stride(1),
+        stride_ps, dst.stride(-2), dst.stride(-1),
         GROUP=group_size,
         BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, SPLIT_K=SK,
         EVICT_FIRST=bool(cfg.get("EVICT_FIRST", True)),
         HAS_INPUT_SCALE=input_scale is not None,
         num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
     )
-    return dst if SK == 1 else dst.to(x.dtype)
+    return dst if SK == 1 else dst.sum(dim=0).to(x.dtype)
 
 
 def w4a16_dot_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None,
-                     input_scale=None):
+                     input_scale=None, split_k: int | str = "auto"):
     """tl.dot kernel, used for 2 <= M <= PREFILL_M_THRESHOLD.
 
-    Dispatches to the grouped single-launch / atomic-add kernel when no
+    Dispatches to the grouped deterministic Split-K kernel when no
     explicit legacy config is given and K/group_size are 32-aligned.
     """
     M, K = x.shape
     N = qweight.shape[1]
     if config is None and (group_size % 32 == 0) and (K % 32 == 0) and (K % group_size == 0):
-        return w4a16_dot_grouped_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale)
+        return w4a16_dot_grouped_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale, split_k=split_k)
     cfg = dot_config(M, K, N)
     if config:
         cfg.update(config)
-    BM, BN, BK, SK = cfg["BLOCK_M"], cfg["BLOCK_N"], cfg["BLOCK_K"], cfg["SPLIT_K"]
+    BM, BN, BK = cfg["BLOCK_M"], cfg["BLOCK_N"], cfg["BLOCK_K"]
+    SK = cfg["SPLIT_K"] if split_k == "auto" else choose_split_k(M, K, N, group_size=group_size, block_n=BN, split_k=split_k)
     grid = (triton.cdiv(N, BN), SK)
     if SK == 1:
         partial = torch.empty((M, N), device=x.device, dtype=x.dtype)
     else:
-        partial = torch.empty((SK, M, N), device=x.device, dtype=torch.float32)
+        partial = _get_splitk_workspace(SK, M, N, x.device)
     _w4a16_kernel[grid](
         x, qweight, scales, zeros, partial,
         x if input_scale is None else input_scale,
@@ -760,10 +1101,10 @@ def w4a16_dot_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, co
 
 
 def w4a16_linear_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None, out=None,
-                        input_scale=None):
+                        input_scale=None, split_k: int | str = "auto"):
     """Fused W4A16 linear: y = x @ dequant(qweight). x [M, K].
 
-    M == 1 uses the no-split GEMV kernel; M > 1 uses the tl.dot split-K kernel.
+    M == 1 uses the grouped deterministic Split-K GEMV kernel; M > 1 uses the tl.dot Split-K kernel.
     """
     if (not _HAS_TRITON) or (not x.is_cuda):
         if input_scale is not None:
@@ -778,11 +1119,11 @@ def w4a16_linear_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE,
         c = None if config is None else {k: v for k, v in config.items() if k != "kernel"}
         if kind == "grouped":
             return w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size, config=c or None, out=out,
-                                              input_scale=input_scale)
+                                              input_scale=input_scale, split_k=split_k)
         if input_scale is not None:
             x = x * input_scale.to(x.dtype)
         return w4a16_gemv1_triton(x, qweight, scales, zeros, group_size, config=c or None, out=out)
-    return w4a16_dot_triton(x, qweight, scales, zeros, group_size, config=config, input_scale=input_scale)
+    return w4a16_dot_triton(x, qweight, scales, zeros, group_size, config=config, input_scale=input_scale, split_k=split_k)
 
 
 
@@ -795,7 +1136,7 @@ import torch.nn as nn
 PREFILL_M_THRESHOLD = 16
 
 
-def _w4a16_linear_impl(x, qweight, scales, zeros, group_size: int, input_scale=None):
+def _w4a16_linear_impl(x, qweight, scales, zeros, group_size: int, input_scale=None, split_k: int | str = "auto"):
     """2D dispatch used by the public op. x is [M, K], contiguous.
 
     input_scale: optional [K] AWQ vector. The decode kernels apply it in
@@ -807,8 +1148,8 @@ def _w4a16_linear_impl(x, qweight, scales, zeros, group_size: int, input_scale=N
             x = x * input_scale.to(x.dtype)
         return w4a16_linear_ref(x, qweight, scales, zeros, group_size)
     if M == 1:
-        return w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale)
-    return w4a16_dot_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale)
+        return w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale, split_k=split_k)
+    return w4a16_dot_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale, split_k=split_k)
 
 
 def _register_custom_op():
@@ -818,15 +1159,17 @@ def _register_custom_op():
     @torch.library.custom_op("w4a16_triton::linear", mutates_args=())
     def linear(x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor,
                zeros: torch.Tensor, group_size: int,
-               input_scale: torch.Tensor | None = None) -> torch.Tensor:
+               input_scale: torch.Tensor | None = None,
+               split_k: int = 0) -> torch.Tensor:
         x2 = x.reshape(-1, x.shape[-1])
         if not x2.is_contiguous():
             x2 = x2.contiguous()
-        y = _w4a16_linear_impl(x2, qweight, scales, zeros, group_size, input_scale)
+        sk: int | str = "auto" if split_k <= 0 else split_k
+        y = _w4a16_linear_impl(x2, qweight, scales, zeros, group_size, input_scale, split_k=sk)
         return y.reshape(*x.shape[:-1], qweight.shape[1])
 
     @linear.register_fake
-    def _(x, qweight, scales, zeros, group_size, input_scale=None):
+    def _(x, qweight, scales, zeros, group_size, input_scale=None, split_k=0):
         torch._check(x.shape[-1] == qweight.shape[0] * 8)
         return x.new_empty((*x.shape[:-1], qweight.shape[1]))
 
@@ -836,18 +1179,20 @@ def _register_custom_op():
 _CUSTOM_OP = _register_custom_op()
 
 
-def w4a16_linear_op(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, input_scale=None):
+def w4a16_linear_op(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, input_scale=None,
+                    split_k: int | str = "auto"):
     """Functional W4A16 linear that accepts [..., K] and is opaque to torch.compile.
 
     Registered as torch.ops.w4a16_triton.linear so torch.compile(fullgraph=True)
-    traces through it without graph breaks.
+    emits one call per linear instead of tracing through the Triton kernel.
     """
-    if _CUSTOM_OP is None:  # pragma: no cover
-        x2 = x.reshape(-1, x.shape[-1]).contiguous()
-        return _w4a16_linear_impl(x2, qweight, scales, zeros, group_size, input_scale).reshape(*x.shape[:-1], qweight.shape[1])
-    if input_scale is None:
-        return torch.ops.w4a16_triton.linear(x, qweight, scales, zeros, int(group_size))
-    return torch.ops.w4a16_triton.linear(x, qweight, scales, zeros, int(group_size), input_scale)
+    sk_norm = parse_split_k(split_k)
+    sk_int = 0 if sk_norm == "auto" else int(sk_norm)
+    if _CUSTOM_OP is not None:
+        return torch.ops.w4a16_triton.linear(x, qweight, scales, zeros, group_size, input_scale, sk_int)
+    x2 = x.reshape(-1, x.shape[-1]).contiguous()
+    y = _w4a16_linear_impl(x2, qweight, scales, zeros, group_size, input_scale, split_k=sk_norm)
+    return y.reshape(*x.shape[:-1], qweight.shape[1])
 
 
 class W4A16Linear(nn.Module):
@@ -863,13 +1208,15 @@ class W4A16Linear(nn.Module):
                  group_size: int = GROUP_SIZE, dtype=torch.float16, device=None,
                  prefill_threshold: int = PREFILL_M_THRESHOLD,
                  input_scale: torch.Tensor | None = None,
-                 in_perm: torch.Tensor | None = None):
+                 in_perm: torch.Tensor | None = None,
+                 split_k: int | str = "auto"):
         super().__init__()
         assert in_features % group_size == 0
         self.in_features = in_features
         self.out_features = out_features
         self.group_size = group_size
         self.prefill_threshold = prefill_threshold
+        self.split_k = parse_split_k(split_k)
         # When True (default) and input_scale is set, decode applies the AWQ
         # scale inside the Triton kernel. Set False to use the separate multiply.
         self.fuse_input_scale = True
@@ -902,7 +1249,7 @@ class W4A16Linear(nn.Module):
             self.register_buffer("in_perm", perm)
 
     @classmethod
-    def from_linear(cls, linear: nn.Linear, group_size: int = GROUP_SIZE):
+    def from_linear(cls, linear: nn.Linear, group_size: int = GROUP_SIZE, split_k: int | str = "auto"):
         """Quantize an nn.Linear. Returns None if in_features is not divisible by group_size."""
         K, N = linear.in_features, linear.out_features
         if K % group_size != 0:
@@ -910,7 +1257,8 @@ class W4A16Linear(nn.Module):
         w = linear.weight.detach()  # [N, K]
         dtype = w.dtype if w.dtype in (torch.float16, torch.bfloat16) else torch.float16
         qw, s, z = quantize_int4_groupwise(w.to(dtype).t().contiguous(), group_size)
-        mod = cls(K, N, bias=linear.bias is not None, group_size=group_size, dtype=dtype, device=w.device)
+        mod = cls(K, N, bias=linear.bias is not None, group_size=group_size, dtype=dtype, device=w.device,
+                  split_k=split_k)
         mod.qweight.copy_(qw)
         mod.scales.copy_(s)
         mod.zeros.copy_(z)
@@ -950,12 +1298,13 @@ class W4A16Linear(nn.Module):
         elif self.input_scale is not None and self.fuse_input_scale:
             # Decode: the AWQ scale is fused into the Triton kernel.
             y = w4a16_linear_op(x, self.qweight, self.scales, self.zeros, self.group_size,
-                                self.input_scale)
+                                self.input_scale, split_k=self.split_k)
         else:
             if self.input_scale is not None:
                 # Unfused comparison path (fuse_input_scale=False): separate multiply.
                 x = x * self.input_scale.to(dtype=x.dtype)
-            y = w4a16_linear_op(x, self.qweight, self.scales, self.zeros, self.group_size)
+            y = w4a16_linear_op(x, self.qweight, self.scales, self.zeros, self.group_size,
+                                split_k=self.split_k)
         if self.bias is not None:
             y = y + self.bias
         return y

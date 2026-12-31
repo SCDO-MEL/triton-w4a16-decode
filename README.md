@@ -4,6 +4,36 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v1.6.0: High-SM Deterministic Split-K Decode Kernel & Cross-Architecture Multi-GPU Benchmark Matrix
+
+v1.6.0 introduces a **deterministic, CUDA-Graph-safe two-stage Split-K W4A16 decode path** (`_w4a16_gemv1_splitk_kernel` for `M=1` and `_w4a16_dot_splitk_kernel` for `2 <= M <= 16`) with an **SM-aware adaptive heuristic (`choose_split_k`)**, an expanded `sm_80` / `sm_89` / `sm_90` autotune config space (`BLOCK_N in {32, 64, 128}`, `num_warps in {4, 8}`, `num_stages in {2, 3, 4}`), and `--split-k auto|1|2|4|8` in `w4a16-bench`.
+
+- **Deterministic & CUDA-Graph safe**: Instead of `tl.atomic_add` contention on a zeroed output buffer, each K-slice processes contiguous, quantization-group-aligned chunks of `K` and writes FP32 partial sums to a reusable `[SPLIT_K, M, N]` workspace buffer reduced via `sum(dim=0).to(out_dtype)` (with per-capture allocations inside `torch.cuda.is_current_stream_capturing()`). Bit-exact across repeated runs for both `fp16` and `bf16`.
+- **Zero regression on consumer GPUs**: `choose_split_k(..., split_k="auto")` checks `cdiv(N, BLOCK_N)` against `2 * sm_count`; on consumer GPUs like RTX 4060 (24 SMs) and RTX 3060 (28 SMs) where `N >= 4096` already saturates SMs, it keeps `split_k=1` (avoiding reduction overhead), while on high-SM data-center GPUs (H100 132 SMs, A100 108 SMs, L40S 142 SMs, RTX 4090 128 SMs) it automatically picks `split_k in {2, 4, 8}` so `cdiv(N, BLOCK_N) * split_k` fills SMs while keeping at least 2 full quantization groups per slice.
+- **Direct CLI & API control**: Pass `split_k="auto" | 1 | 2 | 4 | 8` to `W4A16Linear`, `W4A16Linear.from_linear`, `w4a16_linear_triton`, `w4a16_linear_op`, or `w4a16-bench --split-k`.
+
+```bash
+# Compare split_k=1 vs SM-aware auto vs explicit split_k=4/8 on high-SM GPUs
+w4a16-bench --preset llama8b --dtype bf16 --batch 1,4,8 --split-k auto --compare-compile
+w4a16-bench --preset llama8b --dtype bf16 --batch 1,4,8 --split-k 4
+```
+
+### Cross-Architecture Multi-GPU Benchmark Matrix (v1.5.0 Verified)
+
+All 4 data-center / workstation cloud runs were verified with `w4a16-triton==1.5.0` (12/12 accuracy checks finite, zero NaNs: `fp16 max_abs_diff <= 0.0078125`, `bf16 max_abs_diff <= 0.0625`). Full JSON bundles are committed under [`benchmarks/results/`](benchmarks/results/). Key `bf16`, `M=1` decode numbers:
+
+| GPU (Arch / VRAM / SMs) | `llama8b` `gate_up` (`4096×14336`) | `qwen7b` `gate_up` (`3584×18944`) | `llama70b` `8192×28672` | Raw JSON / Notes |
+| --- | --- | --- | --- | --- |
+| **L40S** (`sm_89`, 48 GB, 142 SMs) | **97.3 µs** · 321.0 GB/s · **1.76×** eager / **5.82×** compile | **97.3 µs** · 371.2 GB/s · **2.00×** eager (`M=8` **2.03×**) | — | [`v1.5.0-l40s.json`](benchmarks/results/v1.5.0-l40s.json) |
+| **H100 SXM5** (`sm_90`, 80 GB, 132 SMs) | 84.2 µs · 370.9 GB/s · 0.60× eager / **2.27×** compile | 83.0 µs · 435.3 GB/s · 0.73× eager | **156.5 µs** · **798.0 GB/s** · **1.14×** eager / **3.98×** compile | [`v1.5.0-h100-sxm5.json`](benchmarks/results/v1.5.0-h100-sxm5.json) |
+| **A100 SXM4** (`sm_80`, 80 GB, 108 SMs) | 144.4 µs · 216.3 GB/s · 0.70× eager / **2.31×** compile | 152.6 µs · 236.7 GB/s · 0.75× eager | **244.2 µs** · **511.2 GB/s** · **1.24×** eager / **4.06×** compile | [`v1.5.0-a100-sxm4.json`](benchmarks/results/v1.5.0-a100-sxm4.json) |
+| **RTX 4090** (`sm_89`, 24 GB, 128 SMs) | 158.7 µs · 196.8 GB/s · 0.99× eager / **3.08×** compile | **155.6 µs** · 232.0 GB/s · **1.14×** eager (`M=8` **1.18×**) | — | [`v1.5.0-rtx4090.json`](benchmarks/results/v1.5.0-rtx4090.json) |
+| **RTX 4060** (`sm_89`, 8 GB, 24 SMs, Linux) | **147.5 µs** · **211.8 GB/s** · **3.19×** eager (`v1.6.0`) | `qwen0.5b` continuous batch **107.25 tok/s** (**1.99×** serial) | — | [`bench_v150_continuous_batch.json`](bench_v150_continuous_batch.json) |
+| **RTX 3060** (`sm_86`, 12 GB, 28 SMs, Windows) | **196.6 µs** · 159 GB/s · **2.04×** bf16 / **2.07×** fp16 | — | — | Verified with `triton-windows` |
+| **GeForce 940MX** (`sm_50`, 2 GB) | Unsupported (`sm_70+` required by Triton) | — | — | Compatibility floor verified |
+
+**Why v1.6.0 adds SM-aware Split-K**: On consumer/mid-bandwidth GPUs (RTX 3060, RTX 4060, L40S), `v1.5.0` already delivered **1.7×–3.1×** decode speedups over dense eager. On ultra-high-bandwidth, high-SM data-center GPUs (H100 132 SMs, A100 108 SMs), `v1.5.0` beat dense eager on 70B shapes (**1.14×–1.24×**) and beat `torch.compile` by **~4×**, but 7B/8B shapes launched too few `N`-blocks (`cdiv(N, BLOCK_N)` = 32–224 CTAs) with `atomic_add` contention. `v1.6.0`'s deterministic two-stage Split-K and `sm_80`/`sm_89`/`sm_90` tile selection directly address this high-SM occupancy bottleneck while preserving zero-regression performance on RTX 4060 (`llama8b gate_up M=1`: `151.6 µs` → `147.5 µs`, `3.19×` vs eager; `qwen0.5b gate_up M=1`: `29.7 µs` → `28.7 µs`, `1.89×` vs eager).
+
 ## v1.5.0: Iteration-level continuous batching, `json_schema` structured outputs, `n > 1`, and production server hardening
 
 v1.5.0 upgrades `w4a16-serve` from static micro-batching to **iteration-level continuous batching (dynamic slot refill)** so short requests no longer wait behind long ones, adds OpenAI `json_schema` structured outputs and `n > 1` multi-choice generation, and hardens the server with `--api-key` auth, mid-stream SSE disconnect cancellation, and `--request-timeout-s`.

@@ -2119,9 +2119,9 @@ class W4A16ServerEngine:
 
         try:
             import w4a16_triton as w4
-            version = str(getattr(w4, "__version__", "1.5.0"))
+            version = str(getattr(w4, "__version__", "1.6.0"))
         except Exception:
-            version = "1.5.0"
+            version = "1.6.0"
 
         with self._metrics_lock:
             reqs = self._requests_total

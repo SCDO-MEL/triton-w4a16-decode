@@ -101,18 +101,29 @@ def effective_bytes(m: int, k: int, n: int, group_size: int, elem_bytes: int = 2
     return qweight_bytes + scale_zero_bytes + act_bytes
 
 
+def parse_split_k_arg(val: str) -> int | str:
+    """Parse --split-k CLI flag ('auto' or positive integer like 1, 2, 4, 8)."""
+    import w4a16_triton as w4
+    return w4.parse_split_k(val)
+
+
 def format_markdown_table(rows: Sequence[dict], *, include_compile: bool = False) -> str:
     """Render benchmark result rows as a crisp Markdown table."""
+    include_split_k = any("split_k" in r for r in rows)
     headers = [
         "GPU",
         "Dtype",
         "Shape (KxN)",
         "M",
+    ]
+    if include_split_k:
+        headers.append("Split-K")
+    headers.extend([
         "W4A16 (us)",
         "Eff. GB/s",
         "Eager (us)",
         "vs Eager",
-    ]
+    ])
     if include_compile:
         headers.extend(["Compile (us)", "vs Compile"])
 
@@ -127,11 +138,15 @@ def format_markdown_table(rows: Sequence[dict], *, include_compile: bool = False
             str(r["dtype"]),
             shape_label,
             str(r["M"]),
+        ]
+        if include_split_k:
+            cols.append(str(r.get("split_k", "-")))
+        cols.extend([
             f"{r['w4a16_us']:.1f}",
             f"{r['effective_gb_s']:.1f}",
             f"{r['eager_us']:.1f}",
             f"{r['speedup_vs_eager']:.2f}x",
-        ]
+        ])
         if include_compile:
             comp_us = r.get("compile_us")
             comp_sp = r.get("speedup_vs_compile")
@@ -187,7 +202,10 @@ def run_benchmark(args: argparse.Namespace) -> dict:
     if torch_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         raise RuntimeError("bfloat16 is not supported on this CUDA device")
 
+    split_k_mode = w4.parse_split_k(getattr(args, "split_k", "auto"))
     gpu_name = torch.cuda.get_device_name(0)
+    sm_count = w4.get_device_sm_count(0)
+    arch = w4.get_device_arch(0)
     rows: list[dict] = []
 
     with torch.inference_mode():
@@ -197,7 +215,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
             w_dense = torch.randn((n, k), device="cuda", dtype=torch_dtype) * 0.02
             lin = torch.nn.Linear(k, n, bias=False, device="cuda", dtype=torch_dtype)
             lin.weight.data.copy_(w_dense)
-            q_mod = w4.W4A16Linear.from_linear(lin, group_size=group_size)
+            q_mod = w4.W4A16Linear.from_linear(lin, group_size=group_size, split_k=split_k_mode)
 
             compiled_fn = None
             if args.compare_compile:
@@ -215,6 +233,11 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                 eff_gb_s = (n_bytes / (w4_us * 1e-6)) / 1e9 if w4_us > 0 else 0.0
                 sp_eager = eager_us / w4_us if w4_us > 0 else 0.0
 
+                tile_cfg = w4.select_decode_tile_config(m, k, n, group_size=group_size, sm_count=sm_count, arch=arch)
+                resolved_sk = w4.choose_split_k(
+                    m, k, n, group_size=group_size, block_n=tile_cfg["BLOCK_N"],
+                    sm_count=sm_count, split_k=split_k_mode,
+                )
                 row: dict = {
                     "gpu": gpu_name,
                     "dtype": args.dtype,
@@ -223,6 +246,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                     "N": n,
                     "M": m,
                     "group_size": group_size,
+                    "split_k": resolved_sk,
                     "w4a16_us": round(w4_us, 3),
                     "effective_gb_s": round(eff_gb_s, 3),
                     "eager_us": round(eager_us, 3),
@@ -239,9 +263,11 @@ def run_benchmark(args: argparse.Namespace) -> dict:
 
     meta = {
         "gpu": gpu_name,
+        "sm_count": sm_count,
         "dtype": args.dtype,
         "preset": args.preset,
         "group_size": group_size,
+        "split_k": split_k_mode,
         "warmup": int(args.warmup),
         "iters": int(args.iters),
         "compare_compile": bool(args.compare_compile),
@@ -295,6 +321,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=128,
         help="INT4 quantization group size (default: 128)",
+    )
+    p.add_argument(
+        "--split-k",
+        default="auto",
+        help="Split-K reduction factor: 'auto' (SM-aware heuristic) or positive int e.g. 1, 2, 4, 8 (default: auto)",
     )
     p.add_argument(
         "--warmup",

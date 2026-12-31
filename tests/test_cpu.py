@@ -3048,3 +3048,141 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
     assert args.api_key == "k1"
     assert args.request_timeout_s == 12.5
     assert args.no_continuous_batching is True
+
+
+# ---------------------------------------------------------------------------
+# v1.6.0: High-SM deterministic Split-K heuristic, autotune configs & CLI
+# ---------------------------------------------------------------------------
+
+
+def test_v160_version():
+    assert w4.__version__ == "1.6.0"
+
+
+def test_v160_parse_split_k():
+    assert w4.parse_split_k("auto") == "auto"
+    assert w4.parse_split_k("AUTO") == "auto"
+    assert w4.parse_split_k(None) == "auto"
+    assert w4.parse_split_k(1) == 1
+    assert w4.parse_split_k(4) == 4
+    assert w4.parse_split_k("8") == 8
+    for bad in (0, -2, True, False, "0", "-1", "invalid", 1.5):
+        with pytest.raises(ValueError):
+            w4.parse_split_k(bad)
+
+
+def test_v160_choose_split_k_multi_gpu_profiles():
+    # High-SM data-center GPUs: H100 (132), A100 (108), L40S (142), RTX 4090 (128)
+    # 8B down_proj (14336x4096, block_n=64 -> 64 N-blocks) needs Split-K to fill 2*SMs
+    assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=132, split_k="auto") == 8  # H100
+    assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=108, split_k="auto") == 4  # A100
+    assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=142, split_k="auto") == 8  # L40S
+    assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=128, split_k="auto") == 4  # 4090
+
+    # 8B gate_up (4096x14336, block_n=64 -> 224 N-blocks)
+    assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=132, split_k="auto") == 2  # H100
+    assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=108, split_k="auto") == 1  # A100 (224 >= 216)
+    assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=142, split_k="auto") == 2  # L40S
+    assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=128, split_k="auto") == 2  # 4090
+
+    # 7B down_proj (18944x3584, block_n=64 -> 56 N-blocks)
+    assert w4.choose_split_k(4, 18944, 3584, 128, block_n=64, sm_count=132, split_k="auto") == 8
+
+    # 70B gate_up (8192x28672, block_n=64 -> 448 N-blocks) already saturates H100/A100
+    assert w4.choose_split_k(1, 8192, 28672, 128, block_n=64, sm_count=132, split_k="auto") == 1
+    assert w4.choose_split_k(1, 8192, 28672, 128, block_n=64, sm_count=108, split_k="auto") == 1
+    # 70B down_proj (28672x8192, block_n=64 -> 128 N-blocks) splits on H100 (target=264)
+    assert w4.choose_split_k(1, 28672, 8192, 128, block_n=64, sm_count=132, split_k="auto") == 4
+
+    # Consumer GPUs: RTX 4060 (24 SMs, target=48) and RTX 3060 (28 SMs, target=56)
+    # 8B shapes (N>=4096, 64+ N-blocks) stay split_k=1 -> zero overhead/regression
+    assert w4.choose_split_k(1, 4096, 4096, 128, block_n=64, sm_count=24, split_k="auto") == 1
+    assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=24, split_k="auto") == 1
+    assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=28, split_k="auto") == 1
+    # 0.5B down_proj (4864x896, block_n=64 -> 14 N-blocks) uses split_k=4 on 4060/3060
+    assert w4.choose_split_k(4, 4864, 896, 128, block_n=64, sm_count=24, split_k="auto") == 4
+    assert w4.choose_split_k(4, 4864, 896, 128, block_n=64, sm_count=28, split_k="auto") == 4
+    # 0.5B small K (K=896 < 2048) stays split_k=1
+    assert w4.choose_split_k(1, 896, 4864, 128, block_n=64, sm_count=132, split_k="auto") == 1
+
+
+def test_v160_choose_split_k_prefill_alignment_and_explicit():
+    # Prefill (M > 16) always returns 1 in auto mode
+    assert w4.choose_split_k(32, 14336, 4096, 128, block_n=64, sm_count=132, split_k="auto") == 1
+    # Group-size alignment: K=2048, group_size=256 -> only 8 groups, so max auto split_k is 4 (2*4 <= 8)
+    assert w4.choose_split_k(1, 2048, 512, 256, block_n=64, sm_count=132, split_k="auto") == 4
+    # Explicit split_k is respected and clamped to n_groups
+    assert w4.choose_split_k(1, 4096, 4096, 128, block_n=64, sm_count=24, split_k=4) == 4
+    assert w4.choose_split_k(1, 4096, 4096, 128, block_n=64, sm_count=132, split_k=1) == 1
+    assert w4.choose_split_k(1, 256, 256, 128, block_n=64, sm_count=132, split_k=8) == 2
+    # _FORCE_GEMV_SPLIT_K1 forces 1 for M=1 in auto mode
+    prev = w4._FORCE_GEMV_SPLIT_K1
+    try:
+        w4._FORCE_GEMV_SPLIT_K1 = True
+        assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=132, split_k="auto") == 1
+    finally:
+        w4._FORCE_GEMV_SPLIT_K1 = prev
+
+
+def test_v160_autotune_configs_and_tile_selection():
+    cfgs_90 = w4.get_autotune_configs((9, 0))
+    cfgs_80 = w4.get_autotune_configs((8, 0))
+    cfgs_89 = w4.get_autotune_configs((8, 9))
+    assert len(cfgs_90) == 18 and len(cfgs_80) == 18 and len(cfgs_89) == 18
+    assert {c["BLOCK_N"] for c in cfgs_90} == {32, 64, 128}
+    assert {c["num_warps"] for c in cfgs_90} == {4, 8}
+    assert {c["num_stages"] for c in cfgs_90} == {2, 3, 4}
+    cfgs_75 = w4.get_autotune_configs((7, 5))
+    assert all(c["BLOCK_N"] <= 64 and c["num_stages"] <= 3 for c in cfgs_75)
+
+    h100_m1 = w4.select_decode_tile_config(1, 4096, 14336, 128, sm_count=132, arch=(9, 0))
+    assert h100_m1["BLOCK_N"] == 64 and h100_m1["num_stages"] == 4
+    h100_m8 = w4.select_decode_tile_config(8, 4096, 14336, 128, sm_count=132, arch=(9, 0))
+    assert h100_m8["BLOCK_N"] == 128 and h100_m8["num_warps"] == 8 and h100_m8["num_stages"] == 4
+    rtx4060_m1 = w4.select_decode_tile_config(1, 4096, 14336, 128, sm_count=24, arch=(8, 9))
+    assert rtx4060_m1["BLOCK_N"] == 32 and rtx4060_m1["num_stages"] == 2
+
+
+def test_v160_w4a16linear_split_k_api_cpu():
+    lin = torch.nn.Linear(256, 128, bias=True).half()
+    q_auto = w4.W4A16Linear.from_linear(lin, group_size=128)
+    q_sk4 = w4.W4A16Linear.from_linear(lin, group_size=128, split_k=4)
+    assert q_auto.split_k == "auto"
+    assert q_sk4.split_k == 4
+    x = torch.randn(2, 256, dtype=torch.float16)
+    y_auto = q_auto(x)
+    y_sk4 = q_sk4(x)
+    assert torch.equal(y_auto, y_sk4)
+    with pytest.raises(ValueError):
+        w4.W4A16Linear(256, 128, group_size=128, split_k=0)
+
+
+def test_v160_bench_cli_split_k_and_markdown():
+    import w4a16_bench as bench
+
+    p = bench.build_arg_parser()
+    assert p.parse_args([]).split_k == "auto"
+    assert p.parse_args(["--split-k", "4"]).split_k == "4"
+    assert bench.parse_split_k_arg("auto") == "auto"
+    assert bench.parse_split_k_arg("8") == 8
+    with pytest.raises(ValueError):
+        bench.parse_split_k_arg("0")
+
+    rows = [
+        {
+            "gpu": "NVIDIA H100 80GB HBM3",
+            "dtype": "bf16",
+            "name": "down_proj",
+            "K": 14336,
+            "N": 4096,
+            "M": 1,
+            "split_k": 8,
+            "w4a16_us": 62.0,
+            "effective_gb_s": 500.0,
+            "eager_us": 54.7,
+            "speedup_vs_eager": 0.88,
+        }
+    ]
+    md = bench.format_markdown_table(rows, include_compile=False)
+    assert "| Split-K |" in md
+    assert "| 8 |" in md
