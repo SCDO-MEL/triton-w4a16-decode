@@ -2,6 +2,16 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v1.4.0
+
+- **OpenAI API parity in `w4a16-serve` & `w4a16_triton.py`** (both `B=1` serial and `B>1` dynamic micro-batching, non-streaming JSON and SSE streaming):
+  - `stream_options: {"include_usage": true}`: emits the standard final usage SSE chunk (`choices: []`, `usage: {prompt_tokens, completion_tokens, total_tokens}`) immediately before `data: [DONE]` on both `/v1/chat/completions` and `/v1/completions`.
+  - `presence_penalty` & `frequency_penalty` (`-2.0` to `2.0`, default `0.0`): applies exact OpenAI logit penalties per generated token count (`logits[t] -= frequency_penalty * count[t] + presence_penalty * (count[t] > 0)`) in `apply_presence_frequency_penalty()`, `sample_next_token()`, `CUDAGraphDecoder.stream_generate()`, and batched `w4a16_serve` decoding with strict per-slot isolation.
+  - `logprobs` & `top_logprobs` (`0..20`): returns OpenAI-standard `choices[0].logprobs.content` on `/v1/chat/completions` (JSON and per-token SSE deltas) and `choices[0].logprobs = {tokens, token_logprobs, top_logprobs}` on `/v1/completions`, with zero overhead when disabled.
+  - `GET /metrics/prometheus`: exposes Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`) with `w4a16_requests_total`, `w4a16_prompt_tokens_total`, `w4a16_completion_tokens_total`, `w4a16_active_requests`, `w4a16_batches_total`, `w4a16_batch_size_avg`, `w4a16_prefix_cache_hits_total`, `w4a16_prefix_cache_misses_total`, `w4a16_gpu_memory_allocated_bytes`, and `w4a16_model_info`.
+- **HuggingFace Hub Repo-ID auto-loading**: `from_checkpoint()` and `w4a16-serve --checkpoint` now accept HuggingFace Hub repo IDs (`org/repo`) via `huggingface_hub.snapshot_download` with optional `revision` / `--revision`, respecting `HF_HUB_OFFLINE` with actionable offline errors.
+- **Verification on RTX 4060 (`Qwen/Qwen2.5-0.5B-Instruct`, `g=128`, `bench_v140_openai_parity.json`)**: live `w4a16-serve --dtype bf16 --kv-cache-dtype int8 --max-batch-size 4` verified `stream_options.include_usage`, `logprobs=True, top_logprobs=3` (7/7 greedy top-1 match, finite negative logprobs), `presence_penalty=1.0, frequency_penalty=0.5` (repetition reduced from 48 to 13 occurrences, unique word ratio `0.021 -> 0.732`), `GET /metrics/prometheus` (HTTP 200, live GPU memory & counters), `logprobs=False` (`51.23 tok/s`) vs `logprobs=True, top_logprobs=5` (`45.55 tok/s`), 92/92 CPU tests across 7 `PYTHONHASHSEED` values, `check_fused.py` 64/64 PASS, and `test_checkpoint.py` `ALL_OK True`.
+
 ## v1.3.0
 
 - Added `w4a16-bench` (`w4a16_bench.py`), a zero-extra-dependency GPU benchmark CLI registered in `[project.scripts]` and shipped inside the wheel (`--preset qwen0.5b|qwen7b|llama8b|custom`, `--shapes KxN,...`, `--batch 1,4,8`, `--dtype fp16|bf16`, `--group-size`, `--warmup`, `--iters`, `--compare-compile`, `--json`). Prints a Markdown table with latency, effective GB/s, and speedup vs eager (and optional `torch.compile(mode='max-autotune')`).

@@ -1,0 +1,111 @@
+{
+  "version": "1.4.0",
+  "gpu": "NVIDIA GeForce RTX 4060",
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "config": {
+    "group_size": 128,
+    "dtype": "bf16",
+    "kv_cache_dtype": "int8",
+    "max_batch_size": 4,
+    "max_cache_len": 512
+  },
+  "startup_s": 7.51,
+  "sse_include_usage": {
+    "passed": true,
+    "final_chunk_choices_empty": true,
+    "usage": {
+      "prompt_tokens": 38,
+      "completion_tokens": 20,
+      "total_tokens": 58,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    }
+  },
+  "logprobs": {
+    "passed": true,
+    "top_logprobs": 3,
+    "tokens_verified": 7,
+    "greedy_top1_exact_match": true,
+    "all_finite_le_zero": true,
+    "sse_logprobs_passed": true,
+    "sample_token": {
+      "token": "The",
+      "logprob": -0.019867470487952232,
+      "bytes": [
+        84,
+        104,
+        101
+      ],
+      "top_logprobs": [
+        {
+          "token": "The",
+          "logprob": -0.019867470487952232,
+          "bytes": [
+            84,
+            104,
+            101
+          ]
+        },
+        {
+          "token": "Paris",
+          "logprob": -4.394867420196533,
+          "bytes": [
+            80,
+            97,
+            114,
+            105,
+            115
+          ]
+        },
+        {
+          "token": "France",
+          "logprob": -5.894867420196533,
+          "bytes": [
+            70,
+            114,
+            97,
+            110,
+            99,
+            101
+          ]
+        }
+      ]
+    }
+  },
+  "penalties": {
+    "passed": true,
+    "presence_penalty": 1.0,
+    "frequency_penalty": 0.5,
+    "baseline_hello_count": 48,
+    "penalized_hello_count": 13,
+    "baseline_unique_word_ratio": 0.0208,
+    "penalized_unique_word_ratio": 0.7317
+  },
+  "logprobs_overhead": {
+    "logprobs_false_median": {
+      "completion_tokens": 64,
+      "wall_ms": 1250.7759400177747,
+      "tok_per_s": 51.23,
+      "ttft_ms": 71.89,
+      "total_ms": 1249.37
+    },
+    "logprobs_true_top5_median": {
+      "completion_tokens": 64,
+      "wall_ms": 1407.885301974602,
+      "tok_per_s": 45.55,
+      "ttft_ms": 72.61,
+      "total_ms": 1405.16
+    },
+    "throughput_delta_pct": 11.09
+  },
+  "prometheus": {
+    "passed": true,
+    "content_type": "text/plain; version=0.0.4; charset=utf-8",
+    "requests_total": 12,
+    "prompt_tokens_total": 441,
+    "completion_tokens_total": 524,
+    "batches_total": 12,
+    "gpu_memory_allocated_bytes": 512025600
+  }
+}

@@ -4,6 +4,39 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v1.4.0: OpenAI API parity (`logprobs`, `stream_options`, penalties), Prometheus metrics, and HF Hub checkpoint auto-loading
+
+v1.4.0 brings `w4a16-serve` to full OpenAI client parity across both `B=1` serial and `B>1` dynamic micro-batching (JSON and SSE), adds Prometheus metrics scraping, and lets `from_checkpoint()` / `w4a16-serve --checkpoint` load pre-quantized W4A16, AutoAWQ, and GPTQ checkpoints directly by HuggingFace Hub repo ID.
+
+```bash
+# Install from PyPI:
+pip install w4a16-triton
+
+# Load a quantized checkpoint directly by HuggingFace Hub repo ID (with optional --revision):
+PYTORCH_ALLOC_CONF=backend:native PYTORCH_CUDA_ALLOC_CONF=backend:native \
+  w4a16-serve --checkpoint org/model-awq --revision main --dtype bf16 --kv-cache-dtype int8 --max-batch-size 4 --port 8000
+
+# Scrape Prometheus metrics alongside JSON /metrics:
+curl http://127.0.0.1:8000/metrics/prometheus
+```
+
+- **OpenAI `stream_options: {"include_usage": true}`**: emits the final usage SSE chunk (`choices: []`, `usage: {prompt_tokens, completion_tokens, total_tokens}`) right before `data: [DONE]` on `/v1/chat/completions` and `/v1/completions`.
+- **OpenAI `presence_penalty` & `frequency_penalty`** (`-2.0` to `2.0`): exact per-generated-token logit penalties in `sample_next_token()`, `CUDAGraphDecoder.stream_generate()`, and batched `w4a16-serve` with strict per-slot isolation.
+- **OpenAI `logprobs` & `top_logprobs` (`0..20`)**: standard `choices[0].logprobs.content` (chat JSON & SSE) and `{tokens, token_logprobs, top_logprobs}` (completions JSON & SSE), with zero overhead when disabled.
+- **Prometheus endpoint (`GET /metrics/prometheus`)**: exposes `w4a16_requests_total`, `w4a16_prompt_tokens_total`, `w4a16_completion_tokens_total`, `w4a16_active_requests`, `w4a16_batches_total`, `w4a16_batch_size_avg`, `w4a16_prefix_cache_hits_total`, `w4a16_prefix_cache_misses_total`, `w4a16_gpu_memory_allocated_bytes`, and `w4a16_model_info`.
+- **HF Hub Repo-ID auto-loading**: `from_checkpoint("org/repo", revision=...)` and `w4a16-serve --checkpoint org/repo --revision ...` resolve Hub checkpoints via `huggingface_hub.snapshot_download` and respect `HF_HUB_OFFLINE`.
+
+### Verified RTX 4060 results (`Qwen/Qwen2.5-0.5B-Instruct`, `g=128`, `bf16` + `int8` KV, `B=4`, `bench_v140_openai_parity.json`)
+
+| check | result |
+| --- | --- |
+| SSE `stream_options.include_usage` | **PASS** (`choices: []` final usage chunk verified before `[DONE]`) |
+| `logprobs: true, top_logprobs: 3` (JSON + SSE) | **PASS** (7/7 tokens, all finite `<= 0`, sorted descending, exact greedy top-1 match) |
+| `presence_penalty=1.0, frequency_penalty=0.5` | **PASS** (repetition reduced `48 -> 13` occurrences, unique word ratio `0.021 -> 0.732`, 0 NaN) |
+| `logprobs` throughput (`max_tokens=64`) | `logprobs=False`: **51.23 tok/s** (zero overhead); `logprobs=True, top_logprobs=5`: **45.55 tok/s** |
+| `GET /metrics/prometheus` | **PASS** (HTTP 200 `text/plain; version=0.0.4`, live counters & `512.03 MB` GPU memory) |
+| Regressions | **92/92** CPU tests (7 `PYTHONHASHSEED` values), `check_fused.py` **64/64**, `test_checkpoint.py` **`ALL_OK True`** |
+
 ## v1.3.0: `w4a16-bench` CLI, end-to-end `bfloat16`, batched INT8 KV serving, and PyPI Trusted Publishing
 
 v1.3.0 ships a one-command GPU benchmark CLI (`w4a16-bench`), full end-to-end `bfloat16` support across kernels, checkpoints, and `w4a16-serve`, verified batched INT8 KV-cache serving, and PyPI-ready packaging with OIDC Trusted Publishing.

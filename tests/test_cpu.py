@@ -1,5 +1,6 @@
 import copy
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -2113,3 +2114,453 @@ def test_serve_dtype_bf16_health_metrics_and_cli():
         assert m["kv_cache_dtype"] == "int8"
     finally:
         eng.close()
+
+
+# ---------------------------------------------------------------------------
+# v1.4.0: OpenAI parity (stream_options, logprobs, presence/frequency penalty,
+#         Prometheus /metrics/prometheus) & HF Hub repo-ID checkpoint loading
+# ---------------------------------------------------------------------------
+
+
+def test_presence_and_frequency_penalty_exact_openai_formula():
+    logits = torch.tensor([[2.0, 1.5, 1.0, 0.5], [1.0, 2.0, 3.0, 0.0]], dtype=torch.float32)
+    # Row 0: token 0 appeared twice, token 1 once; Row 1: token 2 appeared three times.
+    gen = torch.tensor([[0, 0, 1], [2, 2, 2]], dtype=torch.long)
+
+    # Zero penalties -> exact no-op
+    same = w4.apply_presence_frequency_penalty(logits, gen, presence_penalty=0.0, frequency_penalty=0.0)
+    assert same is logits
+
+    out = w4.apply_presence_frequency_penalty(logits, gen, presence_penalty=0.5, frequency_penalty=0.25)
+    # Row 0: t0 -= 0.25*2 + 0.5 = 1.0 -> 1.0; t1 -= 0.25*1 + 0.5 = 0.75 -> 0.75; t2,t3 unchanged
+    assert torch.allclose(out[0], torch.tensor([1.0, 0.75, 1.0, 0.5]))
+    # Row 1: t2 -= 0.25*3 + 0.5 = 1.25 -> 1.75; others unchanged
+    assert torch.allclose(out[1], torch.tensor([1.0, 2.0, 1.75, 0.0]))
+
+    # Negative penalty encourages repetition
+    enc = w4.apply_presence_frequency_penalty(logits[:1], [3, 3], presence_penalty=-0.5, frequency_penalty=-0.5)
+    assert torch.allclose(enc[0, 3], torch.tensor(0.5 - (-0.5 * 2 - 0.5)))
+
+    # Validation errors
+    for bad_pp, bad_fp in ((2.5, 0.0), (-2.1, 0.0), (0.0, 2.5), (0.0, float("nan"))):
+        with pytest.raises(ValueError):
+            w4.apply_presence_frequency_penalty(logits, gen, presence_penalty=bad_pp, frequency_penalty=bad_fp)
+
+    # sample_next_token respects presence & frequency penalty and switches argmax
+    tok_no_pen = w4.sample_next_token(logits[:1], do_sample=False)
+    assert int(tok_no_pen.item()) == 0
+    tok_pen = w4.sample_next_token(
+        logits[:1],
+        do_sample=False,
+        presence_penalty=1.0,
+        frequency_penalty=0.5,
+        generated_token_ids=[0, 0],
+    )
+    # token 0 penalized by 2.0 -> 0.0, so token 1 (1.5) wins
+    assert int(tok_pen.item()) == 1
+
+
+def test_sample_next_token_logprobs_and_zero_overhead():
+    logits = torch.tensor([[3.0, 1.0, 0.0, -2.0]], dtype=torch.float32)
+
+    # Default return_logprobs=False returns a plain tensor
+    tok_only = w4.sample_next_token(logits, do_sample=False)
+    assert isinstance(tok_only, torch.Tensor) and int(tok_only.item()) == 0
+
+    # return_logprobs=True returns (tok, lp_info) with exact log_softmax
+    tok, lp_info = w4.sample_next_token(logits, do_sample=False, return_logprobs=True, top_logprobs=3)
+    assert int(tok.item()) == 0
+    expected_lp = torch.log_softmax(logits, dim=-1)[0]
+    assert abs(lp_info["token_logprobs"][0] - float(expected_lp[0].item())) < 1e-5
+    assert lp_info["token_logprobs"][0] <= 0.0 and math.exp(lp_info["token_logprobs"][0]) <= 1.0 + 1e-6
+
+    top3 = lp_info["top_logprobs"][0]
+    assert len(top3) == 3
+    assert [tid for tid, _ in top3] == [0, 1, 2]
+    assert top3[0][0] == int(tok.item())
+    assert top3[0][1] >= top3[1][1] >= top3[2][1]
+
+    with pytest.raises(ValueError):
+        w4.sample_next_token(logits, return_logprobs=True, top_logprobs=21)
+
+
+@pytest.mark.parametrize("max_batch_size", [1, 2])
+def test_serve_openai_parity_stream_options_logprobs_penalties(max_batch_size):
+    import concurrent.futures
+    import threading
+    import urllib.request
+    import w4a16_serve as srv
+
+    # Request parser validation
+    with pytest.raises(ValueError):
+        srv.parse_chat_completion_request(
+            {"messages": [{"role": "user", "content": "hi"}], "presence_penalty": 2.5}, "m"
+        )
+    with pytest.raises(ValueError):
+        srv.parse_chat_completion_request(
+            {"messages": [{"role": "user", "content": "hi"}], "frequency_penalty": -2.5}, "m"
+        )
+    with pytest.raises(ValueError):
+        srv.parse_chat_completion_request(
+            {"messages": [{"role": "user", "content": "hi"}], "logprobs": False, "top_logprobs": 2}, "m"
+        )
+    with pytest.raises(ValueError):
+        srv.parse_chat_completion_request(
+            {"messages": [{"role": "user", "content": "hi"}], "stream_options": "bad"}, "m"
+        )
+    with pytest.raises(ValueError):
+        srv.parse_completion_request({"prompt": "hi", "logprobs": 25}, "m")
+
+    class _LogitTokenizer:
+        eos_token_id = 5
+        pad_token_id = 0
+        chat_template = None
+        vocab = {0: "<pad>", 1: "A", 2: "B", 3: "C", 4: "D", 5: "<eos>"}
+
+        def __call__(self, text, return_tensors="pt"):
+            # Distinct prompt lengths/ids so slots are distinguishable
+            toks = [1, 2, 3] if "slot0" in text else [1, 2]
+            return {"input_ids": torch.tensor([toks], dtype=torch.long)}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "".join(self.vocab.get(int(i), "") for i in ids if not (skip_special_tokens and int(i) in (0, 5)))
+
+    class _LogitDecoder:
+        max_cache_len = 64
+        kv_cache_dtype = "int8"
+        kv_quant_mode = "asymmetric"
+        kv_group_size = None
+        device = torch.device("cpu")
+
+        def __init__(self, batch_size):
+            self.batch_size = batch_size
+            self._pos = 0
+            # Constant logits strongly preferring token 1 ("A"), then 2 ("B"), then 3 ("C"), then 4 ("D")
+            self._base_logits = torch.tensor([0.0, 3.0, 2.2, 1.4, 0.6, -5.0], dtype=torch.float32)
+
+        def prefill(self, input_ids, reuse_prefix=False, pad_lens=None, active_slots=None):
+            B = int(input_ids.shape[0])
+            self._pos = int(input_ids.shape[1])
+            return self._base_logits.view(1, 1, -1).expand(B, 1, -1).clone()
+
+        def decode_one(self, next_tok):
+            B = int(next_tok.shape[0])
+            self._pos += 1
+            return self._base_logits.view(1, 1, -1).expand(B, 1, -1).clone()
+
+        def stream_generate(
+            self,
+            input_ids,
+            max_new_tokens,
+            *,
+            do_sample=False,
+            temperature=1.0,
+            top_k=0,
+            top_p=1.0,
+            eos_token_id=None,
+            generator=None,
+            repetition_penalty=1.0,
+            seed=None,
+            presence_penalty=0.0,
+            frequency_penalty=0.0,
+            return_logprobs=False,
+            top_logprobs=0,
+            **kwargs,
+        ):
+            logits = self.prefill(input_ids)
+            gen_ids = []
+            for step in range(max_new_tokens):
+                if step > 0:
+                    logits = self.decode_one(nxt)
+                sampled = w4.sample_next_token(
+                    logits,
+                    do_sample=do_sample,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    generator=generator,
+                    repetition_penalty=repetition_penalty,
+                    presence_penalty=presence_penalty,
+                    frequency_penalty=frequency_penalty,
+                    generated_token_ids=gen_ids if (presence_penalty != 0.0 or frequency_penalty != 0.0) else None,
+                    return_logprobs=return_logprobs,
+                    top_logprobs=top_logprobs,
+                )
+                if return_logprobs:
+                    nxt, lp_info = sampled
+                    gen_ids.append(int(nxt[0, 0].item()))
+                    yield nxt.clone(), lp_info
+                else:
+                    nxt = sampled
+                    gen_ids.append(int(nxt[0, 0].item()))
+                    yield nxt.clone()
+
+    engine = srv.W4A16ServerEngine(
+        decoder=_LogitDecoder(max_batch_size),
+        tokenizer=_LogitTokenizer(),
+        model_name="parity-mock",
+        eos_token_ids=(5,),
+        max_batch_size=max_batch_size,
+        batch_wait_ms=15.0 if max_batch_size > 1 else 0.0,
+    )
+    server = srv.create_server(engine, host="127.0.0.1", port=0, quiet=True)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    def _post_json(path, body):
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def _post_sse_frames(path, body):
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        frames = []
+        saw_done = False
+        with urllib.request.urlopen(req, timeout=10) as r:
+            for raw in r:
+                line = raw.decode("utf-8").strip()
+                if not line.startswith("data: "):
+                    continue
+                if line == "data: [DONE]":
+                    saw_done = True
+                    break
+                frames.append(json.loads(line[6:]))
+        return frames, saw_done
+
+    try:
+        # 1. Chat non-streaming with logprobs=True, top_logprobs=3
+        chat_lp = _post_json(
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "slot0"}],
+                "max_tokens": 3,
+                "temperature": 0.0,
+                "logprobs": True,
+                "top_logprobs": 3,
+            },
+        )
+        assert chat_lp["choices"][0]["message"]["content"] == "AAA"
+        lp_content = chat_lp["choices"][0]["logprobs"]["content"]
+        assert len(lp_content) == 3
+        for item in lp_content:
+            assert item["token"] == "A"
+            assert item["bytes"] == [ord("A")]
+            assert math.isfinite(item["logprob"]) and item["logprob"] <= 0.0
+            assert math.exp(item["logprob"]) <= 1.0 + 1e-6
+            assert len(item["top_logprobs"]) == 3
+            assert item["top_logprobs"][0]["token"] == "A"
+            lps = [x["logprob"] for x in item["top_logprobs"]]
+            assert lps[0] >= lps[1] >= lps[2]
+
+        # 2. Chat SSE with stream_options.include_usage + logprobs
+        frames, saw_done = _post_sse_frames(
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "slot0"}],
+                "max_tokens": 3,
+                "temperature": 0.0,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "logprobs": True,
+                "top_logprobs": 2,
+            },
+        )
+        assert saw_done
+        assert frames[-1]["choices"] == []
+        assert frames[-1]["usage"]["completion_tokens"] == 3
+        assert frames[-1]["usage"]["total_tokens"] == frames[-1]["usage"]["prompt_tokens"] + 3
+        assert frames[-2]["choices"][0]["finish_reason"] == "length"
+        assert "usage" not in frames[-2]
+        delta_frames = [f for f in frames if f["choices"] and f["choices"][0]["delta"].get("content")]
+        assert len(delta_frames) == 3
+        assert all(len(f["choices"][0]["logprobs"]["content"]) == 1 for f in delta_frames)
+
+        # 3. /v1/completions non-streaming + SSE with logprobs=2 and stream_options.include_usage
+        comp_lp = _post_json(
+            "/v1/completions",
+            {"prompt": "slot0", "max_tokens": 3, "temperature": 0.0, "logprobs": 2},
+        )
+        clp = comp_lp["choices"][0]["logprobs"]
+        assert clp["tokens"] == ["A", "A", "A"]
+        assert len(clp["token_logprobs"]) == 3 and all(v <= 0.0 for v in clp["token_logprobs"])
+        assert len(clp["top_logprobs"]) == 3 and all("A" in d and "B" in d for d in clp["top_logprobs"])
+
+        cframes, csaw = _post_sse_frames(
+            "/v1/completions",
+            {
+                "prompt": "slot0",
+                "max_tokens": 2,
+                "temperature": 0.0,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "logprobs": 2,
+            },
+        )
+        assert csaw and cframes[-1]["choices"] == [] and cframes[-1]["usage"]["completion_tokens"] == 2
+        cdeltas = [f for f in cframes if f["choices"] and f["choices"][0].get("text")]
+        assert len(cdeltas) == 2 and all(f["choices"][0]["logprobs"]["tokens"] == ["A"] for f in cdeltas)
+
+        # 4. Presence & frequency penalty + per-slot isolation in batched mode
+        def _req_pen():
+            return _post_json(
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "slot0"}],
+                    "max_tokens": 4,
+                    "temperature": 0.0,
+                    "presence_penalty": 1.5,
+                    "frequency_penalty": 1.0,
+                },
+            )
+
+        def _req_nopen():
+            return _post_json(
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "slot1"}],
+                    "max_tokens": 4,
+                    "temperature": 0.0,
+                    "presence_penalty": 0.0,
+                    "frequency_penalty": 0.0,
+                },
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_pen = pool.submit(_req_pen)
+            f_nopen = pool.submit(_req_nopen)
+            r_pen = f_pen.result()
+            r_nopen = f_nopen.result()
+
+        # Without penalty: "AAAA"; with presence=1.5, frequency=1.0: "ABCD" (each token penalized after 1st use)
+        assert r_nopen["choices"][0]["message"]["content"] == "AAAA"
+        assert r_pen["choices"][0]["message"]["content"] == "ABCD"
+    finally:
+        server.shutdown()
+        server.server_close()
+        engine.close()
+        th.join(timeout=5)
+
+
+def test_serve_prometheus_metrics_endpoint():
+    import threading
+    import urllib.request
+    import w4a16_serve as srv
+
+    engine, _dec = _serve_mock_engine(srv)
+    server = srv.create_server(engine, host="127.0.0.1", port=0, quiet=True)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Run 2 requests: 1st is prefix-cache miss, 2nd is prefix-cache hit
+        msgs = {"messages": [{"role": "user", "content": "greet"}], "max_tokens": 8, "temperature": 0.0}
+        _post(f"{base}/v1/chat/completions", msgs)
+        _post(f"{base}/v1/chat/completions", msgs)
+
+        with urllib.request.urlopen(f"{base}/metrics/prometheus", timeout=5) as r:
+            assert r.status == 200
+            ct = r.headers.get("Content-Type", "")
+            assert "text/plain" in ct and "version=0.0.4" in ct
+            body = r.read().decode("utf-8")
+
+        for metric in (
+            "w4a16_requests_total 2",
+            "w4a16_prompt_tokens_total 6",
+            "w4a16_completion_tokens_total ",
+            "w4a16_active_requests 0",
+            "w4a16_batches_total 2",
+            "w4a16_batch_size_avg 1.000000",
+            "w4a16_prefix_cache_hits_total 1",
+            "w4a16_prefix_cache_misses_total 1",
+            "w4a16_gpu_memory_allocated_bytes 0",
+            f'w4a16_model_info{{model="mock-qwen",dtype="fp16",kv_cache_dtype="int8",version="{w4.__version__}"}} 1',
+        ):
+            assert metric in body, f"Missing {metric!r} in Prometheus output:\n{body}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join(timeout=5)
+
+
+def test_from_checkpoint_hf_hub_repo_id_dispatch_and_offline_error(tmp_path, monkeypatch):
+    import sys
+    import types
+    import w4a16_serve as srv
+
+    assert w4._looks_like_hf_repo_id("org/my-model-awq")
+    assert not w4._looks_like_hf_repo_id("/abs/local/path")
+    assert not w4._looks_like_hf_repo_id("./rel/path")
+    assert not w4._looks_like_hf_repo_id("C:\\win\\path")
+
+    # Prepare 3 tiny local directories for native, AWQ, and GPTQ formats
+    native_dir = tmp_path / "native_ckpt"
+    native_dir.mkdir()
+    torch.manual_seed(0)
+    tiny = nn.Sequential(nn.Linear(128, 64, bias=False))
+    w4.quantize_model_w4a16(tiny, group_size=128)
+    w4.save_w4a16_checkpoint(tiny, str(native_dir))
+
+    awq_dir = tmp_path / "awq_ckpt"
+    awq_dir.mkdir()
+    (awq_dir / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "awq"}}))
+
+    gptq_dir = tmp_path / "gptq_ckpt"
+    gptq_dir.mkdir()
+    (gptq_dir / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "gptq"}}))
+
+    calls = []
+    repo_map = {
+        "acme/tiny-w4a16": str(native_dir),
+        "acme/tiny-awq": str(awq_dir),
+        "acme/tiny-gptq": str(gptq_dir),
+    }
+
+    fake_hub = types.ModuleType("huggingface_hub")
+
+    def _fake_snapshot(repo_id, **kwargs):
+        calls.append((repo_id, kwargs))
+        if repo_id not in repo_map:
+            raise OSError("not found in cache")
+        return repo_map[repo_id]
+
+    fake_hub.snapshot_download = _fake_snapshot
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+    # 1. Native W4A16 repo ID + revision
+    skeleton = nn.Sequential(nn.Linear(128, 64, bias=False))
+    loaded = w4.from_checkpoint("acme/tiny-w4a16", model=skeleton, revision="v1.4")
+    assert isinstance(loaded[0], w4.W4A16Linear)
+    assert calls[-1][0] == "acme/tiny-w4a16"
+    assert calls[-1][1]["revision"] == "v1.4"
+    assert "*.safetensors" in calls[-1][1]["allow_patterns"]
+
+    # 2. AWQ and GPTQ repo ID dispatch
+    dispatched = []
+    monkeypatch.setattr(w4, "from_awq_checkpoint", lambda p, **kw: dispatched.append(("awq", p)) or "awq_ok")
+    monkeypatch.setattr(w4, "from_gptq_checkpoint", lambda p, **kw: dispatched.append(("gptq", p)) or "gptq_ok")
+    assert w4.from_checkpoint("acme/tiny-awq") == "awq_ok"
+    assert w4.from_checkpoint("acme/tiny-gptq") == "gptq_ok"
+    assert dispatched == [("awq", str(awq_dir)), ("gptq", str(gptq_dir))]
+
+    # 3. Offline error handling gives actionable FileNotFoundError
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    with pytest.raises(FileNotFoundError) as exc_info:
+        w4.from_checkpoint("acme/uncached-model")
+    assert "HF_HUB_OFFLINE" in str(exc_info.value) and "acme/uncached-model" in str(exc_info.value)
+    assert calls[-1][1].get("local_files_only") is True
+
+    # 4. CLI --revision flag
+    args = srv.build_arg_parser().parse_args(["--checkpoint", "acme/tiny-awq", "--revision", "main"])
+    assert args.checkpoint == "acme/tiny-awq" and args.revision == "main"

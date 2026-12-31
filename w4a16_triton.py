@@ -35,6 +35,7 @@ Model integration:
 """
 from __future__ import annotations
 
+import re
 import torch
 import torch.nn.functional as F
 
@@ -48,6 +49,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
+__version__ = "1.4.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -1967,34 +1969,93 @@ def from_gptq_checkpoint(
     return _load_hf_quantized_checkpoint(path, method="gptq", model=model, device=device, dtype=dtype)
 
 
+CHECKPOINT_HUB_ALLOW_PATTERNS = [
+    "*.safetensors",
+    "*.json",
+    "tokenizer*",
+    "*.model",
+    "*.txt",
+    "*.tiktoken",
+]
+
+_HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _looks_like_hf_repo_id(path: str) -> bool:
+    """Return True if path looks like a HuggingFace Hub repo ID ('org/repo') rather than a local path."""
+    if not isinstance(path, str) or not path:
+        return False
+    if path.startswith(("/", ".", "~")) or "\\" in path or ":" in path:
+        return False
+    if os.path.exists(path):
+        return False
+    return bool(_HF_REPO_ID_RE.match(path))
+
+
+def resolve_checkpoint_path(path: str, *, revision: str | None = None) -> str:
+    """Resolve a local checkpoint directory or download a HuggingFace Hub repo ID via snapshot_download."""
+    if os.path.isdir(path):
+        return path
+    if _looks_like_hf_repo_id(path):
+        try:
+            import huggingface_hub
+        except ImportError as exc:
+            raise ImportError(
+                f"huggingface_hub is required to load checkpoint repo ID '{path}'. "
+                "Install it with 'pip install huggingface_hub' or pass a local directory."
+            ) from exc
+        offline = str(os.environ.get("HF_HUB_OFFLINE", "")).strip().lower() in ("1", "true", "yes")
+        dl_kwargs: dict = {
+            "revision": revision,
+            "allow_patterns": list(CHECKPOINT_HUB_ALLOW_PATTERNS),
+        }
+        if offline:
+            dl_kwargs["local_files_only"] = True
+        try:
+            return str(huggingface_hub.snapshot_download(path, **dl_kwargs))
+        except Exception as exc:
+            if offline:
+                raise FileNotFoundError(
+                    f"Checkpoint '{path}' is not cached locally and HF_HUB_OFFLINE is enabled. "
+                    f"Unset HF_HUB_OFFLINE or pre-download it with 'huggingface-cli download {path}'."
+                ) from exc
+            raise
+    raise FileNotFoundError(f"checkpoint directory not found: {path}")
+
+
 def from_checkpoint(
     path: str,
     model: nn.Module | None = None,
     *,
     device=None,
     dtype: torch.dtype | None = None,
+    revision: str | None = None,
 ) -> nn.Module:
-    """Auto-detect checkpoint format (w4a16, AutoAWQ, or GPTQ) and load into W4A16Linear."""
-    fmt = detect_checkpoint_format(path)
+    """Auto-detect checkpoint format (w4a16, AutoAWQ, or GPTQ) and load into W4A16Linear.
+
+    Accepts either a local directory or a HuggingFace Hub repo ID (e.g. 'org/model-awq').
+    """
+    local_path = resolve_checkpoint_path(path, revision=revision)
+    fmt = detect_checkpoint_format(local_path)
     if fmt == "awq":
-        return from_awq_checkpoint(path, model=model, device=device, dtype=dtype)
+        return from_awq_checkpoint(local_path, model=model, device=device, dtype=dtype)
     if fmt == "gptq":
-        return from_gptq_checkpoint(path, model=model, device=device, dtype=dtype)
+        return from_gptq_checkpoint(local_path, model=model, device=device, dtype=dtype)
     if model is None:
         out_dtype = dtype if dtype is not None else torch.float16
-        cfg_path = os.path.join(path, "config.json")
+        cfg_path = os.path.join(local_path, "config.json")
         if os.path.isfile(cfg_path):
-            model = build_model_skeleton(path, dtype=out_dtype)
+            model = build_model_skeleton(local_path, dtype=out_dtype)
         else:
-            manifest = _read_json_file(os.path.join(path, CHECKPOINT_CONFIG_NAME))
+            manifest = _read_json_file(os.path.join(local_path, CHECKPOINT_CONFIG_NAME))
             base = (manifest.get("meta") or {}).get("base_model")
             if base:
                 model = build_model_skeleton(base, dtype=out_dtype)
             else:
                 raise ValueError(
-                    f"Cannot construct model skeleton for {path}: no config.json or base_model in manifest"
+                    f"Cannot construct model skeleton for {local_path}: no config.json or base_model in manifest"
                 )
-    return load_w4a16_checkpoint(model, path, device=device, dtype=dtype)
+    return load_w4a16_checkpoint(model, local_path, device=device, dtype=dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -2539,6 +2600,57 @@ def make_sampling_generator(seed: int | None, device) -> torch.Generator | None:
     return gen
 
 
+def apply_presence_frequency_penalty(
+    scores: torch.Tensor,
+    generated_token_ids: torch.Tensor | Sequence[int] | None,
+    *,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+) -> torch.Tensor:
+    """Apply exact OpenAI presence and frequency penalties to logits [B, V].
+
+    For each generated token id t with count c[t] in generated_token_ids:
+      logits[t] -= frequency_penalty * c[t] + presence_penalty * (c[t] > 0)
+    Both penalties must be in [-2.0, 2.0]. Returns scores unchanged when both are 0.0
+    or generated_token_ids is empty/None.
+    """
+    pres = float(presence_penalty)
+    freq = float(frequency_penalty)
+    if pres != pres or not (-2.0 <= pres <= 2.0):
+        raise ValueError(f"presence_penalty must be in [-2.0, 2.0], got {presence_penalty}")
+    if freq != freq or not (-2.0 <= freq <= 2.0):
+        raise ValueError(f"frequency_penalty must be in [-2.0, 2.0], got {frequency_penalty}")
+    if (pres == 0.0 and freq == 0.0) or generated_token_ids is None:
+        return scores
+    if scores.dim() != 2:
+        raise ValueError(f"expected scores of shape [B, V], got {tuple(scores.shape)}")
+    gen = (
+        generated_token_ids
+        if isinstance(generated_token_ids, torch.Tensor)
+        else torch.as_tensor(list(generated_token_ids), dtype=torch.long)
+    )
+    gen = gen.to(device=scores.device, dtype=torch.long)
+    if gen.dim() == 1:
+        gen = gen.unsqueeze(0)
+    if gen.dim() != 2:
+        raise ValueError(f"generated_token_ids must be 1-D or 2-D, got {tuple(gen.shape)}")
+    if gen.shape[0] == 1 and scores.shape[0] > 1:
+        gen = gen.expand(scores.shape[0], -1)
+    if gen.shape[0] != scores.shape[0]:
+        raise ValueError(
+            f"generated_token_ids batch {gen.shape[0]} does not match logits batch {scores.shape[0]}"
+        )
+    if gen.numel() == 0:
+        return scores
+    vocab = scores.shape[-1]
+    if bool(((gen < 0) | (gen >= vocab)).any().item()):
+        raise ValueError("generated_token_ids contains an id outside the vocabulary")
+    counts = torch.zeros_like(scores, dtype=torch.float32)
+    counts.scatter_add_(1, gen, torch.ones_like(gen, dtype=torch.float32))
+    penalty = freq * counts + pres * (counts > 0).to(torch.float32)
+    return scores.float() - penalty
+
+
 def sample_next_token(
     logits: torch.Tensor,
     *,
@@ -2550,15 +2662,21 @@ def sample_next_token(
     repetition_penalty: float = 1.0,
     seen_token_ids: torch.Tensor | Sequence[int] | None = None,
     seed: int | None = None,
-) -> torch.Tensor:
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    generated_token_ids: torch.Tensor | Sequence[int] | None = None,
+    return_logprobs: bool = False,
+    top_logprobs: int = 0,
+):
     """Select the next token id [B, 1] from logits [B, V] or [B, 1, V].
 
     When do_sample is False (or temperature == 0.0), returns greedy argmax directly.
-    repetition_penalty (default 1.0) is applied to seen_token_ids before greedy or
-    sampling selection. seed, when given and generator is None, draws from a fresh
-    local torch.Generator seeded with seed, so the same seed reproduces the same
-    token without touching the global RNG. Multi-step callers should instead pass
-    one generator created from the seed, so successive steps advance the stream.
+    repetition_penalty (default 1.0) is applied to seen_token_ids, and OpenAI
+    presence_penalty / frequency_penalty ([-2.0, 2.0]) are applied to
+    generated_token_ids before selection.
+    When return_logprobs=True, returns (next_token, logprobs_info) where
+    logprobs_info = {"token_logprobs": list[float], "top_logprobs": list[list[tuple[int, float]]]}.
+    When return_logprobs=False (default), adds zero log_softmax/topk overhead.
     """
     if logits.dim() == 3:
         scores = logits[:, -1, :]
@@ -2573,17 +2691,58 @@ def sample_next_token(
         scores = apply_repetition_penalty(scores.float(), seen_token_ids, repetition_penalty)
     elif not (float(repetition_penalty) > 0.0):
         raise ValueError(f"repetition_penalty must be > 0, got {repetition_penalty}")
+    pres = float(presence_penalty)
+    freq = float(frequency_penalty)
+    if pres != pres or not (-2.0 <= pres <= 2.0):
+        raise ValueError(f"presence_penalty must be in [-2.0, 2.0], got {presence_penalty}")
+    if freq != freq or not (-2.0 <= freq <= 2.0):
+        raise ValueError(f"frequency_penalty must be in [-2.0, 2.0], got {frequency_penalty}")
+    if pres != 0.0 or freq != 0.0:
+        scores = apply_presence_frequency_penalty(
+            scores.float(),
+            generated_token_ids,
+            presence_penalty=pres,
+            frequency_penalty=freq,
+        )
     if top_k < 0:
         raise ValueError(f"top_k must be >= 0, got {top_k}")
     if not (0.0 < top_p <= 1.0):
         raise ValueError(f"top_p must be in (0.0, 1.0], got {top_p}")
+    top_lp = int(top_logprobs)
+    if top_lp < 0 or top_lp > 20:
+        raise ValueError(f"top_logprobs must be in [0, 20], got {top_logprobs}")
+
+    def _extract_logprobs(lp_scores: torch.Tensor, chosen: torch.Tensor) -> dict:
+        log_probs = torch.log_softmax(lp_scores.float(), dim=-1)
+        chosen_lp = log_probs.gather(1, chosen).squeeze(-1).tolist()
+        if isinstance(chosen_lp, float):
+            chosen_lp = [chosen_lp]
+        top_lists: list[list[tuple[int, float]]] = []
+        if top_lp > 0:
+            k_eff = min(top_lp, int(log_probs.shape[-1]))
+            vals, idxs = torch.topk(log_probs, k=k_eff, dim=-1)
+            for b in range(int(log_probs.shape[0])):
+                top_lists.append(
+                    [(int(idxs[b, j].item()), float(vals[b, j].item())) for j in range(k_eff)]
+                )
+        else:
+            for _ in range(int(log_probs.shape[0])):
+                top_lists.append([])
+        return {
+            "token_logprobs": [float(x) for x in chosen_lp],
+            "top_logprobs": top_lists,
+        }
 
     if not do_sample or temperature == 0.0:
-        return scores.argmax(dim=-1, keepdim=True)
+        nxt = scores.argmax(dim=-1, keepdim=True)
+        if return_logprobs:
+            return nxt, _extract_logprobs(scores, nxt)
+        return nxt
 
     scores = scores.float()
     if temperature != 1.0:
         scores = scores / float(temperature)
+    lp_base = scores if return_logprobs else None
 
     vocab_size = scores.shape[-1]
     if top_k > 0 and top_k < vocab_size:
@@ -2604,7 +2763,10 @@ def sample_next_token(
     probs = torch.softmax(scores, dim=-1)
     if generator is None and seed is not None:
         generator = make_sampling_generator(seed, probs.device)
-    return torch.multinomial(probs, num_samples=1, generator=generator)
+    nxt = torch.multinomial(probs, num_samples=1, generator=generator)
+    if return_logprobs:
+        return nxt, _extract_logprobs(lp_base, nxt)
+    return nxt
 
 
 # ---------------------------------------------------------------------------
@@ -3207,7 +3369,11 @@ class CUDAGraphDecoder:
         reuse_prefix: bool = False,
         repetition_penalty: float = 1.0,
         seed: int | None = None,
-    ) -> Iterator[torch.Tensor]:
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        return_logprobs: bool = False,
+        top_logprobs: int = 0,
+    ) -> Iterator:
         """Prefill input_ids [B, prompt_len] and yield generated tokens [B, 1] step by step.
 
         Supports greedy decoding (do_sample=False) and temperature / top-k / top-p
@@ -3215,16 +3381,22 @@ class CUDAGraphDecoder:
         Once a batch item emits EOS, subsequent steps pad that item with eos_ids[0]
         until all items in the batch have finished.
         repetition_penalty != 1.0 penalizes tokens already present in the prompt or
-        generated so far (applied to greedy and sampled decoding). seed creates one
-        local torch.Generator for this call when generator is None, so repeating a
-        sampling call with the same seed yields bit-identical tokens without
-        changing the global RNG.
+        generated so far; presence_penalty and frequency_penalty ([-2.0, 2.0])
+        penalize generated tokens using the exact OpenAI formula.
+        When return_logprobs=True, yields (next_token, logprobs_info) tuples;
+        when False (default), yields next_token tensors with zero overhead.
         """
         if max_new_tokens <= 0:
             raise ValueError(f"max_new_tokens must be positive, got {max_new_tokens}")
         repetition_penalty = float(repetition_penalty)
         if not (repetition_penalty > 0.0):
             raise ValueError(f"repetition_penalty must be > 0, got {repetition_penalty}")
+        presence_penalty = float(presence_penalty)
+        frequency_penalty = float(frequency_penalty)
+        if presence_penalty != presence_penalty or not (-2.0 <= presence_penalty <= 2.0):
+            raise ValueError(f"presence_penalty must be in [-2.0, 2.0], got {presence_penalty}")
+        if frequency_penalty != frequency_penalty or not (-2.0 <= frequency_penalty <= 2.0):
+            raise ValueError(f"frequency_penalty must be in [-2.0, 2.0], got {frequency_penalty}")
         if generator is None and seed is not None:
             generator = make_sampling_generator(seed, self.device)
         deterministic = seed is not None
@@ -3249,16 +3421,22 @@ class CUDAGraphDecoder:
             if eos_ids
             else None
         )
+        track_gen = (presence_penalty != 0.0) or (frequency_penalty != 0.0)
 
         try:
             logits = self.prefill(input_ids, reuse_prefix=reuse_prefix)
             seen = input_ids.to(device=self.device, dtype=torch.long) if repetition_penalty != 1.0 else None
+            gen_tokens = (
+                torch.empty((self.batch_size, 0), dtype=torch.long, device=self.device)
+                if track_gen
+                else None
+            )
             for step in range(max_new_tokens):
                 if step > 0:
                     if self._pos >= self.max_cache_len:
                         break
                     logits = self._decode_one_eager(nxt) if deterministic else self.decode_one(nxt)
-                nxt = sample_next_token(
+                sampled = sample_next_token(
                     logits,
                     do_sample=do_sample,
                     temperature=temperature,
@@ -3267,19 +3445,30 @@ class CUDAGraphDecoder:
                     generator=generator,
                     repetition_penalty=repetition_penalty,
                     seen_token_ids=seen,
+                    presence_penalty=presence_penalty,
+                    frequency_penalty=frequency_penalty,
+                    generated_token_ids=gen_tokens,
+                    return_logprobs=return_logprobs,
+                    top_logprobs=top_logprobs,
                 )
+                if return_logprobs:
+                    nxt, lp_info = sampled
+                else:
+                    nxt, lp_info = sampled, None
                 if seen is not None:
                     seen = torch.cat([seen, nxt.to(dtype=torch.long)], dim=1)
+                if gen_tokens is not None:
+                    gen_tokens = torch.cat([gen_tokens, nxt.to(dtype=torch.long)], dim=1)
                 if finished is not None:
                     # Pad already-finished batch rows with eos_ids[0].
                     nxt = torch.where(finished.unsqueeze(1), eos_tensor[0], nxt)
                     hit_eos = (nxt == eos_tensor.unsqueeze(0)).any(dim=-1)
                     finished = finished | hit_eos
-                    yield nxt.clone()
+                    yield (nxt.clone(), lp_info) if return_logprobs else nxt.clone()
                     if bool(finished.all().item()):
                         break
                 else:
-                    yield nxt.clone()
+                    yield (nxt.clone(), lp_info) if return_logprobs else nxt.clone()
 
         finally:
             if deterministic:
@@ -3301,14 +3490,22 @@ class CUDAGraphDecoder:
         reuse_prefix: bool = False,
         repetition_penalty: float = 1.0,
         seed: int | None = None,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
     ) -> torch.Tensor:
         """Prefill input_ids [B, prompt_len] and decode up to max_new_tokens [B, T_gen].
 
-        When do_sample=False, eos_token_id is None and repetition_penalty == 1.0,
+        When do_sample=False, eos_token_id is None, repetition_penalty == 1.0,
+        presence_penalty == 0.0 and frequency_penalty == 0.0,
         delegates directly to generate_greedy() with zero added overhead.
-        seed and repetition_penalty are forwarded to stream_generate().
         """
-        if not do_sample and eos_token_id is None and float(repetition_penalty) == 1.0:
+        if (
+            not do_sample
+            and eos_token_id is None
+            and float(repetition_penalty) == 1.0
+            and float(presence_penalty) == 0.0
+            and float(frequency_penalty) == 0.0
+        ):
             return self.generate_greedy(input_ids, max_new_tokens, reuse_prefix=reuse_prefix)
         tokens = list(
             self.stream_generate(
@@ -3323,6 +3520,8 @@ class CUDAGraphDecoder:
                 reuse_prefix=reuse_prefix,
                 repetition_penalty=repetition_penalty,
                 seed=seed,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
             )
         )
         return torch.cat(tokens, dim=1)

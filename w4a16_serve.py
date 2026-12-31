@@ -484,6 +484,58 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
     if not (repetition_penalty > 0.0) or repetition_penalty != repetition_penalty:
         raise ValueError(f"'repetition_penalty' must be > 0, got {raw_rp!r}")
 
+    raw_pp = payload.get("presence_penalty", 0.0)
+    if raw_pp is None:
+        raw_pp = 0.0
+    if isinstance(raw_pp, bool):
+        raise ValueError("'presence_penalty' must be a number in [-2.0, 2.0]")
+    try:
+        presence_penalty = float(raw_pp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("'presence_penalty' must be a number in [-2.0, 2.0]") from exc
+    if presence_penalty != presence_penalty or not (-2.0 <= presence_penalty <= 2.0):
+        raise ValueError(f"'presence_penalty' must be in [-2.0, 2.0], got {raw_pp!r}")
+
+    raw_fp = payload.get("frequency_penalty", 0.0)
+    if raw_fp is None:
+        raw_fp = 0.0
+    if isinstance(raw_fp, bool):
+        raise ValueError("'frequency_penalty' must be a number in [-2.0, 2.0]")
+    try:
+        frequency_penalty = float(raw_fp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("'frequency_penalty' must be a number in [-2.0, 2.0]") from exc
+    if frequency_penalty != frequency_penalty or not (-2.0 <= frequency_penalty <= 2.0):
+        raise ValueError(f"'frequency_penalty' must be in [-2.0, 2.0], got {raw_fp!r}")
+
+    raw_stream_opts = payload.get("stream_options")
+    if raw_stream_opts is None:
+        include_usage = False
+    elif isinstance(raw_stream_opts, dict):
+        include_usage = bool(raw_stream_opts.get("include_usage", False))
+    else:
+        raise ValueError("'stream_options' must be an object or null")
+
+    raw_lp = payload.get("logprobs", False)
+    if raw_lp is None:
+        logprobs = False
+    elif isinstance(raw_lp, bool):
+        logprobs = raw_lp
+    else:
+        raise ValueError("'logprobs' must be a boolean for /v1/chat/completions")
+
+    raw_top_lp = payload.get("top_logprobs", None)
+    if raw_top_lp is None:
+        top_logprobs = 0
+    elif isinstance(raw_top_lp, bool) or not isinstance(raw_top_lp, int):
+        raise ValueError("'top_logprobs' must be an integer between 0 and 20")
+    else:
+        if not (0 <= raw_top_lp <= 20):
+            raise ValueError(f"'top_logprobs' must be between 0 and 20, got {raw_top_lp}")
+        if raw_top_lp > 0 and not logprobs:
+            raise ValueError("'top_logprobs' requires 'logprobs' to be true")
+        top_logprobs = int(raw_top_lp)
+
     stop = normalize_stop_sequences(payload.get("stop"))
     tools = _normalize_tools(payload.get("tools"))
     tool_choice = normalize_tool_choice(payload.get("tool_choice"), tools)
@@ -501,8 +553,14 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
         "top_p": top_p,
         "top_k": top_k,
         "stream": stream,
+        "stream_options": {"include_usage": include_usage},
+        "include_usage": include_usage,
         "seed": seed,
         "repetition_penalty": repetition_penalty,
+        "presence_penalty": presence_penalty,
+        "frequency_penalty": frequency_penalty,
+        "logprobs": logprobs,
+        "top_logprobs": top_logprobs,
     }
 
 
@@ -521,13 +579,82 @@ def parse_completion_request(payload: dict, default_model: str) -> dict:
     if not isinstance(prompt, (str, list)) or (isinstance(prompt, str) and prompt == ""):
         raise ValueError("'prompt' must be a non-empty string or a list of token ids")
 
+    raw_lp = payload.get("logprobs", None)
+    if raw_lp is None or raw_lp is False:
+        comp_logprobs = False
+        comp_top_lp = 0
+    elif raw_lp is True:
+        comp_logprobs = True
+        comp_top_lp = 1
+    elif isinstance(raw_lp, int):
+        if not (0 <= raw_lp <= 20):
+            raise ValueError(f"'logprobs' must be between 0 and 20 for /v1/completions, got {raw_lp}")
+        comp_logprobs = raw_lp > 0
+        comp_top_lp = int(raw_lp)
+    else:
+        raise ValueError("'logprobs' must be an integer between 0 and 20 or null for /v1/completions")
+
     base = dict(payload)
     base["messages"] = [{"role": "user", "content": ""}]
+    base["logprobs"] = False
+    base.pop("top_logprobs", None)
     req = parse_chat_completion_request(base, default_model)
     req.pop("messages", None)
     req["prompt"] = prompt
     req["endpoint"] = "completions"
+    req["logprobs"] = comp_logprobs
+    req["top_logprobs"] = comp_top_lp
     return req
+
+
+def _decode_token_piece(tokenizer, token_id: int) -> str:
+    """Decode a single token id to its text piece for logprobs."""
+    try:
+        return str(tokenizer.decode([int(token_id)], skip_special_tokens=False))
+    except TypeError:
+        return str(tokenizer.decode([int(token_id)]))
+
+
+def _build_token_logprob_entry(
+    tokenizer,
+    token_id: int,
+    token_logprob: float,
+    top_pairs: list[tuple[int, float]],
+) -> dict:
+    """Build one OpenAI chat.completions logprobs.content item."""
+    tok_str = _decode_token_piece(tokenizer, token_id)
+    top_list = []
+    for alt_id, alt_lp in top_pairs:
+        alt_str = _decode_token_piece(tokenizer, alt_id)
+        top_list.append(
+            {
+                "token": alt_str,
+                "logprob": float(alt_lp),
+                "bytes": list(alt_str.encode("utf-8")),
+            }
+        )
+    return {
+        "token": tok_str,
+        "logprob": float(token_logprob),
+        "bytes": list(tok_str.encode("utf-8")),
+        "top_logprobs": top_list,
+    }
+
+
+def _format_logprobs_payload(entries: list[dict] | None, *, completion: bool) -> dict | None:
+    """Convert internal per-token logprob entries to OpenAI chat or text completion logprobs."""
+    if entries is None:
+        return None
+    if completion:
+        return {
+            "tokens": [e["token"] for e in entries],
+            "token_logprobs": [float(e["logprob"]) for e in entries],
+            "top_logprobs": [
+                {item["token"]: float(item["logprob"]) for item in e.get("top_logprobs", [])}
+                for e in entries
+            ],
+        }
+    return {"content": entries}
 
 
 def build_completion_response(
@@ -545,10 +672,11 @@ def build_completion_response(
     cached_tokens: int = 0,
     completion: bool = False,
     tool_calls: list[dict] | None = None,
+    logprobs: dict | None = None,
 ) -> dict:
     """Build a standard OpenAI chat.completion (or text_completion) JSON response dict."""
     if completion:
-        choice = {"index": 0, "text": content, "logprobs": None, "finish_reason": finish_reason}
+        choice = {"index": 0, "text": content, "logprobs": logprobs, "finish_reason": finish_reason}
     else:
         message = {"role": "assistant", "content": content}
         if tool_calls:
@@ -558,6 +686,8 @@ def build_completion_response(
             "message": message,
             "finish_reason": finish_reason,
         }
+        if logprobs is not None:
+            choice["logprobs"] = logprobs
     resp = {
         "id": completion_id,
         "object": "text_completion" if completion else "chat.completion",
@@ -590,22 +720,29 @@ def format_sse_chunk(
     usage: dict | None = None,
     completion: bool = False,
     text: str | None = None,
+    logprobs: dict | None = None,
+    choices: list[dict] | None = None,
 ) -> str:
     """Format one OpenAI chat.completion.chunk (or text_completion) SSE frame."""
-    if completion:
-        choice = {"index": 0, "text": text or "", "logprobs": None, "finish_reason": finish_reason}
+    if choices is not None:
+        out_choices = choices
+    elif completion:
+        out_choices = [{"index": 0, "text": text or "", "logprobs": logprobs, "finish_reason": finish_reason}]
     else:
         choice = {
             "index": 0,
             "delta": delta,
             "finish_reason": finish_reason,
         }
+        if logprobs is not None:
+            choice["logprobs"] = logprobs
+        out_choices = [choice]
     chunk = {
         "id": completion_id,
         "object": "text_completion" if completion else "chat.completion.chunk",
         "created": int(created),
         "model": model,
-        "choices": [choice],
+        "choices": out_choices,
     }
     if usage is not None:
         chunk["usage"] = usage
@@ -745,6 +882,8 @@ class W4A16ServerEngine:
         self._batches_total = 0
         self._batch_size_sum = 0
         self._active_requests = 0
+        self._prefix_cache_hits_total = 0
+        self._prefix_cache_misses_total = 0
         self.loaded_from_checkpoint = False
         self.checkpoint_format: str | None = None
         self._closed = False
@@ -869,24 +1008,28 @@ class W4A16ServerEngine:
         prefill_chunk_size: int | None = 32,
         max_batch_size: int = 1,
         batch_wait_ms: float = 10.0,
+        revision: str | None = None,
     ) -> "W4A16ServerEngine":
         """Load a pre-quantized W4A16 checkpoint directly onto the GPU.
 
+        Accepts either a local directory or a HuggingFace Hub repo ID (e.g.
+        'org/model-awq'), resolved via huggingface_hub.snapshot_download.
         Builds the architecture on the meta device (build_model_skeleton) and
         calls load_w4a16_checkpoint(..., device=device), so the dense fp16
-        weights are never materialized on the GPU. Tokenizer and config are read
-        from checkpoint_dir when present (config.json and tokenizer files saved
-        by save_serving_checkpoint); otherwise they are loaded from the base
-        model id recorded in the checkpoint manifest or passed as model_name.
+        weights are never materialized on the GPU.
         """
         import torch
         from transformers import AutoConfig, AutoTokenizer
         import w4a16_triton as w4
 
-        checkpoint_dir = os.path.abspath(checkpoint_dir)
+        orig_checkpoint_id = checkpoint_dir
+        resolved_dir = w4.resolve_checkpoint_path(checkpoint_dir, revision=revision)
+        checkpoint_dir = os.path.abspath(resolved_dir)
         if not os.path.isdir(checkpoint_dir):
             raise FileNotFoundError(f"checkpoint directory not found: {checkpoint_dir}")
         ckpt_format = w4.detect_checkpoint_format(checkpoint_dir)
+        if model_name is None and w4._looks_like_hf_repo_id(orig_checkpoint_id):
+            model_name = orig_checkpoint_id
 
         torch_dtype = torch.bfloat16 if dtype == "bf16" else torch.float16
         base = _checkpoint_base_model(checkpoint_dir, model_name)
@@ -1065,6 +1208,10 @@ class W4A16ServerEngine:
         emitted_text = ""
         finish_reason = "length"
 
+        want_logprobs = bool(req.get("logprobs", False))
+        top_logprobs = int(req.get("top_logprobs", 0) or 0)
+        logprob_entries: list[dict] | None = [] if want_logprobs else None
+
         with self._metrics_lock:
             self._active_requests += 1
         try:
@@ -1072,12 +1219,29 @@ class W4A16ServerEngine:
             generator = None
             seed = req.get("seed")
             repetition_penalty = float(req.get("repetition_penalty", 1.0) or 1.0)
+            presence_penalty = float(req.get("presence_penalty", 0.0) or 0.0)
+            frequency_penalty = float(req.get("frequency_penalty", 0.0) or 0.0)
 
             t_start = time.perf_counter()
             ttft_ms: float | None = None
 
             reuse = bool(self.prefix_cache)
-            for tok_tensor in self.decoder.stream_generate(
+            sg_kwargs: dict = {}
+            if hasattr(self.decoder, "last_cached_tokens"):
+                sg_kwargs["reuse_prefix"] = reuse
+            if seed is not None:
+                sg_kwargs["seed"] = seed
+            if repetition_penalty != 1.0:
+                sg_kwargs["repetition_penalty"] = repetition_penalty
+            if presence_penalty != 0.0:
+                sg_kwargs["presence_penalty"] = presence_penalty
+            if frequency_penalty != 0.0:
+                sg_kwargs["frequency_penalty"] = frequency_penalty
+            if want_logprobs:
+                sg_kwargs["return_logprobs"] = True
+                sg_kwargs["top_logprobs"] = top_logprobs
+
+            for step_out in self.decoder.stream_generate(
                 input_ids,
                 max_new_tokens=max_new,
                 do_sample=do_sample,
@@ -1086,10 +1250,12 @@ class W4A16ServerEngine:
                 top_p=float(req["top_p"]),
                 eos_token_id=self.eos_token_ids or None,
                 generator=generator,
-                **({"reuse_prefix": reuse} if hasattr(self.decoder, "last_cached_tokens") else {}),
-                **({"seed": seed} if seed is not None else {}),
-                **({"repetition_penalty": repetition_penalty} if repetition_penalty != 1.0 else {}),
+                **sg_kwargs,
             ):
+                if want_logprobs and isinstance(step_out, tuple):
+                    tok_tensor, lp_info = step_out
+                else:
+                    tok_tensor, lp_info = step_out, None
                 tok_id = int(tok_tensor[0, 0].item())
                 if ttft_ms is None:
                     ttft_ms = (time.perf_counter() - t_start) * 1000.0
@@ -1099,6 +1265,16 @@ class W4A16ServerEngine:
                     break
 
                 generated_ids.append(tok_id)
+                cur_lp_entry = None
+                if want_logprobs and lp_info is not None:
+                    cur_lp_entry = _build_token_logprob_entry(
+                        self.tokenizer,
+                        tok_id,
+                        lp_info["token_logprobs"][0],
+                        lp_info["top_logprobs"][0],
+                    )
+                    logprob_entries.append(cur_lp_entry)
+
                 decoded = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
                 # Hold back incomplete trailing UTF-8 replacement characters until completed.
                 if decoded.endswith("\ufffd"):
@@ -1111,7 +1287,10 @@ class W4A16ServerEngine:
                         if buffered:
                             buffered_parts.append(safe)
                         else:
-                            yield {"type": "delta", "text": safe}
+                            ev_d = {"type": "delta", "text": safe}
+                            if cur_lp_entry is not None:
+                                ev_d["logprob_entry"] = cur_lp_entry
+                            yield ev_d
                     if stop_filter.stopped:
                         finish_reason = "stop"
                         break
@@ -1182,6 +1361,7 @@ class W4A16ServerEngine:
             "total_ms": total_ms,
             "tok_per_s": tok_per_s,
             "tool_calls": tool_calls,
+            "logprobs_entries": logprob_entries,
         }
 
     def _batcher_loop(self) -> None:
@@ -1221,6 +1401,7 @@ class W4A16ServerEngine:
         buffered_parts: list[str],
         ttft_ms: float | None,
         t_start: float,
+        logprobs_entries: list[dict] | None = None,
     ) -> None:
         tail = item.stop_filter.flush()
         if tail:
@@ -1268,6 +1449,7 @@ class W4A16ServerEngine:
                 "total_ms": total_ms,
                 "tok_per_s": tok_per_s,
                 "tool_calls": tool_calls,
+                "logprobs_entries": logprobs_entries,
             }
         )
 
@@ -1296,6 +1478,9 @@ class W4A16ServerEngine:
         buffered_parts: list[list[str]] = [[] for _ in range(k)]
         finish_reason = ["length"] * k
         ttft_ms: list[float | None] = [None] * k
+        logprob_entries: list[list[dict] | None] = [
+            [] if bool(item.req.get("logprobs", False)) else None for item in batch
+        ]
 
         with self._metrics_lock:
             self._active_requests += k
@@ -1369,8 +1554,13 @@ class W4A16ServerEngine:
                             continue
                         req = item.req
                         rep_pen = float(req.get("repetition_penalty", 1.0) or 1.0)
+                        pres_pen = float(req.get("presence_penalty", 0.0) or 0.0)
+                        freq_pen = float(req.get("frequency_penalty", 0.0) or 0.0)
+                        want_lp = bool(req.get("logprobs", False))
+                        top_lp = int(req.get("top_logprobs", 0) or 0)
                         seen = (item.input_ids + generated_ids[i]) if rep_pen != 1.0 else None
-                        tok_t = w4.sample_next_token(
+                        gen_for_pen = generated_ids[i] if (pres_pen != 0.0 or freq_pen != 0.0) else None
+                        sampled = w4.sample_next_token(
                             logits[i : i + 1, -1, :],
                             do_sample=float(req["temperature"]) > 0.0,
                             temperature=float(req["temperature"]),
@@ -1379,7 +1569,16 @@ class W4A16ServerEngine:
                             generator=generators[i],
                             repetition_penalty=rep_pen,
                             seen_token_ids=seen,
+                            presence_penalty=pres_pen,
+                            frequency_penalty=freq_pen,
+                            generated_token_ids=gen_for_pen,
+                            return_logprobs=want_lp,
+                            top_logprobs=top_lp,
                         )
+                        if want_lp:
+                            tok_t, lp_info = sampled
+                        else:
+                            tok_t, lp_info = sampled, None
                         tok_id = int(tok_t[0, 0].item())
                         if ttft_ms[i] is None:
                             ttft_ms[i] = (now - item.enqueued_at) * 1000.0
@@ -1393,12 +1592,23 @@ class W4A16ServerEngine:
                                 buffered_parts=buffered_parts[i],
                                 ttft_ms=ttft_ms[i],
                                 t_start=item.enqueued_at,
+                                logprobs_entries=logprob_entries[i],
                             )
                             finalized[i] = True
                             continue
 
                         generated_ids[i].append(tok_id)
                         next_tok[i, 0] = tok_id
+                        cur_lp_entry = None
+                        if want_lp and lp_info is not None:
+                            cur_lp_entry = _build_token_logprob_entry(
+                                self.tokenizer,
+                                tok_id,
+                                lp_info["token_logprobs"][0],
+                                lp_info["top_logprobs"][0],
+                            )
+                            logprob_entries[i].append(cur_lp_entry)
+
                         decoded = self.tokenizer.decode(generated_ids[i], skip_special_tokens=True)
                         delta = decoded[len(emitted_text[i]) :] if decoded.startswith(emitted_text[i]) else decoded
                         emitted_text[i] = decoded
@@ -1408,7 +1618,10 @@ class W4A16ServerEngine:
                                 if item.buffered:
                                     buffered_parts[i].append(safe_delta)
                                 else:
-                                    item.out_queue.put({"type": "delta", "text": safe_delta})
+                                    ev_d = {"type": "delta", "text": safe_delta}
+                                    if cur_lp_entry is not None:
+                                        ev_d["logprob_entry"] = cur_lp_entry
+                                    item.out_queue.put(ev_d)
                         if item.stop_filter.stopped:
                             finish_reason[i] = "stop"
                             finished[i] = True
@@ -1424,6 +1637,7 @@ class W4A16ServerEngine:
                                 buffered_parts=buffered_parts[i],
                                 ttft_ms=ttft_ms[i],
                                 t_start=item.enqueued_at,
+                                logprobs_entries=logprob_entries[i],
                             )
                             finalized[i] = True
 
@@ -1439,6 +1653,7 @@ class W4A16ServerEngine:
                             buffered_parts=buffered_parts[i],
                             ttft_ms=ttft_ms[i],
                             t_start=item.enqueued_at,
+                            logprobs_entries=logprob_entries[i],
                         )
                         finalized[i] = True
         except Exception as exc:
@@ -1471,6 +1686,10 @@ class W4A16ServerEngine:
                 self._requests_streaming += 1
             self._prompt_tokens_total += int(prompt_tokens)
             self._cached_tokens_total += int(cached_tokens)
+            if int(cached_tokens) > 0:
+                self._prefix_cache_hits_total += 1
+            else:
+                self._prefix_cache_misses_total += 1
             self._completion_tokens_total += int(completion_tokens)
             self._ttft_ms_sum += float(ttft_ms)
             if decode_tokens > 0 and decode_ms > 0.0:
@@ -1512,8 +1731,80 @@ class W4A16ServerEngine:
                     3,
                 ),
                 "active_requests": self._active_requests,
+                "prefix_cache_hits_total": self._prefix_cache_hits_total,
+                "prefix_cache_misses_total": self._prefix_cache_misses_total,
                 "model": self.model_name,
             }
+
+    def prometheus_metrics(self) -> str:
+        """Prometheus text exposition format (version 0.0.4) for GET /metrics/prometheus."""
+        def _esc(val: str) -> str:
+            return str(val).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+        gpu_bytes = 0
+        try:
+            import torch
+            dev = getattr(self.decoder, "device", None)
+            if torch.cuda.is_available() and dev is not None and str(dev).startswith("cuda"):
+                gpu_bytes = int(torch.cuda.memory_allocated(dev))
+        except Exception:
+            gpu_bytes = 0
+
+        try:
+            import w4a16_triton as w4
+            version = str(getattr(w4, "__version__", "1.4.0"))
+        except Exception:
+            version = "1.4.0"
+
+        with self._metrics_lock:
+            reqs = self._requests_total
+            p_toks = self._prompt_tokens_total
+            c_toks = self._completion_tokens_total
+            active = self._active_requests
+            batches = self._batches_total
+            avg_bs = (self._batch_size_sum / batches) if batches > 0 else 0.0
+            hits = self._prefix_cache_hits_total
+            misses = self._prefix_cache_misses_total
+
+        kv_dtype = str(getattr(self.decoder, "kv_cache_dtype", "fp16"))
+        lines = [
+            "# HELP w4a16_requests_total Total completed inference requests.",
+            "# TYPE w4a16_requests_total counter",
+            f"w4a16_requests_total {reqs}",
+            "# HELP w4a16_prompt_tokens_total Total prompt tokens processed.",
+            "# TYPE w4a16_prompt_tokens_total counter",
+            f"w4a16_prompt_tokens_total {p_toks}",
+            "# HELP w4a16_completion_tokens_total Total completion tokens generated.",
+            "# TYPE w4a16_completion_tokens_total counter",
+            f"w4a16_completion_tokens_total {c_toks}",
+            "# HELP w4a16_active_requests Current number of in-flight requests.",
+            "# TYPE w4a16_active_requests gauge",
+            f"w4a16_active_requests {active}",
+            "# HELP w4a16_batches_total Total executed micro-batches.",
+            "# TYPE w4a16_batches_total counter",
+            f"w4a16_batches_total {batches}",
+            "# HELP w4a16_batch_size_avg Average requests per executed micro-batch.",
+            "# TYPE w4a16_batch_size_avg gauge",
+            f"w4a16_batch_size_avg {avg_bs:.6f}",
+            "# HELP w4a16_prefix_cache_hits_total Requests that reused at least one cached prefix token.",
+            "# TYPE w4a16_prefix_cache_hits_total counter",
+            f"w4a16_prefix_cache_hits_total {hits}",
+            "# HELP w4a16_prefix_cache_misses_total Requests with zero cached prefix tokens.",
+            "# TYPE w4a16_prefix_cache_misses_total counter",
+            f"w4a16_prefix_cache_misses_total {misses}",
+            "# HELP w4a16_gpu_memory_allocated_bytes Current CUDA memory allocated in bytes.",
+            "# TYPE w4a16_gpu_memory_allocated_bytes gauge",
+            f"w4a16_gpu_memory_allocated_bytes {gpu_bytes}",
+            "# HELP w4a16_model_info Static metadata about the loaded W4A16 model.",
+            "# TYPE w4a16_model_info gauge",
+            (
+                f'w4a16_model_info{{model="{_esc(self.model_name)}",'
+                f'dtype="{_esc(self.dtype)}",'
+                f'kv_cache_dtype="{_esc(kv_dtype)}",'
+                f'version="{_esc(version)}"}} 1'
+            ),
+        ]
+        return "\n".join(lines) + "\n"
 
     def close(self) -> None:
         self._closed = True
@@ -1581,6 +1872,16 @@ def create_server(
             if path == "/metrics":
                 self._send_json(HTTPStatus.OK, engine.metrics_info())
                 return
+            if path == "/metrics/prometheus":
+                raw = engine.prometheus_metrics().encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}", "not_found")
 
         def do_POST(self) -> None:  # noqa: N802
@@ -1635,6 +1936,10 @@ def create_server(
                     self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "server_error")
                     return
 
+                lp_payload = _format_logprobs_payload(
+                    done_ev.get("logprobs_entries"),
+                    completion=is_completion,
+                )
                 resp = build_completion_response(
                     completion_id=completion_id,
                     created=created,
@@ -1649,6 +1954,7 @@ def create_server(
                     cached_tokens=done_ev.get("cached_tokens", 0),
                     completion=is_completion,
                     tool_calls=tool_calls or None,
+                    logprobs=lp_payload,
                 )
                 if tool_calls and not parts:
                     resp["choices"][0]["message"]["content"] = None
@@ -1708,6 +2014,11 @@ def create_server(
                             )
                         )
                     elif ev["type"] == "delta" and ev["text"]:
+                        lp_chunk = (
+                            _format_logprobs_payload([ev["logprob_entry"]], completion=is_completion)
+                            if ev.get("logprob_entry") is not None
+                            else None
+                        )
                         _write_sse(
                             format_sse_chunk(
                                 completion_id=completion_id,
@@ -1716,6 +2027,7 @@ def create_server(
                                 delta={"content": ev["text"]},
                                 completion=is_completion,
                                 text=ev["text"],
+                                logprobs=lp_chunk,
                             )
                         )
                     elif ev["type"] == "done":
@@ -1725,18 +2037,43 @@ def create_server(
                             "total_tokens": int(ev.get("prompt_tokens", 0)) + int(ev.get("completion_tokens", 0)),
                             "prompt_tokens_details": {"cached_tokens": int(ev.get("cached_tokens", 0))},
                         }
-                        _write_sse(
-                            format_sse_chunk(
-                                completion_id=completion_id,
-                                created=created,
-                                model=model_id,
-                                delta={},
-                                finish_reason=ev.get("finish_reason", "stop"),
-                                usage=usage,
-                                completion=is_completion,
-                                text="",
+                        if req.get("include_usage"):
+                            _write_sse(
+                                format_sse_chunk(
+                                    completion_id=completion_id,
+                                    created=created,
+                                    model=model_id,
+                                    delta={},
+                                    finish_reason=ev.get("finish_reason", "stop"),
+                                    usage=None,
+                                    completion=is_completion,
+                                    text="",
+                                )
                             )
-                        )
+                            _write_sse(
+                                format_sse_chunk(
+                                    completion_id=completion_id,
+                                    created=created,
+                                    model=model_id,
+                                    delta={},
+                                    usage=usage,
+                                    completion=is_completion,
+                                    choices=[],
+                                )
+                            )
+                        else:
+                            _write_sse(
+                                format_sse_chunk(
+                                    completion_id=completion_id,
+                                    created=created,
+                                    model=model_id,
+                                    delta={},
+                                    finish_reason=ev.get("finish_reason", "stop"),
+                                    usage=usage,
+                                    completion=is_completion,
+                                    text="",
+                                )
+                            )
 
                 _handle_event(first_ev)
                 for ev in event_iter:
@@ -1777,7 +2114,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional head-dim group size for INT8 KV cache (e.g. 32)",
     )
     p.add_argument("--dtype", choices=["fp16", "bf16"], default="fp16", help="Compute dtype")
-    p.add_argument("--checkpoint", default=None, help="Pre-quantized W4A16 checkpoint directory to load directly onto the GPU")
+    p.add_argument("--checkpoint", default=None, help="Pre-quantized W4A16/AWQ/GPTQ checkpoint directory or HuggingFace Hub repo ID to load directly onto the GPU")
+    p.add_argument("--revision", default=None, help="Optional HuggingFace Hub revision (branch, tag, or commit) for --checkpoint")
     p.add_argument("--save-checkpoint", default=None, help="Quantize --model and save a serving checkpoint (weights, config.json, tokenizer) to this directory, then exit")
     p.add_argument("--device", default="cuda", help="Target device (default: cuda)")
     p.add_argument("--quiet", action="store_true", help="Suppress per-request access logs")
@@ -1834,6 +2172,7 @@ def main(argv: list[str] | None = None) -> int:
             prefill_chunk_size=args.prefill_chunk_size,
             max_batch_size=args.max_batch_size,
             batch_wait_ms=args.batch_wait_ms,
+            revision=args.revision,
         )
         return _serve_engine(engine, args)
     if not args.model:
