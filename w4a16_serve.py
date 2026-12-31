@@ -624,6 +624,12 @@ def _checkpoint_base_model(checkpoint_dir: str, model_name: str | None) -> str |
         cfg = manifest.get("model_config") or {}
         if cfg.get("_name_or_path"):
             return str(cfg["_name_or_path"])
+    cfg_path = os.path.join(checkpoint_dir, "config.json")
+    if os.path.isfile(cfg_path):
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+        if cfg.get("_name_or_path"):
+            return str(cfg["_name_or_path"])
     return None
 
 
@@ -694,6 +700,7 @@ class W4A16ServerEngine:
         self._decode_seconds_sum = 0.0
         self._decode_tokens_total = 0
         self.loaded_from_checkpoint = False
+        self.checkpoint_format: str | None = None
 
         if eos_token_ids is None:
             raw_eos = getattr(tokenizer, "eos_token_id", None)
@@ -814,8 +821,7 @@ class W4A16ServerEngine:
         checkpoint_dir = os.path.abspath(checkpoint_dir)
         if not os.path.isdir(checkpoint_dir):
             raise FileNotFoundError(f"checkpoint directory not found: {checkpoint_dir}")
-        if not os.path.isfile(os.path.join(checkpoint_dir, "w4a16_config.json")):
-            raise FileNotFoundError(f"{checkpoint_dir} does not contain w4a16_config.json")
+        ckpt_format = w4.detect_checkpoint_format(checkpoint_dir)
 
         torch_dtype = torch.bfloat16 if dtype == "bf16" else torch.float16
         base = _checkpoint_base_model(checkpoint_dir, model_name)
@@ -831,26 +837,33 @@ class W4A16ServerEngine:
             )
         tokenizer = AutoTokenizer.from_pretrained(tok_src)
 
-        if has_local_config:
-            cfg = AutoConfig.from_pretrained(checkpoint_dir)
-            model = w4.build_model_skeleton(cfg, dtype=torch_dtype)
-        elif base is not None:
-            model = w4.build_model_skeleton(base, dtype=torch_dtype)
+        if ckpt_format in ("awq", "gptq"):
+            model = w4.from_checkpoint(checkpoint_dir, device=device, dtype=torch_dtype)
         else:
-            with open(os.path.join(checkpoint_dir, "w4a16_config.json")) as f:
-                manifest = json.load(f)
-            if not manifest.get("model_config"):
-                raise ValueError("checkpoint has no config.json, base model id, or embedded model_config")
-            from transformers import AutoConfig as _AC
-            cfg = _AC.for_model(manifest["model_config"].get("model_type"))
-            # fall back: construct from dict if supported
-            try:
-                cfg = type(cfg).from_dict(manifest["model_config"])
-            except Exception:
-                pass
-            model = w4.build_model_skeleton(cfg, dtype=torch_dtype)
+            if has_local_config:
+                cfg = AutoConfig.from_pretrained(checkpoint_dir)
+                model = w4.build_model_skeleton(cfg, dtype=torch_dtype)
+            elif base is not None:
+                model = w4.build_model_skeleton(base, dtype=torch_dtype)
+            else:
+                with open(os.path.join(checkpoint_dir, "w4a16_config.json")) as f:
+                    manifest = json.load(f)
+                if not manifest.get("model_config"):
+                    raise ValueError("checkpoint has no config.json, base model id, or embedded model_config")
+                from transformers import AutoConfig as _AC
+                cfg = _AC.for_model(manifest["model_config"].get("model_type"))
+                # fall back: construct from dict if supported
+                try:
+                    cfg = type(cfg).from_dict(manifest["model_config"])
+                except Exception:
+                    pass
+                model = w4.build_model_skeleton(cfg, dtype=torch_dtype)
+            model = w4.load_w4a16_checkpoint(model, checkpoint_dir, device=device)
 
-        model = w4.load_w4a16_checkpoint(model, checkpoint_dir, device=device)
+        detected_gs = next(
+            (m.group_size for m in model.modules() if isinstance(m, w4.W4A16Linear)),
+            group_size,
+        )
 
         decoder = w4.CUDAGraphDecoder(
             model,
@@ -882,11 +895,12 @@ class W4A16ServerEngine:
             decoder=decoder,
             tokenizer=tokenizer,
             model_name=base or os.path.basename(checkpoint_dir.rstrip("/")),
-            group_size=group_size,
+            group_size=detected_gs,
             eos_token_ids=tuple(eos_set),
             prefix_cache=prefix_cache,
         )
         engine.loaded_from_checkpoint = True
+        engine.checkpoint_format = ckpt_format
         engine.checkpoint_dir = checkpoint_dir
         return engine
 
@@ -901,6 +915,7 @@ class W4A16ServerEngine:
             "max_cache_len": getattr(self.decoder, "max_cache_len", 0),
             "prefix_cache": self.prefix_cache,
             "prefill_chunk_size": getattr(self.decoder, "prefill_chunk_size", None),
+            "checkpoint_format": self.checkpoint_format,
         }
 
     def models_info(self) -> dict:
@@ -1115,6 +1130,7 @@ class W4A16ServerEngine:
                 "kv_cache_dtype": getattr(self.decoder, "kv_cache_dtype", "fp16"),
                 "prefill_chunk_size": getattr(self.decoder, "prefill_chunk_size", None),
                 "loaded_from_checkpoint": bool(self.loaded_from_checkpoint),
+                "checkpoint_format": self.checkpoint_format,
                 "model": self.model_name,
             }
 

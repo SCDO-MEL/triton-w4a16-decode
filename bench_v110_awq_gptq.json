@@ -1,0 +1,85 @@
+{
+  "device": "NVIDIA GeForce RTX 4060",
+  "torch_version": "2.9.1+cu128",
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "group_size": 128,
+  "baseline_from_pretrained": {
+    "load_and_quantize_s": 2.99,
+    "peak_vram_mb": 1204.7,
+    "steady_vram_mb": 441.5
+  },
+  "formats": {
+    "awq": {
+      "detected_format": "awq",
+      "checkpoint_mb": 437.15,
+      "reload_s": 3.413,
+      "peak_vram_mb": 451.77,
+      "steady_vram_mb": 450.63,
+      "peak_vram_saved_mb": 752.93,
+      "peak_vram_saved_pct": 62.5,
+      "n_w4a16_layers": 168,
+      "leftover_meta_tensors": 0,
+      "tied_lm_head": true,
+      "prefill_logits_max_abs_diff": 0.189453,
+      "prefill_logits_mean_abs_diff": 0.009867,
+      "greedy_32_token_match": "32/32",
+      "greedy_32_exact": true
+    },
+    "gptq": {
+      "detected_format": "gptq",
+      "checkpoint_mb": 438.1,
+      "reload_s": 1.657,
+      "peak_vram_mb": 451.77,
+      "steady_vram_mb": 450.63,
+      "peak_vram_saved_mb": 752.93,
+      "peak_vram_saved_pct": 62.5,
+      "n_w4a16_layers": 168,
+      "leftover_meta_tensors": 0,
+      "tied_lm_head": true,
+      "prefill_logits_max_abs_diff": 0.189453,
+      "prefill_logits_mean_abs_diff": 0.009867,
+      "greedy_32_token_match": "32/32",
+      "greedy_32_exact": true
+    }
+  },
+  "serve_awq_http": {
+    "startup_s": 6.136,
+    "peak_vram_mb": 482.05,
+    "health_status": "ok",
+    "health_checkpoint_format": "awq",
+    "health_group_size": 128,
+    "chat_content_preview": "Hello there! How can I assist you today?",
+    "chat_completion_tokens": 10,
+    "sse_done": true,
+    "metrics_requests_total": 2,
+    "metrics_checkpoint_format": "awq",
+    "metrics_loaded_from_checkpoint": true,
+    "metrics_avg_ttft_ms": 45.877,
+    "metrics_avg_decode_tok_s": 58.017
+  },
+  "weight_check": {
+    "note": "dequantized W4A16Linear weights of the reloaded AWQ and GPTQ checkpoints compared with the exported fp16 dequantized reference on CPU",
+    "awq_max_abs_diff": 0.0,
+    "gptq_max_abs_diff": 0.0,
+    "layers": 168
+  },
+  "logits_note": "prefill_logits_max_abs_diff compares GPU logits of the reloaded W4A16 model with a dense fp16 HF reference holding the same dequantized weights; the difference comes from fp16 accumulation order and fused-bias rounding in nn.Linear, not from the checkpoint weights.",
+  "serve_awq_cli": {
+    "command": "python w4a16_serve.py --checkpoint _tmp_v110_ckpts/qwen05b_awq --port 8765 --max-cache-len 512",
+    "health_status": "ok",
+    "health_checkpoint_format": "awq",
+    "health_group_size": 128,
+    "chat_content": "Hello there! How can I assist you today?",
+    "chat_completion_tokens": 10,
+    "chat_ttft_ms": 65.96,
+    "metrics_requests_total": 1,
+    "metrics_loaded_from_checkpoint": true,
+    "metrics_checkpoint_format": "awq",
+    "metrics_avg_decode_tok_s": 53.969
+  },
+  "regression": {
+    "cpu_tests": "74 passed",
+    "check_fused": "64 / 64",
+    "test_checkpoint": "ALL_OK True"
+  }
+}

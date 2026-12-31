@@ -26,6 +26,9 @@ Model integration:
   quantize_model_w4a16_awq      calibrate, then replace linears with AWQ W4A16Linear
   save_w4a16_checkpoint         save packed weights + manifest (calibrate once)
   load_w4a16_checkpoint         rebuild W4A16Linear modules and load packed weights
+  from_awq_checkpoint           direct loader for HuggingFace AutoAWQ (GEMM) checkpoints
+  from_gptq_checkpoint          direct loader for HuggingFace GPTQ (desc_act=False) checkpoints
+  from_checkpoint               auto-detecting loader for w4a16 / AutoAWQ / GPTQ checkpoints
   Int8StaticCache               CUDA-Graph-safe per-token INT8 StaticCache (~48-49% smaller KV)
   sample_next_token             temperature / top-k / top-p token sampling helper
   CUDAGraphDecoder              StaticCache / Int8StaticCache + CUDA Graph decode & streaming runner
@@ -1374,6 +1377,558 @@ def build_model_skeleton(model_name_or_config, dtype=torch.float16):
         except TypeError:
             model = AutoModelForCausalLM.from_config(cfg, torch_dtype=dtype)
     return model
+
+# ---------------------------------------------------------------------------
+# Native HuggingFace AutoAWQ & GPTQ checkpoint loaders (zero FP16 spike)
+# ---------------------------------------------------------------------------
+
+AWQ_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
+AWQ_REVERSE_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)
+
+
+def pack_awq_int4(q: torch.Tensor) -> torch.Tensor:
+    """Pack uint4 tensor [R, N] (values 0..15, N % 8 == 0) into AutoAWQ GEMM int32 [R, N // 8].
+
+    Each int32 packs 8 uint4 values along N in AutoAWQ interleave order
+    [0, 2, 4, 6, 1, 3, 5, 7]. Used for both qweight [K, N // 8] and qzeros [K // G, N // 8].
+    """
+    if q.ndim != 2 or q.shape[1] % 8 != 0:
+        raise ValueError(f"pack_awq_int4 expects 2D tensor with N % 8 == 0, got {tuple(q.shape)}")
+    R, N = q.shape
+    qi = (q.to(torch.int32).reshape(R, N // 8, 8)) & 0xF
+    packed = torch.zeros((R, N // 8), dtype=torch.int32, device=q.device)
+    for nibble, col_off in enumerate(AWQ_ORDER):
+        packed |= qi[:, :, col_off] << (4 * nibble)
+    return packed.contiguous()
+
+
+def unpack_awq_qweight(qweight: torch.Tensor) -> torch.Tensor:
+    """Unpack AutoAWQ GEMM int32 [R, N // 8] -> [R, N] int32 values in 0..15.
+
+    Works for both AutoAWQ qweight [K, N // 8] and qzeros [K // group_size, N // 8],
+    which share the [0, 2, 4, 6, 1, 3, 5, 7] nibble interleave along N.
+    """
+    if qweight.ndim != 2:
+        raise ValueError(f"unpack_awq_qweight expects a 2D tensor, got {tuple(qweight.shape)}")
+    R, N8 = qweight.shape
+    shifts = torch.arange(0, 32, 4, device=qweight.device, dtype=torch.int32).view(1, 1, 8)
+    raw = (qweight.to(torch.int32).unsqueeze(-1) >> shifts) & 0xF
+    rev = torch.tensor(AWQ_REVERSE_ORDER, device=qweight.device, dtype=torch.long)
+    return raw.index_select(-1, rev).reshape(R, N8 * 8).contiguous()
+
+
+def repack_awq_to_w4a16(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor | None = None,
+    *,
+    group_size: int = GROUP_SIZE,
+    zero_point: bool = True,
+    dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Repack AutoAWQ GEMM tensors into W4A16Linear (qweight, scales, zeros).
+
+    AutoAWQ GEMM layout:
+      qweight : int32 [K, N // 8] (AWQ interleave along N)
+      qzeros  : int32 [K // group_size, N // 8] (AWQ interleave along N, when zero_point=True)
+      scales  : fp16/bf16 [K // group_size, N]
+      dequant : w = (q - z) * scale
+
+    Returns W4A16Linear buffers:
+      w4_qweight : int32 [K // 8, N] (packed along K)
+      w4_scales  : dtype [K // group_size, N]
+      w4_zeros   : dtype [K // group_size, N]
+    """
+    if qweight.ndim != 2:
+        raise ValueError(f"AWQ qweight must be 2D [K, N//8], got {tuple(qweight.shape)}")
+    K, N8 = qweight.shape
+    N = N8 * 8
+    if K % 8 != 0 or K % group_size != 0:
+        raise ValueError(f"AWQ K={K} must be divisible by 8 and group_size={group_size}")
+    n_groups = K // group_size
+    if tuple(scales.shape) != (n_groups, N):
+        raise ValueError(f"AWQ scales shape {tuple(scales.shape)} != expected {(n_groups, N)}")
+    out_dtype = dtype if dtype is not None else (
+        scales.dtype if scales.dtype in (torch.float16, torch.bfloat16) else torch.float16
+    )
+
+    q_unpacked = unpack_awq_qweight(qweight)
+    w4_qweight = pack_int4(q_unpacked)
+    w4_scales = scales.to(dtype=out_dtype).contiguous()
+
+    if zero_point:
+        if qzeros is None:
+            raise ValueError("AWQ zero_point=True requires qzeros tensor")
+        if tuple(qzeros.shape) != (n_groups, N8):
+            raise ValueError(f"AWQ qzeros shape {tuple(qzeros.shape)} != expected {(n_groups, N8)}")
+        w4_zeros = unpack_awq_qweight(qzeros).to(dtype=out_dtype).contiguous()
+    else:
+        w4_zeros = torch.full((n_groups, N), 8.0, dtype=out_dtype, device=w4_scales.device)
+
+    return w4_qweight, w4_scales, w4_zeros
+
+
+def pack_gptq_qzeros(zeros: torch.Tensor) -> torch.Tensor:
+    """Pack integer zero points [K // G, N] (values 0..15, N % 8 == 0) into GPTQ int32 [K // G, N // 8].
+
+    Follows the AutoGPTQ convention: stored nibble = (zero - 1) & 0xF, packed
+    sequentially along N (shifts 0, 4, ..., 28). Thus zero=8 -> nibble 7,
+    zero=1 -> nibble 0, zero=15 -> nibble 14, and zero=0 -> nibble 15.
+    """
+    if zeros.ndim != 2 or zeros.shape[1] % 8 != 0:
+        raise ValueError(f"pack_gptq_qzeros expects 2D tensor with N % 8 == 0, got {tuple(zeros.shape)}")
+    G, N = zeros.shape
+    zi = (zeros.to(torch.int32) - 1).reshape(G, N // 8, 8) & 0xF
+    packed = torch.zeros((G, N // 8), dtype=torch.int32, device=zeros.device)
+    for i in range(8):
+        packed |= zi[:, :, i] << (4 * i)
+    return packed.contiguous()
+
+
+def unpack_gptq_qweight(qweight: torch.Tensor) -> torch.Tensor:
+    """Unpack GPTQ int32 [K // 8, N] -> [K, N] int32 values in 0..15.
+
+    GPTQ packs 8 consecutive K uint4 nibbles sequentially into each int32 (shifts 0..28),
+    which matches w4a16_triton's native K-packed layout.
+    """
+    if qweight.ndim != 2:
+        raise ValueError(f"unpack_gptq_qweight expects a 2D tensor, got {tuple(qweight.shape)}")
+    return unpack_int4(qweight.to(torch.int32))
+
+
+def unpack_gptq_qzeros(qzeros: torch.Tensor) -> torch.Tensor:
+    """Unpack GPTQ int32 qzeros [K // G, N // 8] -> [K // G, N] int32 values in 0..15.
+
+    Applies the AutoGPTQ +1 offset wrapped to 4 bits: ((nibble + 1) & 0xF),
+    so qzeros nibble 7 -> zero 8, nibble 0 -> zero 1, nibble 14 -> zero 15,
+    and nibble 15 -> zero 0.
+    """
+    if qzeros.ndim != 2:
+        raise ValueError(f"unpack_gptq_qzeros expects a 2D tensor, got {tuple(qzeros.shape)}")
+    G, N8 = qzeros.shape
+    shifts = torch.arange(0, 32, 4, device=qzeros.device, dtype=torch.int32).view(1, 1, 8)
+    raw = (qzeros.to(torch.int32).unsqueeze(-1) >> shifts) & 0xF
+    return ((raw + 1) & 0xF).reshape(G, N8 * 8).contiguous()
+
+
+def repack_gptq_to_w4a16(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor | None = None,
+    *,
+    group_size: int = GROUP_SIZE,
+    sym: bool = False,
+    dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Repack HuggingFace GPTQ (4-bit, desc_act=False) tensors into W4A16Linear (qweight, scales, zeros).
+
+    GPTQ layout:
+      qweight : int32 [K // 8, N] (8 uint4 values packed sequentially along K)
+      qzeros  : int32 [K // group_size, N // 8] (8 uint4 values along N, with +1 offset)
+      scales  : fp16/bf16 [K // group_size, N]
+      dequant : w = (q - z) * scale, where z = (unpacked_qzeros + 1) & 0xF
+    """
+    if qweight.ndim != 2:
+        raise ValueError(f"GPTQ qweight must be 2D [K//8, N], got {tuple(qweight.shape)}")
+    K8, N = qweight.shape
+    K = K8 * 8
+    if K % group_size != 0:
+        raise ValueError(f"GPTQ K={K} must be divisible by group_size={group_size}")
+    n_groups = K // group_size
+    if tuple(scales.shape) != (n_groups, N):
+        raise ValueError(f"GPTQ scales shape {tuple(scales.shape)} != expected {(n_groups, N)}")
+    out_dtype = dtype if dtype is not None else (
+        scales.dtype if scales.dtype in (torch.float16, torch.bfloat16) else torch.float16
+    )
+
+    w4_qweight = qweight.to(torch.int32).contiguous()
+    w4_scales = scales.to(dtype=out_dtype).contiguous()
+
+    if qzeros is not None:
+        if N % 8 != 0 or tuple(qzeros.shape) != (n_groups, N // 8):
+            raise ValueError(f"GPTQ qzeros shape {tuple(qzeros.shape)} != expected {(n_groups, N // 8)}")
+        w4_zeros = unpack_gptq_qzeros(qzeros).to(dtype=out_dtype).contiguous()
+    elif sym:
+        w4_zeros = torch.full((n_groups, N), 8.0, dtype=out_dtype, device=w4_scales.device)
+    else:
+        raise ValueError("GPTQ qzeros is required when sym=False")
+
+    return w4_qweight, w4_scales, w4_zeros
+
+
+def _read_json_file(path: str) -> dict:
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def detect_checkpoint_format(path: str) -> str:
+    """Detect checkpoint format in a directory: 'w4a16', 'awq', or 'gptq'."""
+    if not os.path.isdir(path):
+        raise FileNotFoundError(f"checkpoint directory not found: {path}")
+    if (
+        os.path.isfile(os.path.join(path, CHECKPOINT_CONFIG_NAME))
+        or os.path.isfile(os.path.join(path, "w4a16_meta.json"))
+    ):
+        return "w4a16"
+    cfg_path = os.path.join(path, "config.json")
+    if os.path.isfile(cfg_path):
+        cfg = _read_json_file(cfg_path)
+        qcfg = cfg.get("quantization_config") or {}
+        if isinstance(qcfg, dict):
+            method = str(qcfg.get("quant_method", "")).strip().lower()
+            if method in ("w4a16-triton", "w4a16_triton", "w4a16"):
+                return "w4a16"
+            if method == "awq":
+                return "awq"
+            if method == "gptq":
+                return "gptq"
+    raise ValueError(
+        f"Unable to detect checkpoint format in {path}: expected {CHECKPOINT_CONFIG_NAME}, "
+        "w4a16_meta.json, or config.json with quantization_config.quant_method in ('w4a16-triton', 'awq', 'gptq')"
+    )
+
+
+def _parse_awq_quant_config(cfg: dict) -> dict:
+    qcfg = cfg.get("quantization_config")
+    if not isinstance(qcfg, dict) or str(qcfg.get("quant_method", "")).strip().lower() != "awq":
+        raise ValueError("config.json does not specify quantization_config.quant_method == 'awq'")
+    bits = int(qcfg.get("bits", qcfg.get("w_bit", 4)))
+    if bits != 4:
+        raise ValueError(f"Unsupported AutoAWQ bits={bits}; only 4-bit checkpoints are supported")
+    version = str(qcfg.get("version", "gemm")).strip().lower()
+    if version != "gemm":
+        raise ValueError(f"Unsupported AutoAWQ version={version!r}; only 'gemm' is supported")
+    group_size = int(qcfg.get("group_size", qcfg.get("q_group_size", GROUP_SIZE)))
+    if group_size <= 0 or group_size % 8 != 0:
+        raise ValueError(f"Unsupported AutoAWQ group_size={group_size}; must be positive and divisible by 8")
+    zero_point = bool(qcfg.get("zero_point", True))
+    skip = set(qcfg.get("modules_to_not_convert") or ())
+    return dict(
+        bits=bits,
+        version=version,
+        group_size=group_size,
+        zero_point=zero_point,
+        modules_to_not_convert=skip,
+    )
+
+
+def _parse_gptq_quant_config(cfg: dict) -> dict:
+    qcfg = cfg.get("quantization_config")
+    if not isinstance(qcfg, dict) or str(qcfg.get("quant_method", "")).strip().lower() != "gptq":
+        raise ValueError("config.json does not specify quantization_config.quant_method == 'gptq'")
+    bits = int(qcfg.get("bits", 4))
+    if bits != 4:
+        raise ValueError(f"Unsupported GPTQ bits={bits}; only 4-bit checkpoints are supported")
+    desc_act = bool(qcfg.get("desc_act", False))
+    if desc_act:
+        raise ValueError("Unsupported GPTQ desc_act=True (act-order); only desc_act=False is supported")
+    group_size = int(qcfg.get("group_size", GROUP_SIZE))
+    if group_size <= 0 or group_size % 8 != 0:
+        raise ValueError(f"Unsupported GPTQ group_size={group_size}; must be positive and divisible by 8")
+    sym = bool(qcfg.get("sym", False))
+    skip = set(qcfg.get("modules_to_not_convert") or ())
+    return dict(
+        bits=bits,
+        desc_act=desc_act,
+        group_size=group_size,
+        sym=sym,
+        modules_to_not_convert=skip,
+    )
+
+
+def _resolve_safetensors_weight_map(path: str) -> dict[str, str]:
+    """Return {tensor_name: shard_filename} for single or sharded safetensors checkpoints."""
+    from safetensors import safe_open
+
+    index_path = os.path.join(path, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        index = _read_json_file(index_path)
+        weight_map = index.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(f"Invalid or empty weight_map in {index_path}")
+        for shard in sorted(set(weight_map.values())):
+            shard_path = os.path.join(path, shard)
+            if not os.path.isfile(shard_path):
+                raise FileNotFoundError(f"Missing safetensors shard referenced by index: {shard_path}")
+        return {str(k): str(v) for k, v in weight_map.items()}
+
+    single = os.path.join(path, "model.safetensors")
+    if os.path.isfile(single):
+        with safe_open(single, framework="pt", device="cpu") as f:
+            return {k: "model.safetensors" for k in f.keys()}
+
+    raise FileNotFoundError(
+        f"No model.safetensors or model.safetensors.index.json found in {path}"
+    )
+
+
+def _build_skeleton_without_quant_config(path: str, dtype: torch.dtype) -> nn.Module:
+    from transformers import AutoConfig
+    cfg = AutoConfig.from_pretrained(path)
+    if hasattr(cfg, "quantization_config"):
+        try:
+            delattr(cfg, "quantization_config")
+        except Exception:
+            cfg.quantization_config = None
+    return build_model_skeleton(cfg, dtype=dtype)
+
+
+def _materialize_meta_buffers(model: nn.Module, target: torch.device) -> None:
+    """Re-initialize non-persistent meta buffers (e.g. rotary_emb.inv_freq) on target."""
+    for _, mod in model.named_modules():
+        direct_bufs = [(n, b) for n, b in mod.named_buffers(recurse=False) if b is not None]
+        if not direct_bufs or not any(b.is_meta for _, b in direct_bufs):
+            continue
+        if any(True for _ in mod.parameters(recurse=True)):
+            continue
+        fresh = None
+        if hasattr(mod, "config"):
+            for ctor in (
+                lambda: type(mod)(config=mod.config, device=target),
+                lambda: type(mod)(config=mod.config).to(target),
+                lambda: type(mod)(mod.config).to(target),
+            ):
+                try:
+                    fresh = ctor()
+                    break
+                except Exception:
+                    continue
+        if fresh is not None:
+            fresh_bufs = dict(fresh.named_buffers(recurse=False))
+            for bname, _ in direct_bufs:
+                if bname in fresh_bufs and fresh_bufs[bname] is not None:
+                    mod._buffers[bname] = fresh_bufs[bname].to(target)
+
+
+def _load_hf_quantized_checkpoint(
+    path: str,
+    *,
+    method: str,
+    model: nn.Module | None = None,
+    device=None,
+    dtype: torch.dtype | None = None,
+) -> nn.Module:
+    """Stream-load a HuggingFace AutoAWQ or GPTQ safetensors checkpoint into W4A16Linear."""
+    from safetensors import safe_open
+
+    cfg_path = os.path.join(path, "config.json")
+    if not os.path.isfile(cfg_path):
+        raise FileNotFoundError(f"config.json not found in {path}")
+    cfg_dict = _read_json_file(cfg_path)
+    if method == "awq":
+        qspec = _parse_awq_quant_config(cfg_dict)
+    elif method == "gptq":
+        qspec = _parse_gptq_quant_config(cfg_dict)
+    else:
+        raise ValueError(f"Unsupported quantized checkpoint method: {method!r}")
+
+    target = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+    out_dtype = dtype if dtype is not None else torch.float16
+    if out_dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError(f"dtype must be float16 or bfloat16, got {out_dtype}")
+
+    if model is None:
+        model = _build_skeleton_without_quant_config(path, dtype=out_dtype)
+
+    weight_map = _resolve_safetensors_weight_map(path)
+
+    # Discover quantized modules from .qweight keys.
+    quant_modules: set[str] = set()
+    for k in weight_map:
+        if k.endswith(".qweight"):
+            quant_modules.add(k[:-len(".qweight")])
+    if not quant_modules:
+        raise ValueError(f"No .qweight tensors found in {method.upper()} checkpoint at {path}")
+
+    # Determine expected keys per quantized module so we can repack as soon as ready.
+    quant_suffixes = ("qweight", "qzeros", "scales", "bias")
+    expected_per_mod: dict[str, set[str]] = {m: set() for m in quant_modules}
+    key_to_quant_mod: dict[str, tuple[str, str]] = {}
+    ignored_keys: set[str] = set()
+    for k in weight_map:
+        if "." in k:
+            prefix, suffix = k.rsplit(".", 1)
+            if prefix in quant_modules:
+                if suffix in quant_suffixes:
+                    expected_per_mod[prefix].add(suffix)
+                    key_to_quant_mod[k] = (prefix, suffix)
+                elif suffix == "g_idx":
+                    ignored_keys.add(k)
+
+    # Map existing model tensor names to (kind, expected_dtype) for dense loading.
+    model_tensor_info: dict[str, tuple[str, torch.dtype]] = {}
+    for name, t, kind in _named_tensors_with_aliases(model):
+        model_tensor_info[name] = (kind, t.dtype)
+
+    # Group keys by shard so each shard is opened once.
+    shard_to_keys: dict[str, list[str]] = {}
+    for k, shard in weight_map.items():
+        if k in ignored_keys:
+            continue
+        shard_to_keys.setdefault(shard, []).append(k)
+
+    group_size = qspec["group_size"]
+    staging: dict[str, dict[str, torch.Tensor]] = {}
+
+    def _finalize_quant_module(mod_name: str, parts: dict[str, torch.Tensor]) -> None:
+        parent, child = _resolve_parent(model, mod_name)
+        old = getattr(parent, child)
+        if not isinstance(old, (nn.Linear, W4A16Linear)):
+            raise TypeError(f"{mod_name}: expected nn.Linear or W4A16Linear, found {type(old).__name__}")
+        qw = parts["qweight"]
+        sc = parts["scales"]
+        qz = parts.get("qzeros")
+        bias = parts.get("bias")
+
+        if method == "awq":
+            w4_qw, w4_sc, w4_z = repack_awq_to_w4a16(
+                qw, sc, qz,
+                group_size=group_size,
+                zero_point=qspec["zero_point"],
+                dtype=out_dtype,
+            )
+        else:
+            w4_qw, w4_sc, w4_z = repack_gptq_to_w4a16(
+                qw, sc, qz,
+                group_size=group_size,
+                sym=qspec["sym"],
+                dtype=out_dtype,
+            )
+
+        K = w4_qw.shape[0] * 8
+        N = w4_qw.shape[1]
+        if (old.in_features, old.out_features) != (K, N):
+            raise ValueError(
+                f"{mod_name}: checkpoint weight shape {(K, N)} != module {(old.in_features, old.out_features)}"
+            )
+        w4_mod = W4A16Linear(
+            K, N,
+            bias=(bias is not None),
+            group_size=group_size,
+            dtype=out_dtype,
+            device=target,
+        )
+        w4_mod.qweight.copy_(w4_qw.to(target))
+        w4_mod.scales.copy_(w4_sc.to(target))
+        w4_mod.zeros.copy_(w4_z.to(target))
+        if bias is not None:
+            w4_mod.bias.data.copy_(bias.to(device=target, dtype=out_dtype))
+        setattr(parent, child, w4_mod)
+        del old
+
+    for shard, keys in shard_to_keys.items():
+        shard_path = os.path.join(path, shard)
+        with safe_open(shard_path, framework="pt", device="cpu") as f:
+            for k in keys:
+                if k in key_to_quant_mod:
+                    mod_name, suffix = key_to_quant_mod[k]
+                    parts = staging.setdefault(mod_name, {})
+                    parts[suffix] = f.get_tensor(k)
+                    if set(parts.keys()) == expected_per_mod[mod_name]:
+                        _finalize_quant_module(mod_name, parts)
+                        del staging[mod_name]
+                elif k in model_tensor_info:
+                    kind, _ = model_tensor_info[k]
+                    t = f.get_tensor(k)
+                    if t.is_floating_point():
+                        t = t.to(device=target, dtype=out_dtype)
+                    else:
+                        t = t.to(device=target)
+                    _assign_tensor(model, k, t, kind)
+
+    if staging:
+        missing = {m: sorted(expected_per_mod[m] - set(p.keys())) for m, p in staging.items()}
+        raise RuntimeError(f"Incomplete quantized modules in checkpoint: {missing}")
+
+    # Re-tie weights (e.g. tied lm_head.weight <-> model.embed_tokens.weight).
+    if hasattr(model, "tie_weights") and getattr(getattr(model, "config", None), "tie_word_embeddings", False):
+        model.tie_weights()
+    elif hasattr(model, "lm_head") and hasattr(model, "get_input_embeddings"):
+        lm_w = getattr(model.lm_head, "weight", None)
+        emb = model.get_input_embeddings()
+        if lm_w is not None and lm_w.is_meta and emb is not None and not emb.weight.is_meta:
+            model.lm_head.weight = emb.weight
+
+    # Re-materialize non-persistent meta buffers (such as rotary_emb.inv_freq).
+    _materialize_meta_buffers(model, target)
+
+    # Move any remaining non-meta tensors onto target device.
+    for name, t, kind in list(_named_tensors_with_aliases(model)):
+        if not t.is_meta and t.device != target:
+            _assign_tensor(model, name, t.to(target), kind)
+
+    # Guarantee zero leftover meta tensors.
+    leftover_meta = [name for name, t, _ in _named_tensors_with_aliases(model) if t.is_meta]
+    if leftover_meta:
+        raise RuntimeError(
+            f"Checkpoint loading left {len(leftover_meta)} unresolved meta tensor(s): {leftover_meta[:10]}"
+        )
+
+    model.eval()
+    return model
+
+
+def from_awq_checkpoint(
+    path: str,
+    model: nn.Module | None = None,
+    *,
+    device=None,
+    dtype: torch.dtype | None = None,
+) -> nn.Module:
+    """Load a HuggingFace AutoAWQ (4-bit GEMM) checkpoint directly into W4A16Linear.
+
+    Supports single model.safetensors and sharded model.safetensors.index.json.
+    Initializes the model skeleton on the meta device when model is None, so
+    dense FP16 weights are never materialized.
+    """
+    return _load_hf_quantized_checkpoint(path, method="awq", model=model, device=device, dtype=dtype)
+
+
+def from_gptq_checkpoint(
+    path: str,
+    model: nn.Module | None = None,
+    *,
+    device=None,
+    dtype: torch.dtype | None = None,
+) -> nn.Module:
+    """Load a HuggingFace GPTQ (4-bit, desc_act=False) checkpoint directly into W4A16Linear.
+
+    Supports single model.safetensors and sharded model.safetensors.index.json.
+    Initializes the model skeleton on the meta device when model is None, so
+    dense FP16 weights are never materialized.
+    """
+    return _load_hf_quantized_checkpoint(path, method="gptq", model=model, device=device, dtype=dtype)
+
+
+def from_checkpoint(
+    path: str,
+    model: nn.Module | None = None,
+    *,
+    device=None,
+    dtype: torch.dtype | None = None,
+) -> nn.Module:
+    """Auto-detect checkpoint format (w4a16, AutoAWQ, or GPTQ) and load into W4A16Linear."""
+    fmt = detect_checkpoint_format(path)
+    if fmt == "awq":
+        return from_awq_checkpoint(path, model=model, device=device, dtype=dtype)
+    if fmt == "gptq":
+        return from_gptq_checkpoint(path, model=model, device=device, dtype=dtype)
+    if model is None:
+        out_dtype = dtype if dtype is not None else torch.float16
+        cfg_path = os.path.join(path, "config.json")
+        if os.path.isfile(cfg_path):
+            model = build_model_skeleton(path, dtype=out_dtype)
+        else:
+            manifest = _read_json_file(os.path.join(path, CHECKPOINT_CONFIG_NAME))
+            base = (manifest.get("meta") or {}).get("base_model")
+            if base:
+                model = build_model_skeleton(base, dtype=out_dtype)
+            else:
+                raise ValueError(
+                    f"Cannot construct model skeleton for {path}: no config.json or base_model in manifest"
+                )
+    return load_w4a16_checkpoint(model, path, device=device)
+
 
 # ---------------------------------------------------------------------------
 # CUDA-Graph-compatible INT8 StaticCache (symmetric & asymmetric / groupwise)

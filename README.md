@@ -4,6 +4,37 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v1.1.0: Native AutoAWQ and GPTQ checkpoint loading
+
+v1.1.0 loads Hugging Face AutoAWQ (4-bit GEMM) and GPTQ (4-bit, `desc_act=False`) safetensors checkpoints directly into `W4A16Linear`. `from_checkpoint()` detects the format (`w4a16`, `awq`, or `gptq`), builds the model on the meta device, and repacks the INT4 weights, so the dense FP16 weights are never materialized. Single-file and sharded (`model.safetensors.index.json`) checkpoints are supported. `w4a16-serve --checkpoint` accepts the same directories.
+
+```python
+import w4a16_triton as W
+
+# Auto-detects AutoAWQ, GPTQ, or a native w4a16 checkpoint.
+model = W.from_checkpoint("./Qwen2.5-0.5B-Instruct-AWQ", device="cuda")
+
+# Or select the format explicitly.
+model = W.from_awq_checkpoint("./Qwen2.5-0.5B-Instruct-AWQ", device="cuda")
+model = W.from_gptq_checkpoint("./Qwen2.5-0.5B-Instruct-GPTQ", device="cuda")
+```
+
+```bash
+PYTORCH_ALLOC_CONF=backend:native PYTORCH_CUDA_ALLOC_CONF=backend:native \
+  w4a16-serve --checkpoint ./Qwen2.5-0.5B-Instruct-AWQ --port 8000
+```
+
+Limits: 4-bit only; AutoAWQ `version="gemm"` only; GPTQ `desc_act=False` only. Group size must be divisible by 8.
+
+### Verified RTX 4060 results (Qwen/Qwen2.5-0.5B-Instruct exported as AutoAWQ and GPTQ, g=128, `bench_v110_awq_gptq.json`)
+
+| checkpoint | detected | peak VRAM | vs `from_pretrained()` + quantize (1,204.70 MB) | reload s | W4A16 layers | leftover meta | weight max diff | greedy 32-token match | prefill logits max diff |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| AutoAWQ | `awq` | 451.77 MB | -752.93 MB (-62.5%) | 3.413 | 168 | 0 | 0.0 | 32/32 | 0.189453 |
+| GPTQ | `gptq` | 451.77 MB | -752.93 MB (-62.5%) | 1.657 | 168 | 0 | 0.0 | 32/32 | 0.189453 |
+
+The logits difference is measured against a dense FP16 Hugging Face model holding the same dequantized weights. It comes from FP16 accumulation order and fused-bias rounding in `nn.Linear`; the loaded INT4 weights themselves match the reference exactly. `w4a16-serve --checkpoint <awq_dir>` returned `/health` with `status: ok` and `checkpoint_format: awq`, answered `/v1/chat/completions`, and reported `loaded_from_checkpoint: true` and `checkpoint_format: awq` on `/metrics`. Regression checks: 74 CPU tests passed, `check_fused.py` passed 64/64, and `test_checkpoint.py` reported `ALL_OK True`.
+
 ## v1.0.0: Reproducible sampling, repetition penalty, checkpoint serving, and /metrics
 
 v1.0.0 is the first stable release. `CUDAGraphDecoder.generate` / `stream_generate` and `sample_next_token` accept `seed` and `repetition_penalty`. A `seed` creates a local `torch.Generator`, so it does not change the global RNG. Seeded sampling also disables prefix reuse and uses eager `SPLIT_K=1` decode, because split-K atomic reductions and INT8 prefix reuse otherwise changed repeated samples. `repetition_penalty` uses the Hugging Face / Keskar rule on tokens from the prompt and the generated output.

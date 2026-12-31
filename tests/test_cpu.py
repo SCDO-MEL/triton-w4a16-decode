@@ -1109,3 +1109,404 @@ def test_from_checkpoint_loads_tiny_synthetic_module(tmp_path):
     args2 = srv.build_arg_parser().parse_args(["--model", "tiny-local", "--save-checkpoint", str(tmp_path / "out")])
     assert args2.save_checkpoint == str(tmp_path / "out")
 
+
+# ---------------------------------------------------------------------------
+# v1.1.0: Native AutoAWQ & GPTQ checkpoint loaders + unified from_checkpoint
+# ---------------------------------------------------------------------------
+
+
+def _build_tiny_lm_for_quant():
+    class _TinyBlock(torch.nn.Module):
+        def __init__(self, hidden: int = 32, inter: int = 64):
+            super().__init__()
+            self.norm = torch.nn.LayerNorm(hidden)
+            self.q_proj = torch.nn.Linear(hidden, hidden, bias=True)
+            self.up_proj = torch.nn.Linear(hidden, inter, bias=False)
+            self.down_proj = torch.nn.Linear(inter, hidden, bias=False)
+
+        def forward(self, x):
+            h = self.norm(x)
+            return x + self.down_proj(torch.nn.functional.silu(self.up_proj(self.q_proj(h))))
+
+    class _TinyLM(torch.nn.Module):
+        def __init__(self, vocab: int = 48, hidden: int = 32, inter: int = 64):
+            super().__init__()
+            self.embed = torch.nn.Embedding(vocab, hidden)
+            self.layers = torch.nn.ModuleList([_TinyBlock(hidden, inter), _TinyBlock(hidden, inter)])
+            self.final_norm = torch.nn.LayerNorm(hidden)
+            self.lm_head = torch.nn.Linear(hidden, vocab, bias=False)
+
+        def forward(self, input_ids):
+            h = self.embed(input_ids)
+            for layer in self.layers:
+                h = layer(h)
+            return self.lm_head(self.final_norm(h))
+
+    return _TinyLM
+
+
+def _export_synthetic_awq_dir(
+    out_dir,
+    ref_model,
+    *,
+    group_size: int = 16,
+    zero_point: bool = True,
+    sharded: bool = False,
+):
+    from safetensors.torch import save_file
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tensors = {}
+    ref_dequant_weights = {}
+
+    for name, mod in ref_model.named_modules():
+        if isinstance(mod, torch.nn.Linear) and name != "lm_head":
+            w_t = mod.weight.detach().to(torch.float16).t().contiguous()  # [K, N]
+            K, N = w_t.shape
+            n_groups = K // group_size
+            g = torch.Generator().manual_seed(abs(hash(name)) % (2**31))
+            q = torch.randint(0, 16, (K, N), generator=g, dtype=torch.int32)
+            scales = (torch.rand((n_groups, N), generator=g, dtype=torch.float32) * 0.05 + 0.01).to(torch.float16)
+            if zero_point:
+                z_int = torch.randint(0, 16, (n_groups, N), generator=g, dtype=torch.int32)
+                tensors[f"{name}.qzeros"] = w4.pack_awq_int4(z_int)
+                z_fp = z_int.to(torch.float16)
+            else:
+                z_fp = torch.full((n_groups, N), 8.0, dtype=torch.float16)
+            tensors[f"{name}.qweight"] = w4.pack_awq_int4(q)
+            tensors[f"{name}.scales"] = scales
+            if mod.bias is not None:
+                tensors[f"{name}.bias"] = mod.bias.detach().to(torch.float16).contiguous()
+            # Reference dequantized weight in nn.Linear [N, K] layout
+            w_deq = ((q.to(torch.float16) - z_fp.repeat_interleave(group_size, dim=0)) * scales.repeat_interleave(group_size, dim=0)).t().contiguous()
+            ref_dequant_weights[name] = w_deq
+        elif isinstance(mod, (torch.nn.Embedding, torch.nn.LayerNorm)) or name == "lm_head":
+            for pname, p in mod.named_parameters(recurse=False):
+                tensors[f"{name}.{pname}"] = p.detach().to(torch.float16).contiguous()
+
+    cfg = {
+        "model_type": "tiny_test",
+        "quantization_config": {
+            "quant_method": "awq",
+            "bits": 4,
+            "group_size": group_size,
+            "zero_point": zero_point,
+            "version": "gemm",
+            "modules_to_not_convert": ["lm_head"],
+        },
+    }
+    (out_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    if not sharded:
+        save_file(tensors, str(out_dir / "model.safetensors"))
+    else:
+        keys = sorted(tensors.keys())
+        mid = len(keys) // 2
+        s1 = {k: tensors[k] for k in keys[:mid]}
+        s2 = {k: tensors[k] for k in keys[mid:]}
+        save_file(s1, str(out_dir / "model-00001-of-00002.safetensors"))
+        save_file(s2, str(out_dir / "model-00002-of-00002.safetensors"))
+        wmap = {k: "model-00001-of-00002.safetensors" for k in s1}
+        wmap.update({k: "model-00002-of-00002.safetensors" for k in s2})
+        (out_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"metadata": {}, "weight_map": wmap}), encoding="utf-8"
+        )
+    return ref_dequant_weights
+
+
+def _export_synthetic_gptq_dir(
+    out_dir,
+    ref_model,
+    *,
+    group_size: int = 16,
+    sym: bool = False,
+    sharded: bool = False,
+    include_g_idx: bool = True,
+):
+    from safetensors.torch import save_file
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tensors = {}
+    ref_dequant_weights = {}
+
+    for name, mod in ref_model.named_modules():
+        if isinstance(mod, torch.nn.Linear) and name != "lm_head":
+            w_t = mod.weight.detach().to(torch.float16).t().contiguous()
+            K, N = w_t.shape
+            n_groups = K // group_size
+            g = torch.Generator().manual_seed((abs(hash(name)) + 17) % (2**31))
+            q = torch.randint(0, 16, (K, N), generator=g, dtype=torch.int32)
+            scales = (torch.rand((n_groups, N), generator=g, dtype=torch.float32) * 0.05 + 0.01).to(torch.float16)
+            if sym:
+                z_int = torch.full((n_groups, N), 8, dtype=torch.int32)
+            else:
+                z_int = torch.randint(0, 16, (n_groups, N), generator=g, dtype=torch.int32)
+                # Force boundary values 0, 1, 8, 15 into the first row to test GPTQ +1 wrap
+                z_int[0, 0] = 0
+                z_int[0, 1] = 1
+                z_int[0, 2] = 8
+                z_int[0, 3] = 15
+            tensors[f"{name}.qweight"] = w4.pack_int4(q)
+            tensors[f"{name}.scales"] = scales
+            tensors[f"{name}.qzeros"] = w4.pack_gptq_qzeros(z_int)
+            if include_g_idx:
+                tensors[f"{name}.g_idx"] = (torch.arange(K, dtype=torch.int32) // group_size)
+            if mod.bias is not None:
+                tensors[f"{name}.bias"] = mod.bias.detach().to(torch.float16).contiguous()
+            z_fp = z_int.to(torch.float16)
+            w_deq = ((q.to(torch.float16) - z_fp.repeat_interleave(group_size, dim=0)) * scales.repeat_interleave(group_size, dim=0)).t().contiguous()
+            ref_dequant_weights[name] = w_deq
+        elif isinstance(mod, (torch.nn.Embedding, torch.nn.LayerNorm)) or name == "lm_head":
+            for pname, p in mod.named_parameters(recurse=False):
+                tensors[f"{name}.{pname}"] = p.detach().to(torch.float16).contiguous()
+
+    cfg = {
+        "model_type": "tiny_test",
+        "quantization_config": {
+            "quant_method": "gptq",
+            "bits": 4,
+            "group_size": group_size,
+            "desc_act": False,
+            "sym": sym,
+            "modules_to_not_convert": ["lm_head"],
+        },
+    }
+    (out_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    if not sharded:
+        save_file(tensors, str(out_dir / "model.safetensors"))
+    else:
+        keys = sorted(tensors.keys())
+        mid = len(keys) // 2
+        s1 = {k: tensors[k] for k in keys[:mid]}
+        s2 = {k: tensors[k] for k in keys[mid:]}
+        save_file(s1, str(out_dir / "model-00001-of-00002.safetensors"))
+        save_file(s2, str(out_dir / "model-00002-of-00002.safetensors"))
+        wmap = {k: "model-00001-of-00002.safetensors" for k in s1}
+        wmap.update({k: "model-00002-of-00002.safetensors" for k in s2})
+        (out_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"metadata": {}, "weight_map": wmap}), encoding="utf-8"
+        )
+    return ref_dequant_weights
+
+
+@pytest.mark.parametrize("zero_point", [True, False])
+def test_awq_pack_unpack_repack_exact(zero_point):
+    g = torch.Generator().manual_seed(1234)
+    K, N, G = 64, 48, 16
+    q = torch.randint(0, 16, (K, N), generator=g, dtype=torch.int32)
+    packed_qw = w4.pack_awq_int4(q)
+    assert packed_qw.shape == (K, N // 8)
+    assert torch.equal(w4.unpack_awq_qweight(packed_qw), q)
+
+    scales = (torch.rand((K // G, N), generator=g, dtype=torch.float32) * 0.1 + 0.01).to(torch.float16)
+    if zero_point:
+        z_int = torch.randint(0, 16, (K // G, N), generator=g, dtype=torch.int32)
+        packed_qz = w4.pack_awq_int4(z_int)
+        z_expected = z_int.to(torch.float16)
+    else:
+        packed_qz = None
+        z_expected = torch.full((K // G, N), 8.0, dtype=torch.float16)
+
+    w4_qw, w4_s, w4_z = w4.repack_awq_to_w4a16(
+        packed_qw, scales, packed_qz, group_size=G, zero_point=zero_point, dtype=torch.float16
+    )
+    assert w4_qw.shape == (K // 8, N)
+    assert torch.equal(w4_z, z_expected)
+
+    w_ref = (q.to(torch.float16) - z_expected.repeat_interleave(G, dim=0)) * scales.repeat_interleave(G, dim=0)
+    w_got = w4.dequantize_int4(w4_qw, w4_s, w4_z, group_size=G, dtype=torch.float16)
+    assert float((w_ref - w_got).abs().max().item()) == 0.0
+
+    # Verify W4A16Linear forward matches F.linear on CPU
+    lin = w4.W4A16Linear(K, N, bias=False, group_size=G, dtype=torch.float16)
+    lin.qweight.copy_(w4_qw)
+    lin.scales.copy_(w4_s)
+    lin.zeros.copy_(w4_z)
+    x = torch.randn((3, K), generator=g, dtype=torch.float16)
+    y_got = lin(x)
+    y_ref = torch.nn.functional.linear(x, w_ref.t())
+    assert float((y_got - y_ref).abs().max().item()) == 0.0
+
+
+@pytest.mark.parametrize("sym", [False, True])
+def test_gptq_pack_unpack_repack_exact(sym):
+    # Boundary check for GPTQ qzeros +1 offset wrap:
+    # nibble 0 -> 1, nibble 7 -> 8, nibble 14 -> 15, nibble 15 -> 0
+    raw_nibbles = torch.tensor([[0, 1, 6, 7, 8, 13, 14, 15]], dtype=torch.int32)
+    packed_boundary = torch.zeros((1, 1), dtype=torch.int32)
+    for i in range(8):
+        packed_boundary |= raw_nibbles[:, i : i + 1] << (4 * i)
+    unpacked_boundary = w4.unpack_gptq_qzeros(packed_boundary)
+    expected_boundary = torch.tensor([[1, 2, 7, 8, 9, 14, 15, 0]], dtype=torch.int32)
+    assert torch.equal(unpacked_boundary, expected_boundary)
+    assert torch.equal(w4.pack_gptq_qzeros(expected_boundary), packed_boundary)
+
+    g = torch.Generator().manual_seed(5678)
+    K, N, G = 64, 48, 16
+    q = torch.randint(0, 16, (K, N), generator=g, dtype=torch.int32)
+    gptq_qw = w4.pack_int4(q)
+    assert torch.equal(w4.unpack_gptq_qweight(gptq_qw), q)
+
+    scales = (torch.rand((K // G, N), generator=g, dtype=torch.float32) * 0.1 + 0.01).to(torch.float16)
+    if sym:
+        gptq_qz = None
+        z_expected = torch.full((K // G, N), 8.0, dtype=torch.float16)
+    else:
+        z_int = torch.randint(0, 16, (K // G, N), generator=g, dtype=torch.int32)
+        z_int[0, 0] = 0
+        z_int[0, 1] = 8
+        z_int[0, 2] = 15
+        gptq_qz = w4.pack_gptq_qzeros(z_int)
+        z_expected = z_int.to(torch.float16)
+
+    w4_qw, w4_s, w4_z = w4.repack_gptq_to_w4a16(
+        gptq_qw, scales, gptq_qz, group_size=G, sym=sym, dtype=torch.float16
+    )
+    assert torch.equal(w4_z, z_expected)
+    w_ref = (q.to(torch.float16) - z_expected.repeat_interleave(G, dim=0)) * scales.repeat_interleave(G, dim=0)
+    w_got = w4.dequantize_int4(w4_qw, w4_s, w4_z, group_size=G, dtype=torch.float16)
+    assert float((w_ref - w_got).abs().max().item()) == 0.0
+
+
+def _match_w4a16_bias_addition(ref_model, names):
+    """W4A16Linear adds bias after the matmul (y = x @ W.T + b); nn.Linear fuses it
+    inside the GEMM, which can round differently in fp16. Mirror the unfused order so
+    the comparison checks checkpoint dequantization exactly."""
+    import types
+
+    def _forward(self, x):
+        y = torch.nn.functional.linear(x, self.weight)
+        if self.bias is not None:
+            y = y + self.bias
+        return y
+
+    for name in names:
+        mod = ref_model.get_submodule(name)
+        mod.forward = types.MethodType(_forward, mod)
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("zero_point", [True, False])
+def test_from_awq_checkpoint_single_and_sharded(tmp_path, sharded, zero_point):
+    TinyLM = _build_tiny_lm_for_quant()
+    torch.manual_seed(7)
+    ref_model = TinyLM().to(torch.float16).eval()
+    ckpt_dir = tmp_path / f"awq_{sharded}_{zero_point}"
+    ref_deq = _export_synthetic_awq_dir(
+        ckpt_dir, ref_model, group_size=16, zero_point=zero_point, sharded=sharded
+    )
+    # Apply reference dequantized weights to ref_model
+    for name, w_deq in ref_deq.items():
+        ref_model.get_submodule(name).weight.data.copy_(w_deq)
+    _match_w4a16_bias_addition(ref_model, ref_deq)
+
+    with torch.device("meta"):
+        skel = TinyLM()
+    loaded = w4.from_checkpoint(str(ckpt_dir), model=skel, device="cpu", dtype=torch.float16)
+
+    assert w4.detect_checkpoint_format(str(ckpt_dir)) == "awq"
+    assert not any(t.is_meta for _, t, _ in w4._named_tensors_with_aliases(loaded))
+    assert isinstance(loaded.layers[0].q_proj, w4.W4A16Linear)
+    assert isinstance(loaded.lm_head, torch.nn.Linear)
+
+    ids = torch.tensor([[1, 5, 12, 3, 9]], dtype=torch.long)
+    with torch.inference_mode():
+        out_ref = ref_model(ids)
+        out_loaded = loaded(ids)
+    assert float((out_ref - out_loaded).abs().max().item()) == 0.0
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("sym", [False, True])
+def test_from_gptq_checkpoint_single_and_sharded(tmp_path, sharded, sym):
+    TinyLM = _build_tiny_lm_for_quant()
+    torch.manual_seed(11)
+    ref_model = TinyLM().to(torch.float16).eval()
+    ckpt_dir = tmp_path / f"gptq_{sharded}_{sym}"
+    ref_deq = _export_synthetic_gptq_dir(
+        ckpt_dir, ref_model, group_size=16, sym=sym, sharded=sharded
+    )
+    for name, w_deq in ref_deq.items():
+        ref_model.get_submodule(name).weight.data.copy_(w_deq)
+    _match_w4a16_bias_addition(ref_model, ref_deq)
+
+    with torch.device("meta"):
+        skel = TinyLM()
+    loaded = w4.from_checkpoint(str(ckpt_dir), model=skel, device="cpu", dtype=torch.float16)
+
+    assert w4.detect_checkpoint_format(str(ckpt_dir)) == "gptq"
+    assert not any(t.is_meta for _, t, _ in w4._named_tensors_with_aliases(loaded))
+    assert isinstance(loaded.layers[0].q_proj, w4.W4A16Linear)
+    assert isinstance(loaded.lm_head, torch.nn.Linear)
+
+    ids = torch.tensor([[2, 7, 19, 4, 0]], dtype=torch.long)
+    with torch.inference_mode():
+        out_ref = ref_model(ids)
+        out_loaded = loaded(ids)
+    assert float((out_ref - out_loaded).abs().max().item()) == 0.0
+
+
+def test_checkpoint_autodetect_and_validation_errors(tmp_path):
+    # Native w4a16 detection via w4a16_meta.json and quantization_config
+    d_meta = tmp_path / "native_meta"
+    d_meta.mkdir()
+    (d_meta / "w4a16_meta.json").write_text("{}", encoding="utf-8")
+    assert w4.detect_checkpoint_format(str(d_meta)) == "w4a16"
+
+    d_qcfg = tmp_path / "native_qcfg"
+    d_qcfg.mkdir()
+    (d_qcfg / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_method": "w4a16-triton"}}), encoding="utf-8"
+    )
+    assert w4.detect_checkpoint_format(str(d_qcfg)) == "w4a16"
+
+    d_unknown = tmp_path / "unknown"
+    d_unknown.mkdir()
+    (d_unknown / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unable to detect checkpoint format"):
+        w4.detect_checkpoint_format(str(d_unknown))
+
+    # Unsupported AWQ configs
+    for bad_qcfg, match in [
+        ({"quant_method": "awq", "bits": 8, "version": "gemm", "group_size": 128}, "bits=8"),
+        ({"quant_method": "awq", "bits": 4, "version": "marlin", "group_size": 128}, "marlin"),
+    ]:
+        d = tmp_path / f"bad_awq_{match}"
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps({"quantization_config": bad_qcfg}), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            w4.from_awq_checkpoint(str(d), model=torch.nn.Linear(16, 16), device="cpu")
+
+    # Unsupported GPTQ configs
+    for bad_qcfg, match in [
+        ({"quant_method": "gptq", "bits": 4, "desc_act": True, "group_size": 128}, "desc_act=True"),
+        ({"quant_method": "gptq", "bits": 8, "desc_act": False, "group_size": 128}, "bits=8"),
+    ]:
+        d = tmp_path / f"bad_gptq_{match}"
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps({"quantization_config": bad_qcfg}), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            w4.from_gptq_checkpoint(str(d), model=torch.nn.Linear(16, 16), device="cpu")
+
+
+def test_serve_health_and_metrics_expose_checkpoint_format():
+    import w4a16_serve as srv
+
+    class _StubDecoder:
+        kv_cache_dtype = "fp16"
+        kv_quant_mode = "asymmetric"
+        kv_group_size = None
+        max_cache_len = 256
+        prefill_chunk_size = 32
+
+    class _StubTok:
+        eos_token_id = 2
+
+    eng = srv.W4A16ServerEngine(decoder=_StubDecoder(), tokenizer=_StubTok(), model_name="demo")
+    assert eng.health_info()["checkpoint_format"] is None
+    assert eng.metrics_info()["checkpoint_format"] is None
+    eng.loaded_from_checkpoint = True
+    eng.checkpoint_format = "awq"
+    assert eng.health_info()["checkpoint_format"] == "awq"
+    assert eng.metrics_info()["checkpoint_format"] == "awq"
