@@ -46,6 +46,12 @@ RMSNORM_PRESETS: dict[str, int] = {
     "llama8b": 4096,
 }
 
+ROPE_PRESETS: dict[str, tuple[int, int, int]] = {
+    "qwen0.5b": (14, 2, 64),
+    "qwen7b": (28, 4, 128),
+    "llama8b": (32, 8, 128),
+}
+
 def parse_shapes(shapes_str: str) -> list[tuple[str, int, int]]:
     """Parse comma-separated KxN or label:KxN shape specs."""
     out: list[tuple[str, int, int]] = []
@@ -294,12 +300,72 @@ def format_rmsnorm_markdown_table(rows: Sequence[dict]) -> str:
     return chr(10).join(lines)
 
 
+def format_rope_markdown_table(rows: Sequence[dict]) -> str:
+    """Render Triton fused Q+K RoPE vs PyTorch apply_rotary_pos_emb rows as Markdown."""
+    headers = [
+        "GPU",
+        "Dtype",
+        "RoPE (Hq/Hkv/D)",
+        "S",
+        "Triton RoPE (us)",
+        "PyTorch RoPE (us)",
+        "Speedup",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for r in rows:
+        cols = [
+            str(r["gpu"]),
+            str(r["dtype"]),
+            f"{r['preset']} ({r['H_q']}/{r['H_kv']}/{r['D']})",
+            str(r["S"]),
+            f"{r['triton_us']:.1f}",
+            f"{r['pytorch_us']:.1f}",
+            f"{r['speedup_vs_pytorch']:.2f}x",
+        ]
+        lines.append("| " + " | ".join(cols) + " |")
+    return chr(10).join(lines)
+
+
+def format_add_rmsnorm_markdown_table(rows: Sequence[dict]) -> str:
+    """Render Triton fused Residual+RMSNorm vs unfused PyTorch add+RMSNorm rows as Markdown."""
+    headers = [
+        "GPU",
+        "Dtype",
+        "Hidden (H)",
+        "M",
+        "Triton Add+RMSNorm (us)",
+        "PyTorch Unfused (us)",
+        "Speedup",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for r in rows:
+        cols = [
+            str(r["gpu"]),
+            str(r["dtype"]),
+            f"{r['preset']} ({r['H']})",
+            str(r["M"]),
+            f"{r['triton_us']:.1f}",
+            f"{r['pytorch_us']:.1f}",
+            f"{r['speedup_vs_pytorch']:.2f}x",
+        ]
+        lines.append("| " + " | ".join(cols) + " |")
+    return chr(10).join(lines)
+
+
 def build_json_report(
     meta: dict,
     rows: Sequence[dict],
     swiglu_rows: Sequence[dict] | None = None,
     qkv_rows: Sequence[dict] | None = None,
     rmsnorm_rows: Sequence[dict] | None = None,
+    rope_rows: Sequence[dict] | None = None,
+    add_rmsnorm_rows: Sequence[dict] | None = None,
 ) -> dict:
     """Build structured JSON report payload."""
     payload = {
@@ -312,6 +378,10 @@ def build_json_report(
         payload["qkv_results"] = [dict(r) for r in qkv_rows]
     if rmsnorm_rows is not None:
         payload["rmsnorm_results"] = [dict(r) for r in rmsnorm_rows]
+    if rope_rows is not None:
+        payload["rope_results"] = [dict(r) for r in rope_rows]
+    if add_rmsnorm_rows is not None:
+        payload["add_rmsnorm_results"] = [dict(r) for r in add_rmsnorm_rows]
     return payload
 
 
@@ -538,6 +608,70 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                 del w_norm
                 torch.cuda.empty_cache()
 
+    rope_rows: list[dict] | None = None
+    if getattr(args, "rope", False):
+        rope_rows = []
+        rope_specs = (
+            [(args.preset, ROPE_PRESETS[args.preset])]
+            if args.preset in ROPE_PRESETS
+            else [("qwen0.5b", ROPE_PRESETS["qwen0.5b"])]
+        )
+        with torch.inference_mode():
+            for preset_lbl, (hq, hkv, d_head) in rope_specs:
+                for s_len in batches:
+                    q = torch.randn((1, hq, s_len, d_head), device="cuda", dtype=torch_dtype)
+                    k = torch.randn((1, hkv, s_len, d_head), device="cuda", dtype=torch_dtype)
+                    cos = torch.randn((1, s_len, d_head), device="cuda", dtype=torch_dtype)
+                    sin = torch.randn((1, s_len, d_head), device="cuda", dtype=torch_dtype)
+                    tri_us = _bench_cuda_fn(lambda: w4.triton_rotary_emb(q, k, cos, sin), args.warmup, args.iters)
+                    pt_us = _bench_cuda_fn(lambda: w4._rotary_emb_ref(q, k, cos, sin), args.warmup, args.iters)
+                    rope_rows.append({
+                        "gpu": gpu_name,
+                        "dtype": args.dtype,
+                        "preset": preset_lbl,
+                        "H_q": hq,
+                        "H_kv": hkv,
+                        "D": d_head,
+                        "S": s_len,
+                        "triton_us": round(tri_us, 3),
+                        "pytorch_us": round(pt_us, 3),
+                        "speedup_vs_pytorch": round(pt_us / tri_us, 3) if tri_us > 0 else 0.0,
+                    })
+                torch.cuda.empty_cache()
+
+    add_rmsnorm_rows: list[dict] | None = None
+    if getattr(args, "add_rmsnorm", False):
+        add_rmsnorm_rows = []
+        if args.preset in RMSNORM_PRESETS:
+            add_rms_specs = [(args.preset, RMSNORM_PRESETS[args.preset])]
+        else:
+            seen_h2: list[tuple[str, int]] = []
+            for lbl, kk, _ in shapes:
+                if all(hh != kk for _, hh in seen_h2):
+                    seen_h2.append((lbl, kk))
+            add_rms_specs = seen_h2
+        with torch.inference_mode():
+            for preset_lbl, h_dim in add_rms_specs:
+                w_norm = torch.ones(h_dim, device="cuda", dtype=torch_dtype)
+                eps = 1e-6
+                for m in batches:
+                    x = torch.randn((m, h_dim), device="cuda", dtype=torch_dtype)
+                    res = torch.randn((m, h_dim), device="cuda", dtype=torch_dtype)
+                    tri_us = _bench_cuda_fn(lambda: w4.triton_add_rms_norm(x, res, w_norm, eps), args.warmup, args.iters)
+                    pt_us = _bench_cuda_fn(lambda: w4._add_rms_norm_ref(x, res, w_norm, eps), args.warmup, args.iters)
+                    add_rmsnorm_rows.append({
+                        "gpu": gpu_name,
+                        "dtype": args.dtype,
+                        "preset": preset_lbl,
+                        "H": h_dim,
+                        "M": m,
+                        "triton_us": round(tri_us, 3),
+                        "pytorch_us": round(pt_us, 3),
+                        "speedup_vs_pytorch": round(pt_us / tri_us, 3) if tri_us > 0 else 0.0,
+                    })
+                del w_norm
+                torch.cuda.empty_cache()
+
     meta = {
         "gpu": gpu_name,
         "sm_count": sm_count,
@@ -553,7 +687,12 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     report = build_json_report(
-        meta, rows, swiglu_rows=swiglu_rows, qkv_rows=qkv_rows, rmsnorm_rows=rmsnorm_rows,
+        meta, rows,
+        swiglu_rows=swiglu_rows,
+        qkv_rows=qkv_rows,
+        rmsnorm_rows=rmsnorm_rows,
+        rope_rows=rope_rows,
+        add_rmsnorm_rows=add_rmsnorm_rows,
     )
     print(format_markdown_table(rows, include_compile=bool(args.compare_compile)))
     if swiglu_rows:
@@ -565,6 +704,12 @@ def run_benchmark(args: argparse.Namespace) -> dict:
     if rmsnorm_rows:
         print()
         print(format_rmsnorm_markdown_table(rmsnorm_rows))
+    if rope_rows:
+        print()
+        print(format_rope_markdown_table(rope_rows))
+    if add_rmsnorm_rows:
+        print()
+        print(format_add_rmsnorm_markdown_table(add_rmsnorm_rows))
 
     if args.json:
         out_path = os.path.abspath(args.json)
@@ -646,6 +791,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--rmsnorm",
         action="store_true",
         help="Also benchmark Triton RMSNorm vs PyTorch FP32-variance RMSNorm",
+    )
+    p.add_argument(
+        "--rope",
+        action="store_true",
+        help="Also benchmark single-launch Triton Q+K RoPE vs PyTorch apply_rotary_pos_emb",
+    )
+    p.add_argument(
+        "--add-rmsnorm",
+        action="store_true",
+        help="Also benchmark fused Triton Residual+RMSNorm vs unfused PyTorch add+RMSNorm",
     )
     p.add_argument(
         "--json",

@@ -2,6 +2,27 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v1.9.0 (2027-01-01)
+
+- **Pure-Triton CUDA-Graph-Safe Fused `RoPE` (`triton_rotary_emb`, `fuse_rope=True`)**:
+  - Single-launch Triton kernel (`_triton_rotary_emb_kernel`) applying half-rotated RoPE to both Q `[B, H_q, S, D]` and K `[B, H_kv, S, D]` simultaneously in one launch with GQA (`H_q != H_kv`), `fp16`/`bf16`/`fp32`, arbitrary even `head_dim <= 512`, 2D/3D/4D `cos`/`sin` broadcast, and clean CPU fallback.
+  - Registered as `torch.ops.w4a16_triton.rotary_emb` via `torch.library.custom_op` (passes `torch.library.opcheck` and CUDA-Graph capture+replay).
+  - Wired per-instance into `quantize_model_w4a16(..., fuse_rope=True)` with zero global mutation and zero checkpoint `state_dict` changes, preserving HF `Cache` / `past_key_values` / SDPA / FlashAttention compatibility.
+  - Verified on RTX 4060 (`fp16`): `qwen0.5b` (`14/2/64`) **9.2 µs** vs `33.8–36.9 µs` PyTorch (**3.67×–4.00×** across `S=1,4,8`); `llama8b` (`32/8/128`) **9.2–10.2 µs** vs `37.9–39.9 µs` PyTorch (**3.90×–4.22×**).
+- **Pure-Triton CUDA-Graph-Safe Fused `Residual + RMSNorm` (`triton_add_rms_norm`, `fuse_residual_rmsnorm=True`)**:
+  - Single-pass Triton kernel (`_triton_add_rms_norm_kernel`) computing `updated_residual = x + residual` and `normed = rms_norm(updated_residual, weight, eps)` (FP32 variance + IEEE `1.0 / tl.sqrt`) in one launch, eliminating 1 launch + 2 HBM round-trips per norm with **0 / 17,920** bit-exact parity on both outputs vs PyTorch (`20×896 fp16`).
+  - Registered as `torch.ops.w4a16_triton.add_rms_norm` via `torch.library.custom_op` (`opcheck` PASS + CUDA-Graph safe) and wired into `quantize_model_w4a16(..., fuse_residual_rmsnorm=True)` for `Qwen2DecoderLayer` / `LlamaDecoderLayer` / `MistralDecoderLayer`.
+  - Verified on RTX 4060 (`fp16`): `qwen0.5b` (`H=896`) **9.2–9.7 µs** vs `36.9–37.9 µs` PyTorch (**3.79×–4.11×** across `M=1,4,8`); `llama8b` (`H=4096`) **10.2 µs** vs `36.9–41.0 µs` PyTorch (**3.60×–4.00×**).
+- **One-Flag `fuse_all=True` Preset & `w4a16-bench` CLI**:
+  - `quantize_model_w4a16(..., fuse_all=True)` enables all 5 CUDA-Graph-safe fusions (`fuse_swiglu`, `fuse_qkv`, `fuse_rmsnorm`, `fuse_rope`, `fuse_residual_rmsnorm`) in one flag and reports all fused counts in `report`.
+  - Added `--rope` and `--add-rmsnorm` flags to `w4a16-bench` with Markdown tables and JSON report fields (`rope_results`, `add_rmsnorm_results`).
+- **End-to-End `Qwen/Qwen2.5-0.5B-Instruct` (`fuse_all=True`, RTX 4060, `fp16`)**:
+  - Fuses 24 MLPs + 24 QKV blocks + 49 RMSNorm layers + 24 RoPE attention blocks + 24 Residual+RMSNorm decoder layers with **64/64 exact greedy token match** in both eager and CUDA-Graph decode.
+  - Eager decode: **28.06 → 40.26 tok/s** (**1.43×** vs baseline, vs `38.88 tok/s` in v1.8.0).
+  - CUDA-Graph decode: **78.73 → 112.45 tok/s** (**1.43×** vs baseline, vs `86.28 tok/s` in v1.8.0 on the same run).
+- **Verification**:
+  - CPU unit tests **118/118**, GPU kernel parity/determinism/`opcheck`/CUDA-Graph **52/52**, `check_fused.py` **64/64 + OPCHECK**, and `test_checkpoint.py` **`ALL_OK True`**.
+
 ## v1.8.0 (2027-01-01)
 
 - **Fused `W4A16QKV` Attention Projection & `quantize_model_w4a16(..., fuse_qkv=True)`**:

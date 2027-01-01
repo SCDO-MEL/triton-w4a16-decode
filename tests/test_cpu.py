@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "1.8.0"
+    assert w4.__version__ == "1.9.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "1.8.0"
+    assert w4.__version__ == "1.9.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3483,3 +3483,165 @@ def test_bench_v180_qkv_and_rmsnorm_cli():
     assert "| Triton RMSNorm (us) |" in rms_md and "| 3.00x |" in rms_md
     rep = B.build_json_report({"gpu": "RTX 4060"}, [], qkv_rows=[{"M": 1}], rmsnorm_rows=[{"M": 1}])
     assert "qkv_results" in rep and "rmsnorm_results" in rep
+
+
+def test_triton_rotary_emb_cpu_dtypes_gqa_and_empty():
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        for b, hq, hkv, s, d in [(1, 14, 2, 1, 64), (2, 8, 2, 5, 128)]:
+            q = torch.randn(b, hq, s, d, dtype=dtype)
+            k = torch.randn(b, hkv, s, d, dtype=dtype)
+            for cos_shape in [(b, s, d), (1, s, d), (s, d)]:
+                cos = torch.randn(*cos_shape, dtype=dtype)
+                sin = torch.randn(*cos_shape, dtype=dtype)
+                q_out, k_out = w4.triton_rotary_emb(q, k, cos, sin)
+                q_ref, k_ref = w4._rotary_emb_ref(q, k, cos, sin)
+                assert q_out.shape == q.shape and k_out.shape == k.shape
+                assert q_out.dtype == dtype and k_out.dtype == dtype
+                assert torch.allclose(q_out.float(), q_ref.float(), atol=1e-4, rtol=1e-4)
+                assert torch.allclose(k_out.float(), k_ref.float(), atol=1e-4, rtol=1e-4)
+    q_empty = torch.empty(1, 4, 0, 64, dtype=torch.float16)
+    k_empty = torch.empty(1, 2, 0, 64, dtype=torch.float16)
+    c_empty = torch.empty(1, 0, 64, dtype=torch.float16)
+    qo, ko = w4.triton_rotary_emb(q_empty, k_empty, c_empty, c_empty)
+    assert qo.shape == q_empty.shape and ko.shape == k_empty.shape
+
+
+def test_triton_add_rms_norm_cpu_dtypes_and_empty():
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        x = torch.randn(2, 5, 192, dtype=dtype)
+        res = torch.randn(2, 5, 192, dtype=dtype)
+        w = torch.randn(192, dtype=dtype)
+        normed, updated = w4.triton_add_rms_norm(x, res, w, eps=1e-6)
+        n_ref, u_ref = w4._add_rms_norm_ref(x, res, w, eps=1e-6)
+        assert normed.shape == x.shape and updated.shape == x.shape
+        assert normed.dtype == dtype and updated.dtype == dtype
+        assert torch.allclose(updated.float(), u_ref.float(), atol=1e-5, rtol=1e-5)
+        assert torch.allclose(normed.float(), n_ref.float(), atol=1e-5, rtol=1e-5)
+    empty = torch.empty(0, 192, dtype=torch.float16)
+    ne, ue = w4.triton_add_rms_norm(empty, empty, torch.ones(192, dtype=torch.float16))
+    assert ne.shape == (0, 192) and ue.shape == (0, 192)
+
+
+def test_quantize_model_fuse_rope_residual_rmsnorm_and_fuse_all(tmp_path):
+    import copy
+
+    def _ref_rope(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+        return w4._rotary_emb_ref(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+
+    globals()["apply_rotary_pos_emb"] = _ref_rope
+    try:
+        class FakeQwen2RMSNorm(torch.nn.Module):
+            def __init__(self, dim, eps=1e-6):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(dim, dtype=torch.float16))
+                self.variance_epsilon = eps
+
+            def forward(self, x):
+                return w4._rms_norm_ref(x, self.weight, self.variance_epsilon)
+
+        class FakeQwen2Attention(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.head_dim = 32
+                self.q_proj = torch.nn.Linear(128, 128, bias=True, dtype=torch.float16)
+                self.k_proj = torch.nn.Linear(128, 64, bias=True, dtype=torch.float16)
+                self.v_proj = torch.nn.Linear(128, 64, bias=True, dtype=torch.float16)
+                self.o_proj = torch.nn.Linear(128, 128, bias=False, dtype=torch.float16)
+
+            def forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
+                b, s, _ = hidden_states.shape
+                q = self.q_proj(hidden_states).view(b, s, 4, self.head_dim).transpose(1, 2)
+                k = self.k_proj(hidden_states).view(b, s, 2, self.head_dim).transpose(1, 2)
+                v = self.v_proj(hidden_states).view(b, s, 2, self.head_dim).transpose(1, 2)
+                cos, sin = position_embeddings
+                q, k = apply_rotary_pos_emb(q, k, cos, sin)
+                k_rep = k.repeat_interleave(2, dim=1)
+                v_rep = v.repeat_interleave(2, dim=1)
+                out = torch.nn.functional.scaled_dot_product_attention(q, k_rep, v_rep)
+                out = out.transpose(1, 2).contiguous().view(b, s, 128)
+                return self.o_proj(out), None
+
+        class FakeQwen2MLP(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.gate_proj = torch.nn.Linear(128, 256, bias=False, dtype=torch.float16)
+                self.up_proj = torch.nn.Linear(128, 256, bias=False, dtype=torch.float16)
+                self.down_proj = torch.nn.Linear(256, 128, bias=False, dtype=torch.float16)
+                self.act_fn = torch.nn.SiLU()
+
+            def forward(self, x):
+                return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+        class FakeQwen2DecoderLayer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.input_layernorm = FakeQwen2RMSNorm(128)
+                self.self_attn = FakeQwen2Attention()
+                self.post_attention_layernorm = FakeQwen2RMSNorm(128)
+                self.mlp = FakeQwen2MLP()
+
+            def forward(self, hidden_states, attention_mask=None, position_ids=None, cache=None,
+                        use_cache=False, position_embeddings=None, **kwargs):
+                residual = hidden_states
+                hidden_states = self.input_layernorm(hidden_states)
+                hidden_states, _ = self.self_attn(
+                    hidden_states=hidden_states,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    use_cache=use_cache,
+                    position_embeddings=position_embeddings,
+                    **kwargs,
+                )
+                hidden_states = residual + hidden_states
+                residual = hidden_states
+                hidden_states = self.post_attention_layernorm(hidden_states)
+                hidden_states = self.mlp(hidden_states)
+                hidden_states = residual + hidden_states
+                return hidden_states
+
+        torch.manual_seed(1901)
+        m_base = FakeQwen2DecoderLayer()
+        m_all = copy.deepcopy(m_base)
+        w4.quantize_model_w4a16(m_base, group_size=64)
+        _, rep = w4.quantize_model_w4a16(m_all, group_size=64, fuse_all=True)
+
+        assert rep["n_fused_swiglu"] == 1
+        assert rep["n_fused_qkv"] == 1
+        assert rep["n_fused_rmsnorm"] == 2
+        assert rep["n_fused_rope"] == 1
+        assert rep["n_fused_residual_rmsnorm"] == 1
+        assert getattr(m_all.self_attn, "_w4a16_fused_rope", False) is True
+        assert getattr(m_all, "_w4a16_fused_residual_rmsnorm", False) is True
+        assert getattr(m_base.self_attn, "_w4a16_fused_rope", False) is False
+        assert w4.module_weight_bytes(m_all) == w4.module_weight_bytes(m_base)
+
+        x = torch.randn(2, 4, 128, dtype=torch.float16)
+        cos = torch.randn(1, 4, 32, dtype=torch.float16)
+        sin = torch.randn(1, 4, 32, dtype=torch.float16)
+        y_base = m_base(x, position_embeddings=(cos, sin))
+        y_all = m_all(x, position_embeddings=(cos, sin))
+        assert torch.allclose(y_all.float(), y_base.float(), atol=2e-3, rtol=2e-3)
+    finally:
+        globals().pop("apply_rotary_pos_emb", None)
+
+
+def test_bench_v190_rope_and_add_rmsnorm_cli():
+    import w4a16_bench as B
+    args = B.build_arg_parser().parse_args(["--preset", "qwen0.5b", "--rope", "--add-rmsnorm"])
+    assert args.rope is True and args.add_rmsnorm is True
+    rope_md = B.format_rope_markdown_table([{
+        "gpu": "RTX 4060", "dtype": "fp16", "preset": "qwen0.5b",
+        "H_q": 14, "H_kv": 2, "D": 64, "S": 1,
+        "triton_us": 9.0, "pytorch_us": 45.0, "speedup_vs_pytorch": 5.0,
+    }])
+    assert "| Triton RoPE (us) |" in rope_md and "| 5.00x |" in rope_md
+    add_md = B.format_add_rmsnorm_markdown_table([{
+        "gpu": "RTX 4060", "dtype": "fp16", "preset": "qwen0.5b",
+        "H": 896, "M": 1, "triton_us": 8.5, "pytorch_us": 34.0, "speedup_vs_pytorch": 4.0,
+    }])
+    assert "| Triton Add+RMSNorm (us) |" in add_md and "| 4.00x |" in add_md
+    rep = B.build_json_report(
+        {"gpu": "RTX 4060"}, [], rope_rows=[{"S": 1}], add_rmsnorm_rows=[{"M": 1}],
+    )
+    assert "rope_results" in rep and "add_rmsnorm_results" in rep

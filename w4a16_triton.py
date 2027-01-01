@@ -36,6 +36,7 @@ Model integration:
 from __future__ import annotations
 
 import re
+import inspect
 import torch
 import torch.nn.functional as F
 
@@ -49,7 +50,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -988,6 +989,105 @@ if _HAS_TRITON:
         tl.store(y_ptr + row * stride_ym + cols, y, mask=mask)
 
 
+    @triton.jit
+    def _triton_add_rms_norm_kernel(
+        x_ptr,
+        res_ptr,
+        w_ptr,
+        y_ptr,
+        res_out_ptr,
+        stride_xm,
+        stride_rm,
+        stride_ym,
+        stride_rom,
+        H: tl.constexpr,
+        eps,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK_SIZE)
+        mask = cols < H
+        x = tl.load(x_ptr + row * stride_xm + cols, mask=mask, other=0.0)
+        r = tl.load(res_ptr + row * stride_rm + cols, mask=mask, other=0.0)
+        u = (x.to(tl.float32) + r.to(tl.float32)).to(x.dtype)
+        tl.store(res_out_ptr + row * stride_rom + cols, u, mask=mask)
+        u_f32 = u.to(tl.float32)
+        mean_sq = tl.sum(u_f32 * u_f32, axis=0) / H
+        rstd = 1.0 / tl.sqrt(mean_sq + eps)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0)
+        y = (u_f32 * rstd).to(x.dtype) * w.to(x.dtype)
+        tl.store(y_ptr + row * stride_ym + cols, y, mask=mask)
+
+
+    @triton.jit
+    def _triton_rotary_emb_kernel(
+        q_ptr,
+        k_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        stride_qb,
+        stride_qh,
+        stride_qs,
+        stride_kb,
+        stride_kh,
+        stride_ks,
+        stride_cb,
+        stride_cs,
+        stride_sb,
+        stride_ss,
+        stride_qob,
+        stride_qoh,
+        stride_qos,
+        stride_kob,
+        stride_koh,
+        stride_kos,
+        S,
+        H_q: tl.constexpr,
+        COS_HAS_BATCH: tl.constexpr,
+        SIN_HAS_BATCH: tl.constexpr,
+        HALF_D: tl.constexpr,
+        BLOCK_HALF_D: tl.constexpr,
+    ):
+        pid_bs = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        b = pid_bs // S
+        s = pid_bs % S
+        offs = tl.arange(0, BLOCK_HALF_D)
+        mask = offs < HALF_D
+
+        cb = b if COS_HAS_BATCH else 0
+        sb = b if SIN_HAS_BATCH else 0
+        cos_base = cos_ptr + cb * stride_cb + s * stride_cs
+        sin_base = sin_ptr + sb * stride_sb + s * stride_ss
+
+        c1 = tl.load(cos_base + offs, mask=mask, other=0.0)
+        c2 = tl.load(cos_base + HALF_D + offs, mask=mask, other=0.0)
+        s1 = tl.load(sin_base + offs, mask=mask, other=0.0)
+        s2 = tl.load(sin_base + HALF_D + offs, mask=mask, other=0.0)
+
+        if pid_h < H_q:
+            in_base = q_ptr + b * stride_qb + pid_h * stride_qh + s * stride_qs
+            out_base = q_out_ptr + b * stride_qob + pid_h * stride_qoh + s * stride_qos
+            x1 = tl.load(in_base + offs, mask=mask, other=0.0)
+            x2 = tl.load(in_base + HALF_D + offs, mask=mask, other=0.0)
+            y1 = (x1 * c1) + ((-x2) * s1)
+            y2 = (x2 * c2) + (x1 * s2)
+            tl.store(out_base + offs, y1, mask=mask)
+            tl.store(out_base + HALF_D + offs, y2, mask=mask)
+        else:
+            hk = pid_h - H_q
+            in_base = k_ptr + b * stride_kb + hk * stride_kh + s * stride_ks
+            out_base = k_out_ptr + b * stride_kob + hk * stride_koh + s * stride_kos
+            x1 = tl.load(in_base + offs, mask=mask, other=0.0)
+            x2 = tl.load(in_base + HALF_D + offs, mask=mask, other=0.0)
+            y1 = (x1 * c1) + ((-x2) * s1)
+            y2 = (x2 * c2) + (x1 * s2)
+            tl.store(out_base + offs, y1, mask=mask)
+            tl.store(out_base + HALF_D + offs, y2, mask=mask)
+
+
 def _reduce_splitk_triton(
     partial: torch.Tensor,
     out: torch.Tensor | None = None,
@@ -1580,6 +1680,253 @@ def triton_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) ->
     if _RMS_NORM_OP is not None:
         return torch.ops.w4a16_triton.rms_norm(x, weight, float(eps))
     return _rms_norm_impl(x, weight, float(eps))
+
+
+def _add_rms_norm_ref(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference fused Residual + RMSNorm matching HF Qwen2/LlamaDecoderLayer."""
+    updated = (residual + x).to(x.dtype)
+    normed = _rms_norm_ref(updated, weight, eps)
+    return normed, updated
+
+
+def _add_rms_norm_impl(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if x.shape != residual.shape:
+        raise ValueError(f"x and residual must have the same shape, got {tuple(x.shape)} vs {tuple(residual.shape)}")
+    if weight.ndim != 1 or x.shape[-1] != weight.shape[0]:
+        raise ValueError(f"weight shape {tuple(weight.shape)} does not match last dim {x.shape[-1]}")
+    if x.numel() == 0:
+        return x.clone(), x.clone()
+    H = x.shape[-1]
+    M = x.numel() // H
+    if (
+        (not _HAS_TRITON)
+        or (not x.is_cuda)
+        or (not residual.is_cuda)
+        or (not weight.is_cuda)
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or H > 32768
+    ):
+        return _add_rms_norm_ref(x, residual, weight, eps)
+    x2 = x.reshape(M, H)
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    r2 = residual.reshape(M, H)
+    if r2.dtype != x2.dtype:
+        r2 = r2.to(x2.dtype)
+    if not r2.is_contiguous():
+        r2 = r2.contiguous()
+    w = weight if weight.is_contiguous() else weight.contiguous()
+    if w.dtype != x2.dtype:
+        w = w.to(x2.dtype)
+    y2 = torch.empty_like(x2)
+    res_out2 = torch.empty_like(x2)
+    block_size = triton.next_power_of_2(H)
+    if block_size <= 1024:
+        num_warps = 4
+    elif block_size <= 4096:
+        num_warps = 8
+    else:
+        num_warps = 16
+    _triton_add_rms_norm_kernel[(M,)](
+        x2, r2, w, y2, res_out2,
+        x2.stride(0), r2.stride(0), y2.stride(0), res_out2.stride(0),
+        H=H,
+        eps=float(eps),
+        BLOCK_SIZE=block_size,
+        num_warps=num_warps,
+    )
+    return y2.reshape(x.shape), res_out2.reshape(x.shape)
+
+
+def _register_add_rms_norm_op():
+    if getattr(torch.library, "custom_op", None) is None:  # pragma: no cover
+        return None
+
+    @torch.library.custom_op("w4a16_triton::add_rms_norm", mutates_args=())
+    def add_rms_norm(
+        x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _add_rms_norm_impl(x, residual, weight, eps)
+
+    @add_rms_norm.register_fake
+    def _(
+        x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        torch._check(x.shape == residual.shape)
+        torch._check(weight.ndim == 1)
+        torch._check(x.shape[-1] == weight.shape[0])
+        return x.new_empty(x.shape), x.new_empty(x.shape)
+
+    return add_rms_norm
+
+
+_ADD_RMS_NORM_OP = _register_add_rms_norm_op()
+
+
+def triton_add_rms_norm(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """CUDA-Graph-safe, torch.compile-opaque fused Residual + RMSNorm.
+
+    Returns (normed, updated_residual) where updated_residual = x + residual.
+    """
+    if _ADD_RMS_NORM_OP is not None:
+        return torch.ops.w4a16_triton.add_rms_norm(x, residual, weight, float(eps))
+    return _add_rms_norm_impl(x, residual, weight, float(eps))
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _rotary_emb_ref(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    unsqueeze_dim: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference half-rotated RoPE matching HF Qwen2 / Llama / Mistral."""
+    c = cos.to(dtype=q.dtype)
+    s = sin.to(dtype=q.dtype)
+    if c.ndim == 2:
+        c = c.unsqueeze(0)
+        s = s.unsqueeze(0)
+    if c.ndim == 3:
+        c = c.unsqueeze(unsqueeze_dim)
+        s = s.unsqueeze(unsqueeze_dim)
+    q_embed = (q * c) + (_rotate_half(q) * s)
+    k_embed = (k * c.to(dtype=k.dtype)) + (_rotate_half(k) * s.to(dtype=k.dtype))
+    return q_embed, k_embed
+
+
+def _normalize_cos_sin_3d(t: torch.Tensor, B: int, S: int, D: int) -> torch.Tensor | None:
+    if t.ndim == 2 and t.shape == (S, D):
+        return t.unsqueeze(0)
+    if t.ndim == 3 and t.shape[1] == S and t.shape[2] == D and t.shape[0] in (1, B):
+        return t
+    if t.ndim == 4 and t.shape[1] == 1 and t.shape[2] == S and t.shape[3] == D and t.shape[0] in (1, B):
+        return t.squeeze(1)
+    return None
+
+
+def _rotary_emb_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    unsqueeze_dim: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if q.ndim != 4 or k.ndim != 4:
+        return _rotary_emb_ref(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+    if q.numel() == 0 or k.numel() == 0:
+        return q.clone(), k.clone()
+    B, H_q, S, D = q.shape
+    Bk, H_kv, Sk, Dk = k.shape
+    if (
+        unsqueeze_dim != 1
+        or Bk != B
+        or Sk != S
+        or Dk != D
+        or D % 2 != 0
+        or D > 512
+        or (not _HAS_TRITON)
+        or (not q.is_cuda)
+        or (not k.is_cuda)
+        or (not cos.is_cuda)
+        or (not sin.is_cuda)
+        or q.dtype != k.dtype
+        or q.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        return _rotary_emb_ref(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+    c3 = _normalize_cos_sin_3d(cos, B, S, D)
+    s3 = _normalize_cos_sin_3d(sin, B, S, D)
+    if c3 is None or s3 is None:
+        return _rotary_emb_ref(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if c3.dtype != q.dtype:
+        c3 = c3.to(q.dtype)
+    if s3.dtype != q.dtype:
+        s3 = s3.to(q.dtype)
+    if c3.stride(-1) != 1:
+        c3 = c3.contiguous()
+    if s3.stride(-1) != 1:
+        s3 = s3.contiguous()
+    q_out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    k_out = torch.empty(k.shape, device=k.device, dtype=k.dtype)
+    half_d = D // 2
+    block_half_d = triton.next_power_of_2(half_d)
+    num_warps = 2 if block_half_d <= 64 else 4
+    _triton_rotary_emb_kernel[(B * S, H_q + H_kv)](
+        q, k, c3, s3, q_out, k_out,
+        q.stride(0), q.stride(1), q.stride(2),
+        k.stride(0), k.stride(1), k.stride(2),
+        c3.stride(0), c3.stride(1),
+        s3.stride(0), s3.stride(1),
+        q_out.stride(0), q_out.stride(1), q_out.stride(2),
+        k_out.stride(0), k_out.stride(1), k_out.stride(2),
+        S,
+        H_q=H_q,
+        COS_HAS_BATCH=c3.shape[0] > 1,
+        SIN_HAS_BATCH=s3.shape[0] > 1,
+        HALF_D=half_d,
+        BLOCK_HALF_D=block_half_d,
+        num_warps=num_warps,
+    )
+    return q_out, k_out
+
+
+def _register_rotary_emb_op():
+    if getattr(torch.library, "custom_op", None) is None:  # pragma: no cover
+        return None
+
+    @torch.library.custom_op("w4a16_triton::rotary_emb", mutates_args=())
+    def rotary_emb(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        unsqueeze_dim: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _rotary_emb_impl(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+
+    @rotary_emb.register_fake
+    def _(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        unsqueeze_dim: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        torch._check(q.ndim == 4 and k.ndim == 4)
+        torch._check(q.shape[0] == k.shape[0] and q.shape[2] == k.shape[2] and q.shape[3] == k.shape[3])
+        return q.new_empty(q.shape), k.new_empty(k.shape)
+
+    return rotary_emb
+
+
+_ROTARY_EMB_OP = _register_rotary_emb_op()
+
+
+def triton_rotary_emb(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    unsqueeze_dim: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """CUDA-Graph-safe, torch.compile-opaque single-launch Q+K RoPE (Triton on CUDA, PyTorch on CPU)."""
+    if _ROTARY_EMB_OP is not None and q.ndim == 4 and k.ndim == 4:
+        return torch.ops.w4a16_triton.rotary_emb(q, k, cos, sin, int(unsqueeze_dim))
+    return _rotary_emb_impl(q, k, cos, sin, unsqueeze_dim=int(unsqueeze_dim))
 
 
 class W4A16RMSNorm(nn.Module):
@@ -2181,20 +2528,169 @@ def _is_fusable_qkv_attn(mod: nn.Module, prefix: str, group_size: int, skip_modu
             return False
     return True
 
+def _fused_apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+    return triton_rotary_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+
+
+def _is_fusable_rope_attn(mod: nn.Module) -> bool:
+    """Return True if mod is an attention block whose forward calls apply_rotary_pos_emb."""
+    if getattr(mod, "_w4a16_fused_rope", False):
+        return False
+    cls_name = type(mod).__name__.lower()
+    if "attention" not in cls_name and "attn" not in cls_name:
+        return False
+    if not (hasattr(mod, "q_proj") and hasattr(mod, "k_proj") and hasattr(mod, "v_proj")):
+        return False
+    raw = inspect.unwrap(type(mod).forward)
+    fn_globals = getattr(raw, "__globals__", None)
+    return isinstance(fn_globals, dict) and "apply_rotary_pos_emb" in fn_globals
+
+
+def _attach_fused_rope(attn: nn.Module) -> None:
+    """Bind a per-instance attention forward that dispatches apply_rotary_pos_emb to triton_rotary_emb."""
+    import types
+    raw = inspect.unwrap(type(attn).forward)
+    patched_globals = dict(raw.__globals__)
+    patched_globals["apply_rotary_pos_emb"] = _fused_apply_rotary_pos_emb
+    cloned = types.FunctionType(
+        raw.__code__,
+        patched_globals,
+        raw.__name__,
+        raw.__defaults__,
+        raw.__closure__,
+    )
+    cloned.__kwdefaults__ = raw.__kwdefaults__
+    sig_params = inspect.signature(raw).parameters
+    accepts_cache = "cache" in sig_params and "past_key_values" not in sig_params
+
+    if accepts_cache:
+        def _bound_forward(*args, **kwargs):
+            if "past_key_values" in kwargs and "cache" not in kwargs:
+                kwargs["cache"] = kwargs.pop("past_key_values")
+            return cloned(attn, *args, **kwargs)
+        attn.forward = _bound_forward
+    else:
+        attn.forward = types.MethodType(cloned, attn)
+    object.__setattr__(attn, "_w4a16_fused_rope", True)
+
+
+def _is_fusable_residual_rmsnorm_layer(mod: nn.Module) -> bool:
+    """Return True if mod is a standard pre-norm HF decoder layer (Qwen2/Llama/Mistral)."""
+    if getattr(mod, "_w4a16_fused_residual_rmsnorm", False):
+        return False
+    cls_name = type(mod).__name__.lower()
+    if "decoderlayer" not in cls_name:
+        return False
+    if not all(
+        hasattr(mod, attr)
+        for attr in ("input_layernorm", "self_attn", "post_attention_layernorm", "mlp")
+    ):
+        return False
+    if "gemma" in cls_name or hasattr(mod, "post_feedforward_layernorm") or hasattr(mod, "pre_feedforward_layernorm"):
+        return False
+    post_norm = mod.post_attention_layernorm
+    return isinstance(post_norm, W4A16RMSNorm) or _is_fusable_rmsnorm(post_norm)
+
+
+def _attach_fused_residual_rmsnorm(layer: nn.Module) -> None:
+    """Fuse post-attention residual add + post_attention_layernorm into triton_add_rms_norm."""
+    raw = inspect.unwrap(type(layer).forward)
+    sig_params = inspect.signature(raw).parameters
+    returns_tuple = "output_attentions" in sig_params
+    attn_raw = inspect.unwrap(type(layer.self_attn).forward)
+    attn_uses_cache = "cache" in inspect.signature(attn_raw).parameters
+
+    def _fused_decoder_forward(
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values=None,
+        cache=None,
+        output_attentions: bool | None = False,
+        use_cache: bool | None = False,
+        cache_position: torch.LongTensor | None = None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs,
+    ):
+        residual = hidden_states
+        hidden_states = layer.input_layernorm(hidden_states)
+
+        attn_kwargs = dict(kwargs)
+        if cache_position is not None:
+            attn_kwargs["cache_position"] = cache_position
+        if position_embeddings is not None:
+            attn_kwargs["position_embeddings"] = position_embeddings
+        if output_attentions:
+            attn_kwargs["output_attentions"] = output_attentions
+        kv_cache = cache if cache is not None else past_key_values
+        if attn_uses_cache:
+            attn_kwargs["cache"] = kv_cache
+        elif kv_cache is not None:
+            attn_kwargs["past_key_values"] = kv_cache
+
+        attn_out = layer.self_attn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            use_cache=use_cache,
+            **attn_kwargs,
+        )
+        if isinstance(attn_out, tuple):
+            attn_hidden = attn_out[0]
+            self_attn_weights = attn_out[1] if len(attn_out) > 1 else None
+            present_kv = attn_out[2] if len(attn_out) > 2 else None
+        else:
+            attn_hidden = attn_out
+            self_attn_weights = None
+            present_kv = None
+
+        post_norm = layer.post_attention_layernorm
+        eps = float(getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6)))
+        hidden_states, residual = triton_add_rms_norm(attn_hidden, residual, post_norm.weight, eps)
+
+        hidden_states = layer.mlp(hidden_states)
+        hidden_states = residual + hidden_states
+
+        if returns_tuple:
+            outputs = (hidden_states,)
+            if output_attentions:
+                outputs += (self_attn_weights,)
+            if use_cache and present_kv is not None:
+                outputs += (present_kv,)
+            return outputs
+        return hidden_states
+
+    layer.forward = _fused_decoder_forward
+    object.__setattr__(layer, "_w4a16_fused_residual_rmsnorm", True)
+
+
 def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_modules=("lm_head",),
                          verbose: bool = False, fuse_swiglu: bool = False,
-                         fuse_qkv: bool = False, fuse_rmsnorm: bool = False):
+                         fuse_qkv: bool = False, fuse_rmsnorm: bool = False,
+                         fuse_rope: bool = False, fuse_residual_rmsnorm: bool = False,
+                         fuse_all: bool = False):
     """Replace nn.Linear children with W4A16Linear, one layer at a time.
 
     Optional fusions (all CUDA-Graph-safe):
     - fuse_swiglu=True: fuse gate_proj + up_proj into W4A16SwiGLU on HF MLP blocks.
     - fuse_qkv=True: fuse q_proj + k_proj + v_proj into W4A16QKV on HF attention blocks.
     - fuse_rmsnorm=True: replace Qwen2RMSNorm / LlamaRMSNorm / MistralRMSNorm with W4A16RMSNorm.
+    - fuse_rope=True: dispatch Q+K RoPE in HF attention blocks to single-launch triton_rotary_emb.
+    - fuse_residual_rmsnorm=True: fuse post-attention residual add + post_attention_layernorm
+      into single-pass triton_add_rms_norm on HF decoder layers.
+    - fuse_all=True: enable all 5 fusions above in one flag.
 
     Layers whose name contains any string in skip_modules, or whose in_features is
     not divisible by group_size, are left unchanged. Returns (model, report dict).
     """
-    replaced, skipped, fused_swiglu, fused_qkv, fused_rmsnorm = [], [], [], [], []
+    if fuse_all:
+        fuse_swiglu = True
+        fuse_qkv = True
+        fuse_rmsnorm = True
+        fuse_rope = True
+        fuse_residual_rmsnorm = True
+    replaced, skipped = [], []
+    fused_swiglu, fused_qkv, fused_rmsnorm, fused_rope, fused_residual_rmsnorm = [], [], [], [], []
     if fuse_qkv:
         attn_targets = []
         for name, mod in model.named_modules():
@@ -2261,6 +2757,28 @@ def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_mo
         del child
         if verbose:
             print("quantized", full)
+    if fuse_rope:
+        rope_targets = []
+        for name, mod in model.named_modules():
+            if _is_fusable_rope_attn(mod) and not any(s in name for s in skip_modules):
+                rope_targets.append((name, mod))
+        for full, attn in rope_targets:
+            _attach_fused_rope(attn)
+            fused_rope.append(full)
+            if verbose:
+                print("fused_rope", full)
+
+    if fuse_residual_rmsnorm:
+        res_targets = []
+        for name, mod in model.named_modules():
+            if _is_fusable_residual_rmsnorm_layer(mod) and not any(s in name for s in skip_modules):
+                res_targets.append((name, mod))
+        for full, layer in res_targets:
+            _attach_fused_residual_rmsnorm(layer)
+            fused_residual_rmsnorm.append(full)
+            if verbose:
+                print("fused_residual_rmsnorm", full)
+
     report = dict(
         replaced=replaced,
         skipped=skipped,
@@ -2276,6 +2794,12 @@ def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_mo
     if fuse_rmsnorm:
         report["fused_rmsnorm"] = fused_rmsnorm
         report["n_fused_rmsnorm"] = len(fused_rmsnorm)
+    if fuse_rope:
+        report["fused_rope"] = fused_rope
+        report["n_fused_rope"] = len(fused_rope)
+    if fuse_residual_rmsnorm:
+        report["fused_residual_rmsnorm"] = fused_residual_rmsnorm
+        report["n_fused_residual_rmsnorm"] = len(fused_residual_rmsnorm)
     return model, report
 
 
@@ -5029,6 +5553,8 @@ __all__ = [
     "w4a16_linear_triton",
     "w4a16_linear_op",
     "triton_rms_norm",
+    "triton_add_rms_norm",
+    "triton_rotary_emb",
     "W4A16RMSNorm",
     "W4A16Linear",
     "W4A16SwiGLU",

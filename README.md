@@ -4,6 +4,19 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v1.9.0 (Fused Triton `RoPE` + `Residual+RMSNorm` + `fuse_all=True`)
+
+- **Pure-Triton Fused `RoPE` (`triton_rotary_emb`, `fuse_rope=True`)**: Single-launch CUDA-Graph-safe Triton kernel applying half-rotated RoPE to both Q and K simultaneously (GQA, `fp16`/`bf16`, `torch.library.custom_op` + `opcheck` PASS). On RTX 4060 (`fp16`): **3.67×–4.00×** faster than PyTorch on `qwen0.5b` (`14/2/64`, `9.2 µs`) and **3.90×–4.22×** on `llama8b` (`32/8/128`, `9.2–10.2 µs`).
+- **Pure-Triton Fused `Residual + RMSNorm` (`triton_add_rms_norm`, `fuse_residual_rmsnorm=True`)**: Single-pass CUDA-Graph-safe Triton kernel computing `updated_residual = x + residual` and `rms_norm(updated_residual, weight, eps)` in one launch (`0 / 17,920` bit-exact parity on both outputs, `opcheck` PASS). On RTX 4060 (`fp16`): **3.79×–4.11×** faster than unfused PyTorch on `H=896` (`9.2–9.7 µs`) and **3.60×–4.00×** on `H=4096` (`10.2 µs`).
+- **One-flag `fuse_all=True` & `w4a16-bench` CLI**: Enables all 5 fusions (`SwiGLU + QKV + RMSNorm + RoPE + Residual+RMSNorm`) in one flag and adds `--rope` / `--add-rmsnorm` to `w4a16-bench`.
+- **End-to-end `Qwen2.5-0.5B-Instruct` on RTX 4060** (`fuse_all=True`): **64/64 exact greedy match**, eager **28.06 → 40.26 tok/s (1.43×)**, CUDA-Graph **78.73 → 112.45 tok/s (1.43×)**.
+
+```python
+from w4a16_triton import quantize_model_w4a16
+
+model, report = quantize_model_w4a16(model, group_size=128, fuse_all=True)
+```
+
 ## What's new in v1.8.0 (Fused `W4A16QKV` + Pure-Triton `RMSNorm`)
 
 - **Fused `W4A16QKV` (`fuse_qkv=True`)**: Packs `q_proj`, `k_proj`, and `v_proj` into one contiguous W4A16 projection (GQA + optional per-projection biases + zero-copy `torch.split` + checkpoint save/reload). On RTX 4060 (`fp16`): **1.70×–2.04×** vs 3× separate `W4A16Linear` on `qwen0.5b` (`896→896+128+128`) and **1.87×–2.42×** on `llama8b` (`4096→4096+1024+1024`, **2.54×–2.98×** vs dense eager).
