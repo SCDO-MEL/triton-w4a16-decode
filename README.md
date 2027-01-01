@@ -18,6 +18,26 @@ w4a16-bench --preset llama8b --dtype bf16 --batch 1,4,8 --split-k auto --compare
 w4a16-bench --preset llama8b --dtype bf16 --batch 1,4,8 --split-k 4
 ```
 
+### v1.6.0 Split-K Re-Benchmark on H100 SXM5 & A100 SXM4 (`bf16`, `M=1`)
+
+Latency in µs (lower is better), measured with `w4a16-triton==1.6.0`; dimensions are `K×N`. Before: `split_k=1`; after: `auto` and `split_k=8`. Raw data: [`v1.6.0-h100-sxm5.json`](benchmarks/results/v1.6.0-h100-sxm5.json) and [`v1.6.0-a100-sxm4.json`](benchmarks/results/v1.6.0-a100-sxm4.json).
+
+| GPU | Shape (`K×N`) | `eager` | `split_k=1` (before) | `auto` (resolved `sk`) | `split_k=8` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **H100 SXM5** | `llama70b` (`8192×28672`) | 172.1 | 160.2 (1.07× eager) | 159.6 (1.07× eager) · sk=1 | 139.2 (1.22× eager) · **1.15×** vs `split_k=1` |
+| **H100 SXM5** | `llama70b` (`28672×8192`) | 175.3 | 356.4 (0.49× eager) | 157.1 (1.12× eager) · sk=4 | 145.6 (1.20× eager) · **2.45×** vs `split_k=1` |
+| **H100 SXM5** | `llama8b` `down_proj` (`14336×4096`) | 54.6 | 197.9 (0.28× eager) | 106.5 (0.52× eager) · sk=8 | 98.4 (0.55× eager) · **2.01×** vs `split_k=1` |
+| **H100 SXM5** | `qwen7b` `down_proj` (`18944×3584`) | 60.2 | 216.2 (0.28× eager) | 112.9 (0.54× eager) · sk=4 | 92.8 (0.65× eager) · **2.33×** vs `split_k=1` |
+| **A100 SXM4** | `llama70b` (`8192×28672`) | 306.7 | 302.1 (1.02× eager) | 304.1 (1.01× eager) · sk=1 | 257.0 (1.19× eager) · **1.18×** vs `split_k=1` |
+| **A100 SXM4** | `llama70b` (`28672×8192`) | 325.6 | 550.9 (0.59× eager) | 426.0 (0.76× eager) · sk=2 | 255.0 (1.28× eager) · **2.16×** vs `split_k=1` |
+| **A100 SXM4** | `llama8b` `down_proj` (`14336×4096`) | 105.0 | 340.0 (0.31× eager) | 186.4 (0.56× eager) · sk=4 | 172.0 (0.61× eager) · **1.98×** vs `split_k=1` |
+| **A100 SXM4** | `qwen7b` `down_proj` (`18944×3584`) | 124.9 | 360.4 (0.35× eager) | 251.4 (0.50× eager) · sk=2 | 171.0 (0.74× eager) · **2.11×** vs `split_k=1` |
+
+Each mode ran separately and remeasured eager; the `eager` column shows the baseline from the `split_k=1` run, while each cell's speedup over eager uses the eager latency measured in that same mode's run.
+
+- **Gains and correctness**: `split_k=8` delivers **1.98×–2.45×** over `split_k=1` on the tall-K projections shown above (`K > N`), reaching **1.20×–1.22× eager** on H100 and **1.19×–1.28× eager** on A100 for both 70B shapes. The wider 70B `8192×28672` shape gains less (1.15×–1.18×). All parity checks produced finite and deterministic outputs: **48/48** on each GPU.
+- **Next targets for v1.6.1/v1.7.0**: (1) Refine the `auto` heuristic to avoid splitting small `q_proj`/`k_proj` matrices, where `auto` increased latency by 6.7%–37.9% over `split_k=1` across the 7B/8B `bf16`, `M=1` cases, and to pick `split_k=8` on 70B shapes. (2) Reduce two-stage launch overhead on 7B/8B shapes: even with `split_k=8`, the 7B/8B `down_proj` cases above reach only 0.55×–0.74× of eager speed.
+
 ### Cross-Architecture Multi-GPU Benchmark Matrix (v1.5.0 Verified)
 
 All 4 data-center / workstation cloud runs were verified with `w4a16-triton==1.5.0` (12/12 accuracy checks finite, zero NaNs: `fp16 max_abs_diff <= 0.0078125`, `bf16 max_abs_diff <= 0.0625`). Full JSON bundles are committed under [`benchmarks/results/`](benchmarks/results/). Key `bf16`, `M=1` decode numbers:
