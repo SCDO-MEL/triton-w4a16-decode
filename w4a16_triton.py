@@ -50,7 +50,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "1.9.0"
+__version__ = "2.0.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -1087,6 +1087,211 @@ if _HAS_TRITON:
             tl.store(out_base + offs, y1, mask=mask)
             tl.store(out_base + HALF_D + offs, y2, mask=mask)
 
+    @triton.jit
+    def _triton_flash_decode_attn_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        lens_ptr,
+        out_ptr,
+        stride_qb,
+        stride_qh,
+        stride_qd,
+        stride_kb,
+        stride_kh,
+        stride_kn,
+        stride_kd,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_vd,
+        stride_ob,
+        stride_oh,
+        stride_od,
+        sm_scale,
+        H_q: tl.constexpr,
+        GQA_GROUP: tl.constexpr,
+        MAX_LEN: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        b = pid // H_q
+        hq = pid % H_q
+        hkv = hq // GQA_GROUP
+
+        kv_len = tl.load(lens_ptr + b).to(tl.int32)
+        kv_len = tl.minimum(tl.maximum(kv_len, 0), MAX_LEN)
+
+        offs_d = tl.arange(0, HEAD_DIM)
+        q = tl.load(q_ptr + b * stride_qb + hq * stride_qh + offs_d * stride_qd).to(tl.float32)
+        q = q * sm_scale
+
+        m_i = -float("inf")
+        l_i = 0.0
+        acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
+
+        k_base = k_ptr + b * stride_kb + hkv * stride_kh
+        v_base = v_ptr + b * stride_vb + hkv * stride_vh
+
+        num_tiles = tl.cdiv(kv_len, BLOCK_N)
+        for tile_idx in range(0, num_tiles):
+            start_n = tile_idx * BLOCK_N
+            offs_n = start_n + tl.arange(0, BLOCK_N)
+            n_mask = offs_n < kv_len
+
+            k_ptrs = k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd
+            k = tl.load(k_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            qk = tl.sum(k * q[None, :], axis=1)
+            qk = tl.where(n_mask, qk, -float("inf"))
+
+            m_ij = tl.max(qk, axis=0)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.where(l_i > 0.0, tl.exp(m_i - m_new), 0.0)
+            p = tl.where(n_mask, tl.exp(qk - m_new), 0.0)
+            l_new = l_i * alpha + tl.sum(p, axis=0)
+
+            v_ptrs = v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd
+            v = tl.load(v_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+            m_i = m_new
+            l_i = l_new
+
+        out = tl.where(l_i > 0.0, acc / l_i, 0.0)
+        tl.store(
+            out_ptr + b * stride_ob + hq * stride_oh + offs_d * stride_od,
+            out.to(out_ptr.dtype.element_ty),
+        )
+
+    @triton.jit
+    def _triton_flash_decode_splitk_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        lens_ptr,
+        mid_m_ptr,
+        mid_l_ptr,
+        mid_o_ptr,
+        stride_qb,
+        stride_qh,
+        stride_qd,
+        stride_kb,
+        stride_kh,
+        stride_kn,
+        stride_kd,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_vd,
+        stride_mp,
+        stride_ms,
+        stride_op,
+        stride_os,
+        stride_od,
+        sm_scale,
+        H_q: tl.constexpr,
+        GQA_GROUP: tl.constexpr,
+        MAX_LEN: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        split_id = tl.program_id(1)
+        b = pid // H_q
+        hq = pid % H_q
+        hkv = hq // GQA_GROUP
+
+        kv_len = tl.load(lens_ptr + b).to(tl.int32)
+        kv_len = tl.minimum(tl.maximum(kv_len, 0), MAX_LEN)
+
+        total_tiles = tl.cdiv(kv_len, BLOCK_N)
+        tiles_per_split = tl.cdiv(total_tiles, NUM_SPLITS)
+        start_tile = split_id * tiles_per_split
+        end_tile = tl.minimum(start_tile + tiles_per_split, total_tiles)
+
+        offs_d = tl.arange(0, HEAD_DIM)
+        m_i = -float("inf")
+        l_i = 0.0
+        acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
+
+        if start_tile < end_tile:
+            q = tl.load(q_ptr + b * stride_qb + hq * stride_qh + offs_d * stride_qd).to(tl.float32)
+            q = q * sm_scale
+            k_base = k_ptr + b * stride_kb + hkv * stride_kh
+            v_base = v_ptr + b * stride_vb + hkv * stride_vh
+
+            for tile_idx in range(start_tile, end_tile):
+                start_n = tile_idx * BLOCK_N
+                offs_n = start_n + tl.arange(0, BLOCK_N)
+                n_mask = offs_n < kv_len
+
+                k_ptrs = k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd
+                k = tl.load(k_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+                qk = tl.sum(k * q[None, :], axis=1)
+                qk = tl.where(n_mask, qk, -float("inf"))
+
+                m_ij = tl.max(qk, axis=0)
+                m_new = tl.maximum(m_i, m_ij)
+                alpha = tl.where(l_i > 0.0, tl.exp(m_i - m_new), 0.0)
+                p = tl.where(n_mask, tl.exp(qk - m_new), 0.0)
+                l_new = l_i * alpha + tl.sum(p, axis=0)
+
+                v_ptrs = v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd
+                v = tl.load(v_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+                acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+                m_i = m_new
+                l_i = l_new
+
+        tl.store(mid_m_ptr + pid * stride_mp + split_id * stride_ms, m_i)
+        tl.store(mid_l_ptr + pid * stride_mp + split_id * stride_ms, l_i)
+        tl.store(mid_o_ptr + pid * stride_op + split_id * stride_os + offs_d * stride_od, acc)
+
+    @triton.jit
+    def _triton_flash_decode_reduce_kernel(
+        mid_m_ptr,
+        mid_l_ptr,
+        mid_o_ptr,
+        out_ptr,
+        stride_mp,
+        stride_ms,
+        stride_op,
+        stride_os,
+        stride_od,
+        stride_ob,
+        stride_oh,
+        stride_od_out,
+        H_q: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        b = pid // H_q
+        hq = pid % H_q
+        offs_d = tl.arange(0, HEAD_DIM)
+
+        m_i = -float("inf")
+        l_i = 0.0
+        acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
+
+        for s in range(0, NUM_SPLITS):
+            l_s = tl.load(mid_l_ptr + pid * stride_mp + s * stride_ms)
+            if l_s > 0.0:
+                m_s = tl.load(mid_m_ptr + pid * stride_mp + s * stride_ms)
+                o_s = tl.load(mid_o_ptr + pid * stride_op + s * stride_os + offs_d * stride_od)
+                m_new = tl.maximum(m_i, m_s)
+                alpha = tl.where(l_i > 0.0, tl.exp(m_i - m_new), 0.0)
+                beta = tl.exp(m_s - m_new)
+                acc = acc * alpha + o_s * beta
+                l_i = l_i * alpha + l_s * beta
+                m_i = m_new
+
+        out = tl.where(l_i > 0.0, acc / l_i, 0.0)
+        tl.store(
+            out_ptr + b * stride_ob + hq * stride_oh + offs_d * stride_od_out,
+            out.to(out_ptr.dtype.element_ty),
+        )
+
 
 def _reduce_splitk_triton(
     partial: torch.Tensor,
@@ -1929,6 +2134,295 @@ def triton_rotary_emb(
     return _rotary_emb_impl(q, k, cos, sin, unsqueeze_dim=int(unsqueeze_dim))
 
 
+def _flash_decode_attn_ref(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_lens: torch.Tensor,
+    sm_scale: float | None = None,
+) -> torch.Tensor:
+    """Exact FP32 reference for single-token GQA decode attention over static KV caches."""
+    squeeze_q = q.ndim == 3
+    q4 = q.unsqueeze(2) if squeeze_q else q
+    B, H_q, S, D = q4.shape
+    if S != 1:
+        raise ValueError(f"triton_flash_decode_attn expects single-token q (S=1), got shape {tuple(q.shape)}")
+    if k_cache.ndim != 4 or v_cache.ndim != 4:
+        raise ValueError(f"k_cache and v_cache must be 4D [B, H_kv, max_len, D], got {tuple(k_cache.shape)} and {tuple(v_cache.shape)}")
+    H_kv = k_cache.shape[1]
+    max_len = k_cache.shape[2]
+    if H_q % H_kv != 0:
+        raise ValueError(f"H_q ({H_q}) must be divisible by H_kv ({H_kv})")
+    if sm_scale is None or sm_scale == 0.0:
+        scale = 1.0 / math.sqrt(D)
+    else:
+        scale = float(sm_scale)
+
+    gqa_group = H_q // H_kv
+    k_exp = k_cache.repeat_interleave(gqa_group, dim=1) if gqa_group > 1 else k_cache
+    v_exp = v_cache.repeat_interleave(gqa_group, dim=1) if gqa_group > 1 else v_cache
+
+    scores = torch.matmul(q4.float(), k_exp.float().transpose(-2, -1)) * scale
+    pos = torch.arange(max_len, device=q4.device, dtype=torch.long).view(1, 1, 1, max_len)
+    lens = cache_lens.to(device=q4.device, dtype=torch.long).clamp(0, max_len).view(B, 1, 1, 1)
+    valid = pos < lens
+    scores = scores.masked_fill(~valid, float("-inf"))
+    attn = torch.softmax(scores, dim=-1)
+    attn = torch.where(valid, attn, torch.zeros_like(attn))
+    out4 = torch.matmul(attn, v_exp.float()).to(q4.dtype)
+    return out4.squeeze(2) if squeeze_q else out4
+
+
+def _choose_flash_decode_splits(B: int, H_q: int, max_len: int, block_n: int, device) -> int:
+    """Choose a static CUDA-Graph-safe Split-KV factor from (B, H_q, max_len, SM count)."""
+    if max_len < 512:
+        return 1
+    sm_count = get_device_sm_count(device)
+    grid_bh = B * H_q
+    if grid_bh >= sm_count * 2:
+        return 1
+    target = max(sm_count * 4, 64)
+    raw = max(1, target // max(1, grid_bh))
+    max_useful = max(1, max_len // (block_n * 2))
+    splits = 1
+    while splits * 2 <= raw and splits * 2 <= 16 and splits * 2 <= max_useful:
+        splits *= 2
+    return splits
+
+
+def _flash_decode_attn_impl(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_lens: torch.Tensor,
+    sm_scale: float = 0.0,
+) -> torch.Tensor:
+    squeeze_q = q.ndim == 3
+    if q.ndim not in (3, 4):
+        raise ValueError(f"q must be 3D [B, H_q, D] or 4D [B, H_q, 1, D], got shape {tuple(q.shape)}")
+    q4 = q.unsqueeze(2) if squeeze_q else q
+    B, H_q, S, D = q4.shape
+    if S != 1:
+        raise ValueError(f"triton_flash_decode_attn expects S=1, got shape {tuple(q.shape)}")
+    if k_cache.ndim != 4 or v_cache.ndim != 4:
+        raise ValueError("k_cache and v_cache must be 4D [B, H_kv, max_len, D]")
+    Bk, H_kv, max_len, Dk = k_cache.shape
+    if Bk != B or Dk != D or v_cache.shape != k_cache.shape:
+        raise ValueError(
+            f"shape mismatch: q={tuple(q4.shape)}, k_cache={tuple(k_cache.shape)}, v_cache={tuple(v_cache.shape)}"
+        )
+    if H_q % H_kv != 0:
+        raise ValueError(f"H_q ({H_q}) must be divisible by H_kv ({H_kv})")
+    if cache_lens.ndim != 1 or cache_lens.shape[0] != B:
+        raise ValueError(f"cache_lens must be 1D [B={B}], got {tuple(cache_lens.shape)}")
+
+    scale = (1.0 / math.sqrt(D)) if (sm_scale is None or sm_scale == 0.0) else float(sm_scale)
+    if (
+        not _HAS_TRITON
+        or not q4.is_cuda
+        or not k_cache.is_cuda
+        or not v_cache.is_cuda
+        or q4.dtype not in (torch.float16, torch.bfloat16)
+        or k_cache.dtype != q4.dtype
+        or v_cache.dtype != q4.dtype
+        or D not in (32, 64, 128, 256)
+        or max_len <= 0
+    ):
+        return _flash_decode_attn_ref(q, k_cache, v_cache, cache_lens, sm_scale=scale)
+
+    q3 = q4.squeeze(2)
+    if q3.stride(-1) != 1:
+        q3 = q3.contiguous()
+    if k_cache.stride(-1) != 1:
+        k_cache = k_cache.contiguous()
+    if v_cache.stride(-1) != 1:
+        v_cache = v_cache.contiguous()
+    if cache_lens.device != q3.device or cache_lens.dtype not in (torch.int32, torch.int64):
+        cache_lens = cache_lens.to(device=q3.device, dtype=torch.int32)
+    if not cache_lens.is_contiguous():
+        cache_lens = cache_lens.contiguous()
+
+    out3 = torch.empty((B, H_q, D), device=q3.device, dtype=q3.dtype)
+    gqa_group = H_q // H_kv
+    block_n = 64 if D <= 128 else 32
+    num_warps = 4 if D <= 128 else 8
+    num_splits = _choose_flash_decode_splits(B, H_q, max_len, block_n, q3.device)
+
+    if num_splits <= 1:
+        _triton_flash_decode_attn_kernel[(B * H_q,)](
+            q3, k_cache, v_cache, cache_lens, out3,
+            q3.stride(0), q3.stride(1), q3.stride(2),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), k_cache.stride(3),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), v_cache.stride(3),
+            out3.stride(0), out3.stride(1), out3.stride(2),
+            scale,
+            H_q=H_q,
+            GQA_GROUP=gqa_group,
+            MAX_LEN=max_len,
+            HEAD_DIM=D,
+            BLOCK_N=block_n,
+            num_warps=num_warps,
+        )
+    else:
+        mid_m = torch.empty((B * H_q, num_splits), device=q3.device, dtype=torch.float32)
+        mid_l = torch.empty((B * H_q, num_splits), device=q3.device, dtype=torch.float32)
+        mid_o = torch.empty((B * H_q, num_splits, D), device=q3.device, dtype=torch.float32)
+        _triton_flash_decode_splitk_kernel[(B * H_q, num_splits)](
+            q3, k_cache, v_cache, cache_lens, mid_m, mid_l, mid_o,
+            q3.stride(0), q3.stride(1), q3.stride(2),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), k_cache.stride(3),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), v_cache.stride(3),
+            mid_m.stride(0), mid_m.stride(1),
+            mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+            scale,
+            H_q=H_q,
+            GQA_GROUP=gqa_group,
+            MAX_LEN=max_len,
+            HEAD_DIM=D,
+            BLOCK_N=block_n,
+            NUM_SPLITS=num_splits,
+            num_warps=num_warps,
+        )
+        _triton_flash_decode_reduce_kernel[(B * H_q,)](
+            mid_m, mid_l, mid_o, out3,
+            mid_m.stride(0), mid_m.stride(1),
+            mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+            out3.stride(0), out3.stride(1), out3.stride(2),
+            H_q=H_q,
+            HEAD_DIM=D,
+            NUM_SPLITS=num_splits,
+            num_warps=2 if D <= 64 else 4,
+        )
+
+    return out3 if squeeze_q else out3.unsqueeze(2)
+
+
+def _register_flash_decode_attn_op():
+    if getattr(torch.library, "custom_op", None) is None:  # pragma: no cover
+        return None
+
+    @torch.library.custom_op("w4a16_triton::flash_decode_attn", mutates_args=())
+    def flash_decode_attn(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        cache_lens: torch.Tensor,
+        sm_scale: float = 0.0,
+    ) -> torch.Tensor:
+        return _flash_decode_attn_impl(q, k_cache, v_cache, cache_lens, sm_scale=sm_scale)
+
+    @flash_decode_attn.register_fake
+    def _(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        cache_lens: torch.Tensor,
+        sm_scale: float = 0.0,
+    ) -> torch.Tensor:
+        torch._check(q.ndim in (3, 4))
+        torch._check(k_cache.ndim == 4 and v_cache.ndim == 4)
+        torch._check(cache_lens.ndim == 1 and cache_lens.shape[0] == q.shape[0])
+        return q.new_empty(q.shape)
+
+    return flash_decode_attn
+
+
+_FLASH_DECODE_ATTN_OP = _register_flash_decode_attn_op()
+
+
+def triton_flash_decode_attn(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_lens: torch.Tensor,
+    sm_scale: float | None = None,
+) -> torch.Tensor:
+    """CUDA-Graph-safe, zero-copy GQA Flash-Decode attention over static KV caches.
+
+    Computes exact online-softmax single-token decode attention without materializing
+    repeat_kv copies in HBM. Supports q of shape [B, H_q, 1, D] or [B, H_q, D],
+    k_cache/v_cache of shape [B, H_kv, max_len, D], and per-batch active lengths
+    cache_lens of shape [B].
+    """
+    scale = (1.0 / math.sqrt(q.shape[-1])) if sm_scale is None else float(sm_scale)
+    if _FLASH_DECODE_ATTN_OP is not None and q.ndim in (3, 4) and k_cache.ndim == 4 and v_cache.ndim == 4:
+        return torch.ops.w4a16_triton.flash_decode_attn(q, k_cache, v_cache, cache_lens, scale)
+    return _flash_decode_attn_impl(q, k_cache, v_cache, cache_lens, sm_scale=scale)
+
+
+_HF_FLASH_DECODE_REGISTERED = False
+
+
+def _w4a16_flash_decode_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    dropout: float = 0.0,
+    scaling: float | None = None,
+    sliding_window: int | None = None,
+    **kwargs,
+):
+    """Transformers attention interface dispatching S=1 static-KV decode to triton_flash_decode_attn."""
+    if (
+        query.ndim == 4
+        and query.shape[2] == 1
+        and query.shape[0] == 1
+        and query.is_cuda
+        and key.is_cuda
+        and value.is_cuda
+        and key.ndim == 4
+        and value.ndim == 4
+        and query.shape[1] % key.shape[1] == 0
+        and query.shape[-1] in (32, 64, 128, 256)
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and key.dtype == query.dtype
+        and value.dtype == query.dtype
+        and sliding_window is None
+        and (dropout == 0.0 or not module.training)
+        and (attention_mask is None or attention_mask.dtype == torch.bool)
+    ):
+        cfg = getattr(module, "config", None)
+        fd_state = getattr(cfg, "_w4a16_flash_decode_state", None) if cfg is not None else None
+        cache_lens = None
+        if fd_state is not None and fd_state[1] and fd_state[0] is not None:
+            cache_lens = fd_state[0]
+        else:
+            cpos = kwargs.get("cache_position", None)
+            if isinstance(cpos, torch.Tensor) and cpos.numel() == 1:
+                cache_lens = (cpos.reshape(1) + 1).to(torch.int32)
+        if cache_lens is not None:
+            out = triton_flash_decode_attn(query, key, value, cache_lens, sm_scale=scaling)
+            return out.transpose(1, 2), None
+
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    return sdpa_attention_forward(
+        module,
+        query,
+        key,
+        value,
+        attention_mask,
+        dropout=dropout,
+        scaling=scaling,
+        sliding_window=sliding_window,
+        **kwargs,
+    )
+
+
+def _register_hf_flash_decode_attention() -> bool:
+    global _HF_FLASH_DECODE_REGISTERED
+    if _HF_FLASH_DECODE_REGISTERED:
+        return True
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        ALL_ATTENTION_FUNCTIONS["w4a16_flash_decode"] = _w4a16_flash_decode_attention_forward
+        _HF_FLASH_DECODE_REGISTERED = True
+        return True
+    except Exception:
+        return False
+
+
 class W4A16RMSNorm(nn.Module):
     """Drop-in CUDA-Graph-safe Triton RMSNorm replacing Qwen2RMSNorm / LlamaRMSNorm."""
 
@@ -2668,7 +3162,7 @@ def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_mo
                          verbose: bool = False, fuse_swiglu: bool = False,
                          fuse_qkv: bool = False, fuse_rmsnorm: bool = False,
                          fuse_rope: bool = False, fuse_residual_rmsnorm: bool = False,
-                         fuse_all: bool = False):
+                         fuse_flash_decode: bool = False, fuse_all: bool = False):
     """Replace nn.Linear children with W4A16Linear, one layer at a time.
 
     Optional fusions (all CUDA-Graph-safe):
@@ -2689,6 +3183,7 @@ def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_mo
         fuse_rmsnorm = True
         fuse_rope = True
         fuse_residual_rmsnorm = True
+        fuse_flash_decode = True
     replaced, skipped = [], []
     fused_swiglu, fused_qkv, fused_rmsnorm, fused_rope, fused_residual_rmsnorm = [], [], [], [], []
     if fuse_qkv:
@@ -2800,6 +3295,13 @@ def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_mo
     if fuse_residual_rmsnorm:
         report["fused_residual_rmsnorm"] = fused_residual_rmsnorm
         report["n_fused_residual_rmsnorm"] = len(fused_residual_rmsnorm)
+    if fuse_flash_decode:
+        cfg = getattr(model, "config", None)
+        fd_ok = False
+        if cfg is not None and hasattr(cfg, "_attn_implementation") and _register_hf_flash_decode_attention():
+            cfg._attn_implementation = "w4a16_flash_decode"
+            fd_ok = True
+        report["fused_flash_decode"] = fd_ok
     return model, report
 
 
@@ -2981,6 +3483,7 @@ def quantize_model_w4a16_awq(model: nn.Module, calib_input_ids: torch.Tensor, gr
 # Checkpoint save / load
 # ---------------------------------------------------------------------------
 import json
+import math
 import os
 import time
 
@@ -4801,6 +5304,7 @@ class CUDAGraphDecoder:
         kv_quant_mode: str = "asymmetric",
         kv_group_size: int | None = None,
         prefill_chunk_size: int | Sequence[int] | None = 32,
+        use_flash_decode: bool = True,
     ):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDAGraphDecoder requires a CUDA device")
@@ -4822,6 +5326,11 @@ class CUDAGraphDecoder:
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_quant_mode = kv_quant_mode
         self.kv_group_size = int(kv_group_size) if kv_group_size is not None else None
+        self.use_flash_decode = bool(use_flash_decode)
+        self._prev_attn_impl: str | None = None
+        self._flash_decode_enabled: bool = False
+        self._static_cache_lens: torch.Tensor | None = None
+        self._flash_decode_state: list | None = None
         if device is None:
             try:
                 device = next(model.parameters()).device
@@ -4868,6 +5377,17 @@ class CUDAGraphDecoder:
             )
             self._static_input_ids = torch.zeros((self.batch_size, 1), dtype=torch.long, device=self.device)
             self._static_cache_position = torch.zeros((1,), dtype=torch.long, device=self.device)
+            cfg = getattr(model, "config", None)
+            if cfg is not None and hasattr(cfg, "_attn_implementation"):
+                self._prev_attn_impl = cfg._attn_implementation
+                if self.use_flash_decode and self.batch_size == 1 and _register_hf_flash_decode_attention():
+                    cfg._attn_implementation = "w4a16_flash_decode"
+                    self._static_cache_lens = torch.ones((1,), dtype=torch.int32, device=self.device)
+                    self._flash_decode_state = [self._static_cache_lens, False]
+                    cfg._w4a16_flash_decode_state = self._flash_decode_state
+                    self._flash_decode_enabled = True
+                elif not self.use_flash_decode and cfg._attn_implementation == "w4a16_flash_decode":
+                    cfg._attn_implementation = "sdpa"
             self._static_position_ids: torch.Tensor | None = (
                 torch.zeros((self.batch_size, 1), dtype=torch.long, device=self.device)
                 if self.batch_size > 1
@@ -4900,6 +5420,8 @@ class CUDAGraphDecoder:
             extra_prefill = {"logits_to_keep": 1} if self._prefill_last_logits else {}
 
             # Initialize cache layer tensors on the default stream at the exact batch size.
+            if self._flash_decode_state is not None:
+                self._flash_decode_state[1] = True
             model(
                 input_ids=self._static_input_ids,
                 past_key_values=self.cache,
@@ -4920,6 +5442,8 @@ class CUDAGraphDecoder:
                         use_cache=True,
                         **decode_extra,
                     )
+                if self._flash_decode_state is not None:
+                    self._flash_decode_state[1] = False
                 for sz in self.prefill_chunk_sizes:
                     sin, spos = prefill_inputs[sz]
                     for _ in range(max(1, int(warmup_steps))):
@@ -4957,15 +5481,21 @@ class CUDAGraphDecoder:
 
             if hasattr(self.cache, "reset"):
                 self.cache.reset()
+            if self._flash_decode_state is not None:
+                self._flash_decode_state[1] = True
             self._graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self._graph, pool=pool):
-                self._static_logits = model(
-                    input_ids=self._static_input_ids,
-                    past_key_values=self.cache,
-                    cache_position=self._static_cache_position,
-                    use_cache=True,
-                    **decode_extra,
-                ).logits
+            try:
+                with torch.cuda.graph(self._graph, pool=pool):
+                    self._static_logits = model(
+                        input_ids=self._static_input_ids,
+                        past_key_values=self.cache,
+                        cache_position=self._static_cache_position,
+                        use_cache=True,
+                        **decode_extra,
+                    ).logits
+            finally:
+                if self._flash_decode_state is not None:
+                    self._flash_decode_state[1] = False
         torch.cuda.synchronize(self.device)
         self.capture_s = _time.perf_counter() - t0
 
@@ -5253,6 +5783,8 @@ class CUDAGraphDecoder:
             token_ids = token_ids.to(self.device)
         self._static_input_ids.copy_(token_ids)
         self._static_cache_position.fill_(pos)
+        if self._static_cache_lens is not None:
+            self._static_cache_lens.fill_(pos + 1)
         extra = {}
         if self.batch_size > 1:
             if self._batched_active_mask_t is not None:
@@ -5298,6 +5830,8 @@ class CUDAGraphDecoder:
             token_ids = token_ids.to(self.device)
         self._static_input_ids.copy_(token_ids)
         self._static_cache_position.fill_(pos)
+        if self._static_cache_lens is not None:
+            self._static_cache_lens.fill_(pos + 1)
         if self.batch_size > 1:
             if self._batched_active_mask_t is not None:
                 self._static_attention_mask[:, 0, 0, pos] = torch.where(
@@ -5514,7 +6048,16 @@ class CUDAGraphDecoder:
         if self._closed:
             return
         self._closed = True
-        for attr in ("_graph", "_prefill_graph", "_prefill_graphs", "_prefill_arange", "_static_logits", "_static_input_ids", "_static_cache_position", "_static_position_ids", "_static_attention_mask", "_batched_pos_ids", "cache"):
+        cfg = getattr(getattr(self, "model", None), "config", None)
+        if cfg is not None:
+            if hasattr(cfg, "_w4a16_flash_decode_state"):
+                try:
+                    delattr(cfg, "_w4a16_flash_decode_state")
+                except Exception:
+                    pass
+            if self._prev_attn_impl is not None and hasattr(cfg, "_attn_implementation"):
+                cfg._attn_implementation = self._prev_attn_impl
+        for attr in ("_graph", "_prefill_graph", "_prefill_graphs", "_prefill_arange", "_static_logits", "_static_input_ids", "_static_cache_position", "_static_cache_lens", "_flash_decode_state", "_static_position_ids", "_static_attention_mask", "_batched_pos_ids", "cache"):
             if hasattr(self, attr):
                 delattr(self, attr)
 
@@ -5555,6 +6098,7 @@ __all__ = [
     "triton_rms_norm",
     "triton_add_rms_norm",
     "triton_rotary_emb",
+    "triton_flash_decode_attn",
     "W4A16RMSNorm",
     "W4A16Linear",
     "W4A16SwiGLU",

@@ -1100,6 +1100,7 @@ class W4A16ServerEngine:
         batch_wait_ms: float = 10.0,
         continuous_batching: bool = True,
         request_timeout_s: float = 0.0,
+        fuse_all: bool = False,
     ) -> "W4A16ServerEngine":
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1119,7 +1120,7 @@ class W4A16ServerEngine:
                 model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch_dtype)
             model = model.to(device).eval()
             if group_size and group_size > 0:
-                model, _ = w4.quantize_model_w4a16(model, group_size=group_size)
+                model, _ = w4.quantize_model_w4a16(model, group_size=group_size, fuse_all=fuse_all)
                 effective_group_size = int(group_size)
             else:
                 effective_group_size = 0
@@ -1186,6 +1187,7 @@ class W4A16ServerEngine:
         revision: str | None = None,
         continuous_batching: bool = True,
         request_timeout_s: float = 0.0,
+        fuse_all: bool = False,
     ) -> "W4A16ServerEngine":
         """Load a pre-quantized W4A16 checkpoint directly onto the GPU.
 
@@ -2748,6 +2750,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Optional per-request timeout in seconds (0 = disabled)",
     )
+    p.add_argument(
+        "--fuse-all",
+        action="store_true",
+        help="Enable all CUDA-Graph-safe fusions (SwiGLU, QKV, RMSNorm, RoPE, Residual+RMSNorm, Flash-Decode)",
+    )
     return p
 
 
@@ -2781,6 +2788,7 @@ def main(argv: list[str] | None = None) -> int:
             revision=args.revision,
             continuous_batching=not args.no_continuous_batching,
             request_timeout_s=args.request_timeout_s,
+            fuse_all=args.fuse_all,
         )
         return _serve_engine(engine, args)
     if not args.model:
@@ -2808,6 +2816,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_wait_ms=args.batch_wait_ms,
         continuous_batching=not args.no_continuous_batching,
         request_timeout_s=args.request_timeout_s,
+        fuse_all=args.fuse_all,
     )
     return _serve_engine(engine, args)
 
@@ -2851,7 +2860,7 @@ def _save_checkpoint_cli(args) -> int:
         model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch_dtype)
     model = model.eval()
     if args.group_size and args.group_size > 0:
-        model, _ = w4.quantize_model_w4a16(model, group_size=args.group_size)
+        model, _ = w4.quantize_model_w4a16(model, group_size=args.group_size, fuse_all=getattr(args, "fuse_all", False))
     else:
         raise SystemExit("--save-checkpoint requires --group-size > 0")
     manifest = save_serving_checkpoint(

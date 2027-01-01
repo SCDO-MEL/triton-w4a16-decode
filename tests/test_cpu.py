@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "1.9.0"
+    assert w4.__version__ == "2.0.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "1.9.0"
+    assert w4.__version__ == "2.0.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3645,3 +3645,91 @@ def test_bench_v190_rope_and_add_rmsnorm_cli():
         {"gpu": "RTX 4060"}, [], rope_rows=[{"S": 1}], add_rmsnorm_rows=[{"M": 1}],
     )
     assert "rope_results" in rep and "add_rmsnorm_results" in rep
+
+
+def test_triton_flash_decode_attn_cpu_gqa_and_variable_lens():
+    torch.manual_seed(2001)
+    for (B, H_q, H_kv, max_len, D) in [(1, 14, 2, 64, 64), (3, 32, 8, 96, 128)]:
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            q4 = torch.randn(B, H_q, 1, D, dtype=dtype)
+            k_cache = torch.randn(B, H_kv, max_len, D, dtype=dtype)
+            v_cache = torch.randn(B, H_kv, max_len, D, dtype=dtype)
+            lens = torch.tensor([min(max_len, 1 + 17 * (i + 1)) for i in range(B)], dtype=torch.int32)
+            out4 = w4.triton_flash_decode_attn(q4, k_cache, v_cache, lens)
+            ref4 = w4._flash_decode_attn_ref(q4, k_cache, v_cache, lens)
+            assert out4.shape == q4.shape and out4.dtype == dtype
+            assert torch.allclose(out4.float(), ref4.float(), atol=1e-4, rtol=1e-4)
+
+            q3 = q4.squeeze(2)
+            out3 = w4.triton_flash_decode_attn(q3, k_cache, v_cache, lens)
+            assert out3.shape == q3.shape and out3.dtype == dtype
+            assert torch.allclose(out3.float(), out4.squeeze(2).float(), atol=1e-5, rtol=1e-5)
+
+            out_s = w4.triton_flash_decode_attn(q4, k_cache, v_cache, lens, sm_scale=0.25)
+            ref_s = w4._flash_decode_attn_ref(q4, k_cache, v_cache, lens, sm_scale=0.25)
+            assert torch.allclose(out_s.float(), ref_s.float(), atol=1e-4, rtol=1e-4)
+
+
+def test_triton_flash_decode_attn_edge_cases_and_validation():
+    torch.manual_seed(2002)
+    q = torch.randn(2, 8, 1, 64, dtype=torch.float32)
+    k = torch.randn(2, 2, 32, 64, dtype=torch.float32)
+    v = torch.randn(2, 2, 32, 64, dtype=torch.float32)
+    lens = torch.tensor([1, 1], dtype=torch.int32)
+    out = w4.triton_flash_decode_attn(q, k, v, lens)
+    v_expected = v[:, :, 0:1, :].repeat_interleave(4, dim=1)
+    assert torch.allclose(out, v_expected, atol=1e-5, rtol=1e-5)
+
+    lens_full = torch.tensor([32, 32], dtype=torch.int64)
+    out_full = w4.triton_flash_decode_attn(q, k, v, lens_full)
+    ref_full = w4._flash_decode_attn_ref(q, k, v, lens_full)
+    assert torch.allclose(out_full, ref_full, atol=1e-5, rtol=1e-5)
+
+    with pytest.raises(ValueError):
+        w4.triton_flash_decode_attn(torch.randn(2, 8, 2, 64), k, v, lens)
+    with pytest.raises(ValueError):
+        w4.triton_flash_decode_attn(torch.randn(2, 7, 1, 64), k, v, lens)
+
+
+def test_bench_v200_flash_decode_cli():
+    import w4a16_bench as B
+    args = B.build_arg_parser().parse_args(
+        ["--preset", "llama8b", "--flash-decode", "--seq-lens", "128,512,2048"]
+    )
+    assert args.flash_decode is True
+    assert B.parse_seq_lens(args.seq_lens) == [128, 512, 2048]
+    with pytest.raises(ValueError):
+        B.parse_seq_lens("0,128")
+    md = B.format_flash_decode_markdown_table([{
+        "gpu": "RTX 4060", "dtype": "fp16", "preset": "llama8b",
+        "H_q": 32, "H_kv": 8, "D": 128, "B": 1, "L": 1024,
+        "triton_us": 25.0, "pytorch_us": 125.0, "speedup_vs_pytorch": 5.0,
+    }])
+    assert "| Triton Flash-Decode (us) |" in md and "| 32/8/128 |" in md and "| 5.00x |" in md
+    rep = B.build_json_report({"gpu": "RTX 4060"}, [], flash_decode_rows=[{"L": 1024}])
+    assert "flash_decode_results" in rep
+
+
+def test_serve_v200_fuse_all_cli():
+    import w4a16_serve as S
+    args_off = S.build_arg_parser().parse_args(["--model", "Qwen/Qwen2.5-0.5B-Instruct"])
+    assert args_off.fuse_all is False
+    args_on = S.build_arg_parser().parse_args(["--model", "Qwen/Qwen2.5-0.5B-Instruct", "--fuse-all"])
+    assert args_on.fuse_all is True
+
+
+def test_quantize_model_v200_fuse_flash_decode_flag():
+    class TinyCfg:
+        _attn_implementation = "sdpa"
+
+    class TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = TinyCfg()
+            self.fc = torch.nn.Linear(64, 64, bias=False)
+
+    m = TinyModel()
+    _, rep = w4.quantize_model_w4a16(m, group_size=64, fuse_flash_decode=True)
+    assert "fused_flash_decode" in rep
+    if rep["fused_flash_decode"]:
+        assert m.config._attn_implementation == "w4a16_flash_decode"

@@ -4,6 +4,18 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v2.0.0 (Zero-Copy GQA Triton Flash-Decode Attention + `w4a16-serve --fuse-all`)
+
+- **Pure-Triton Zero-Copy GQA Flash-Decode Attention (`triton_flash_decode_attn`)**: CUDA-Graph-safe online-softmax decode attention kernel (single-stage + deterministic SM-aware Split-KV for long contexts) reading static `[B, H_kv, max_len, D]` KV caches directly via `q_head // (H_q // H_kv)` with **zero `repeat_kv` HBM copy** and dynamic in-place GPU `cache_lens` (`torch.library.custom_op` + `opcheck` PASS).
+  - Verified on RTX 4060 (`fp16`, `max_len=2048` static cache vs PyTorch `repeat_kv + SDPA`): **4.17×–8.14×** (`qwen0.5b`, `B=1`) up to **39.47×** (`B=8, L=128`); **5.04×–18.71×** (`llama8b`, `B=1`) up to **112.93×** (`B=8, L=128`).
+- **`CUDAGraphDecoder` Flash-Decode & `w4a16-serve --fuse-all`**: Automatically accelerates `B=1` static KV decode (`use_flash_decode=True`, works with both `fp16` and `int8` KV caches) and adds `--fuse-all` to `w4a16-serve` plus `--flash-decode --seq-lens` to `w4a16-bench`.
+- **End-to-end `Qwen2.5-0.5B-Instruct` on RTX 4060** (`fuse_all=True`, 64 greedy tokens): **64/64 exact greedy match**, keeping CUDA-Graph throughput flat at **~118.5 tok/s** across cache sizes: **112.46 → 118.57 tok/s (1.05×)** at `max_cache_len=256`, **81.09 → 118.53 tok/s (1.46×)** at `1024`, and **62.11 → 118.45 tok/s (1.91×)** at `2048`.
+
+```bash
+w4a16-serve --model Qwen/Qwen2.5-0.5B-Instruct --fuse-all --max-cache-len 2048
+w4a16-bench --preset llama8b --batch 1,4,8 --flash-decode --seq-lens 128,512,1024,2048
+```
+
 ## What's new in v1.9.0 (Fused Triton `RoPE` + `Residual+RMSNorm` + `fuse_all=True`)
 
 - **Pure-Triton Fused `RoPE` (`triton_rotary_emb`, `fuse_rope=True`)**: Single-launch CUDA-Graph-safe Triton kernel applying half-rotated RoPE to both Q and K simultaneously (GQA, `fp16`/`bf16`, `torch.library.custom_op` + `opcheck` PASS). On RTX 4060 (`fp16`): **3.67×–4.00×** faster than PyTorch on `qwen0.5b` (`14/2/64`, `9.2 µs`) and **3.90×–4.22×** on `llama8b` (`32/8/128`, `9.2–10.2 µs`).

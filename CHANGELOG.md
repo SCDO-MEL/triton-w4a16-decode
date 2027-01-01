@@ -2,6 +2,27 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.0.0 (2027-01-01)
+
+- **Pure-Triton CUDA-Graph-Safe Zero-Copy GQA Flash-Decode Attention (`triton_flash_decode_attn`)**:
+  - Single-token decode attention kernels (`_triton_flash_decode_attn_kernel`, plus static SM-aware deterministic Split-KV `_triton_flash_decode_splitk_kernel` + `_triton_flash_decode_reduce_kernel` for long contexts) using online FP32 softmax over `BLOCK_N` KV tiles.
+  - Maps `q_head_idx // (H_q // H_kv)` directly to `kv_head_idx` with **zero HBM `repeat_kv` materialization**, reading only `0..cache_lens[b]` active KV entries via a static GPU `cache_lens` tensor updated in-place before CUDA-Graph replay.
+  - Supports `[B, H_q, 1, D]` and `[B, H_q, D]` queries, `fp16`/`bf16`, GQA (`H_q % H_kv == 0`), power-of-2 head dims (`32, 64, 128, 256`), and clean PyTorch fallback on CPU or unsupported shapes.
+  - Registered as `torch.ops.w4a16_triton.flash_decode_attn` via `torch.library.custom_op` (passes `torch.library.opcheck`, 48/48 GPU parity + determinism checks across `fp16`/`bf16`, `B=1,4,8`, `L=16..2048` with variable per-batch `cache_lens`, and CUDA-Graph capture+replay).
+  - Verified on RTX 4060 (`fp16`, `max_len=2048` static KV cache vs PyTorch `repeat_kv + F.scaled_dot_product_attention`):
+    - `qwen0.5b` (`14/2/64`): `B=1` **21.5–42.0 µs** (**4.17×–8.14×**), `B=4` **15.4–93.2 µs** (**3.71×–22.67×**), `B=8` **17.4–113.7 µs** (**6.07×–39.47×**) across `L=128..2048`.
+    - `llama8b` (`32/8/128`): `B=1` **24.6–91.6 µs** (**5.04×–18.71×**), `B=4` **28.7–242.7 µs** (**6.19×–52.46×**), `B=8` **46.1–455.2 µs** (**11.44×–112.93×**) across `L=128..2048`.
+- **`CUDAGraphDecoder` Flash-Decode Integration & `w4a16-serve --fuse-all`**:
+  - Wired zero-copy `triton_flash_decode_attn` directly into `CUDAGraphDecoder(..., use_flash_decode=True)` (default on for `B=1`, compatible with both `fp16` `StaticCache` and `int8` `Int8StaticCache`, while automatically delegating prefill `S > 1` and multi-slot masked batches to SDPA) and `quantize_model_w4a16(..., fuse_flash_decode=True / fuse_all=True)`.
+  - Added `--fuse-all` CLI flag to `w4a16-serve` (`W4A16ServerEngine.from_pretrained`, `from_checkpoint`, and `--save-checkpoint`) to activate all 6 fusions (`SwiGLU + QKV + RMSNorm + RoPE + Residual+RMSNorm + Flash-Decode`) in one flag.
+- **`w4a16-bench --flash-decode` CLI**:
+  - Added `--flash-decode` and `--seq-lens` (default `128,512,1024,2048`) to `w4a16-bench` with Markdown tables and JSON report field `flash_decode_results`.
+- **End-to-End `Qwen/Qwen2.5-0.5B-Instruct` (`fuse_all=True`, RTX 4060, `fp16`, 64 greedy tokens)**:
+  - **64/64 exact greedy match** across all cache lengths and both `fp16` and `int8` KV caches, keeping CUDA-Graph decode flat at **~118.5 tok/s** even as `max_cache_len` grows:
+    - `max_cache_len=256`: **112.46 → 118.57 tok/s (1.05×)**
+    - `max_cache_len=1024`: **81.09 → 118.53 tok/s (1.46×)**
+    - `max_cache_len=2048`: **62.11 → 118.45 tok/s (1.91×)**
+
 ## v1.9.0 (2027-01-01)
 
 - **Pure-Triton CUDA-Graph-Safe Fused `RoPE` (`triton_rotary_emb`, `fuse_rope=True`)**:
