@@ -101,6 +101,27 @@ def effective_bytes(m: int, k: int, n: int, group_size: int, elem_bytes: int = 2
     return qweight_bytes + scale_zero_bytes + act_bytes
 
 
+SWIGLU_PRESETS: dict[str, tuple[int, int]] = {
+    "qwen0.5b": (896, 4864),
+    "qwen7b": (3584, 18944),
+    "llama8b": (4096, 14336),
+}
+
+
+def resolve_kernel_mode(m: int, group_size: int = 128) -> str:
+    """Return the active W4A16 kernel dispatch path for batch size M."""
+    import w4a16_triton as w4
+    if m <= 0:
+        return "empty"
+    if m == 1:
+        return "gemv1"
+    if m <= w4.PREFILL_M_THRESHOLD:
+        return "dot"
+    if m <= w4.TILED_GEMM_MAX_M and (group_size % 32 == 0):
+        return "tiled_gemm"
+    return "dequant_cublas"
+
+
 def parse_split_k_arg(val: str) -> int | str:
     """Parse --split-k CLI flag ('auto' or positive integer like 1, 2, 4, 8)."""
     import w4a16_triton as w4
@@ -109,6 +130,7 @@ def parse_split_k_arg(val: str) -> int | str:
 
 def format_markdown_table(rows: Sequence[dict], *, include_compile: bool = False) -> str:
     """Render benchmark result rows as a crisp Markdown table."""
+    include_mode = any("mode" in r for r in rows)
     include_split_k = any("split_k" in r for r in rows)
     headers = [
         "GPU",
@@ -116,6 +138,8 @@ def format_markdown_table(rows: Sequence[dict], *, include_compile: bool = False
         "Shape (KxN)",
         "M",
     ]
+    if include_mode:
+        headers.append("Mode")
     if include_split_k:
         headers.append("Split-K")
     headers.extend([
@@ -139,6 +163,8 @@ def format_markdown_table(rows: Sequence[dict], *, include_compile: bool = False
             shape_label,
             str(r["M"]),
         ]
+        if include_mode:
+            cols.append(str(r.get("mode", "-")))
         if include_split_k:
             cols.append(str(r.get("split_k", "-")))
         cols.extend([
@@ -156,12 +182,50 @@ def format_markdown_table(rows: Sequence[dict], *, include_compile: bool = False
     return "\n".join(lines)
 
 
-def build_json_report(meta: dict, rows: Sequence[dict]) -> dict:
+def format_swiglu_markdown_table(rows: Sequence[dict]) -> str:
+    """Render W4A16SwiGLU vs separate gate+up+silu benchmark rows as Markdown."""
+    headers = [
+        "GPU",
+        "Dtype",
+        "MLP (K->N_inter)",
+        "M",
+        "Mode",
+        "Fused SwiGLU (us)",
+        "Separate W4A16 (us)",
+        "vs Separate",
+        "Eager Dense (us)",
+        "vs Eager",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for r in rows:
+        cols = [
+            str(r["gpu"]),
+            str(r["dtype"]),
+            f"{r['preset']} ({r['K']}->{r['N_inter']})",
+            str(r["M"]),
+            str(r["mode"]),
+            f"{r['fused_us']:.1f}",
+            f"{r['separate_us']:.1f}",
+            f"{r['speedup_vs_separate']:.2f}x",
+            f"{r['eager_us']:.1f}",
+            f"{r['speedup_vs_eager']:.2f}x",
+        ]
+        lines.append("| " + " | ".join(cols) + " |")
+    return chr(10).join(lines)
+
+
+def build_json_report(meta: dict, rows: Sequence[dict], swiglu_rows: Sequence[dict] | None = None) -> dict:
     """Build structured JSON report payload."""
-    return {
+    payload = {
         "meta": dict(meta),
         "results": [dict(r) for r in rows],
     }
+    if swiglu_rows is not None:
+        payload["swiglu_results"] = [dict(r) for r in swiglu_rows]
+    return payload
 
 
 def _bench_cuda_fn(fn, warmup: int, iters: int) -> float:
@@ -245,6 +309,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                     "K": k,
                     "N": n,
                     "M": m,
+                    "mode": resolve_kernel_mode(m, group_size=group_size),
                     "group_size": group_size,
                     "split_k": resolved_sk,
                     "w4a16_us": round(w4_us, 3),
@@ -261,6 +326,47 @@ def run_benchmark(args: argparse.Namespace) -> dict:
             del w_dense, lin, q_mod
             torch.cuda.empty_cache()
 
+    swiglu_rows: list[dict] | None = None
+    if getattr(args, "swiglu", False):
+        swiglu_rows = []
+        if args.preset in SWIGLU_PRESETS:
+            sk_k, sk_n = SWIGLU_PRESETS[args.preset]
+            swiglu_specs = [(args.preset, sk_k, sk_n)]
+        else:
+            swiglu_specs = [(lbl, kk, nn) for (lbl, kk, nn) in shapes]
+        with torch.inference_mode():
+            for preset_lbl, k, n_inter in swiglu_specs:
+                g_lin = torch.nn.Linear(k, n_inter, bias=False, device="cuda", dtype=torch_dtype)
+                u_lin = torch.nn.Linear(k, n_inter, bias=False, device="cuda", dtype=torch_dtype)
+                torch.nn.init.normal_(g_lin.weight, std=0.02)
+                torch.nn.init.normal_(u_lin.weight, std=0.02)
+                wg_dense = g_lin.weight.detach().clone()
+                wu_dense = u_lin.weight.detach().clone()
+                q_gate = w4.W4A16Linear.from_linear(g_lin, group_size=group_size, split_k=split_k_mode).to("cuda")
+                q_up = w4.W4A16Linear.from_linear(u_lin, group_size=group_size, split_k=split_k_mode).to("cuda")
+                q_fused = w4.W4A16SwiGLU.from_gate_up(g_lin, u_lin, group_size=group_size, split_k=split_k_mode).to("cuda")
+                for m in batches:
+                    x = torch.randn((m, k), device="cuda", dtype=torch_dtype)
+                    fused_us = _bench_cuda_fn(lambda: q_fused(x), args.warmup, args.iters)
+                    sep_us = _bench_cuda_fn(lambda: F.silu(q_gate(x)) * q_up(x), args.warmup, args.iters)
+                    eager_us = _bench_cuda_fn(lambda: F.silu(F.linear(x, wg_dense)) * F.linear(x, wu_dense), args.warmup, args.iters)
+                    swiglu_rows.append({
+                        "gpu": gpu_name,
+                        "dtype": args.dtype,
+                        "preset": preset_lbl,
+                        "K": k,
+                        "N_inter": n_inter,
+                        "M": m,
+                        "mode": resolve_kernel_mode(m, group_size=group_size),
+                        "fused_us": round(fused_us, 3),
+                        "separate_us": round(sep_us, 3),
+                        "speedup_vs_separate": round(sep_us / fused_us, 3) if fused_us > 0 else 0.0,
+                        "eager_us": round(eager_us, 3),
+                        "speedup_vs_eager": round(eager_us / fused_us, 3) if fused_us > 0 else 0.0,
+                    })
+                del g_lin, u_lin, wg_dense, wu_dense, q_gate, q_up, q_fused
+                torch.cuda.empty_cache()
+
     meta = {
         "gpu": gpu_name,
         "sm_count": sm_count,
@@ -275,8 +381,11 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         "triton_available": w4.triton_available(),
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    report = build_json_report(meta, rows)
+    report = build_json_report(meta, rows, swiglu_rows=swiglu_rows)
     print(format_markdown_table(rows, include_compile=bool(args.compare_compile)))
+    if swiglu_rows:
+        print()
+        print(format_swiglu_markdown_table(swiglu_rows))
 
     if args.json:
         out_path = os.path.abspath(args.json)
@@ -343,6 +452,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--compare-compile",
         action="store_true",
         help="Also benchmark torch.compile(mode='max-autotune') dense baseline",
+    )
+    p.add_argument(
+        "--swiglu",
+        action="store_true",
+        help="Also benchmark fused W4A16SwiGLU vs separate gate_proj + up_proj + SiLU",
     )
     p.add_argument(
         "--json",

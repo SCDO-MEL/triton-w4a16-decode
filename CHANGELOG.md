@@ -2,6 +2,20 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v1.7.0 (2027-01-01)
+
+- **Tensor-Core Tiled W4A16 GEMM (`_w4a16_gemm_tiled_kernel`, `w4a16_gemm_tiled_triton`)**:
+  - Covers `17 <= M <= TILED_GEMM_MAX_M` (512) for prefill, speculative verification, and high-concurrency batching without materializing the full `[K, N]` FP16/BF16 weight tensor in HBM.
+  - Supports `fp16`/`bf16`, arbitrary `M > 16`, fused AWQ `input_scale`, L2-swizzled `GROUP_SIZE_M=8` tiling, bit-exact determinism, and CUDA-Graph capture/replay.
+  - Verified on RTX 4060 (`fp16`): `llama8b gate_up` `M=32` **243.7 µs** (`0.9 MB` peak extra VRAM) vs old dequant fallback `1172.5 µs` (`112.9 MB`) — **4.81× faster** and **112 MB VRAM saved** (**2.11×** faster than eager dense); `M=64` **444.4 µs** (**2.74×** vs old / **1.28×** vs eager); `qwen7b gate_up` `M=32` **290.8 µs** (**4.79×** vs old / **2.15×** vs eager, **129.5 MB VRAM saved**).
+- **Fused `W4A16SwiGLU` MLP module & `quantize_model_w4a16(..., fuse_swiglu=True)`**:
+  - Packs `gate_proj` + `up_proj` (`nn.Linear` or `W4A16Linear`) into one contiguous `[K//8, 2 * N_inter]` W4A16 weight, reading `x` once and executing one W4A16 projection + `F.silu(gate) * up` with bias support and exported in `__all__`.
+  - Verified on RTX 4060 (`fp16`): **1.02×–1.27×** faster than separate W4A16 `gate_proj + up_proj` (**1.25×–3.32×** vs eager dense) across `qwen0.5b`, `llama8b`, and `qwen7b`; `Qwen/Qwen2.5-0.5B-Instruct` E2E (`fuse_swiglu=True`, 24 MLPs fused) achieves **64/64 exact greedy token match** with eager **28.22 → 30.02 tok/s (1.064×)** and CUDA-Graph **78.70 → 79.15 tok/s**.
+- **`w4a16-bench` CLI**:
+  - Reports active kernel `Mode` (`gemv1` / `dot` / `tiled_gemm` / `dequant_cublas`) and adds `--swiglu` to benchmark `W4A16SwiGLU` vs separate projections.
+- **Verification**:
+  - CPU unit tests **108/108**, Tiled GEMM parity & determinism **100/100** + CUDA-Graph **4/4**, `W4A16SwiGLU` GPU parity **15/15**, `check_fused.py` **64/64 + OPCHECK**, and `test_checkpoint.py` **`ALL_OK True`**.
+
 ## v1.6.1
 
 - **Data-driven `choose_split_k` (`"auto"`) heuristic**: calibrated directly from `v1.6.0` H100 SXM5 and A100 SXM4 Split-K benchmarks:

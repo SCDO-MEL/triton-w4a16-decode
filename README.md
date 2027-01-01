@@ -4,6 +4,50 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v1.7.0: Tensor-Core Tiled W4A16 GEMM (`M > 16`) & Fused `W4A16SwiGLU` MLP
+
+v1.7.0 closes the `M > 16` prefill / speculative-verification / high-concurrency gap and adds a fused SwiGLU MLP front-end:
+
+- **Tensor-Core Tiled W4A16 GEMM (`_w4a16_gemm_tiled_kernel`, `17 <= M <= 512`)**: unpacks INT4 weights on the fly in registers directly to `x.dtype` (`fp16`/`bf16`) and accumulates via `tl.dot(..., out_dtype=tl.float32)` with L2-swizzled `GROUP_SIZE_M=8` tiling — **without materializing the full `[K, N]` dense weight tensor in HBM**. Deterministic, AWQ `input_scale`-aware, and CUDA-Graph safe.
+- **Fused `W4A16SwiGLU` MLP module & `quantize_model_w4a16(..., fuse_swiglu=True)`**: packs `gate_proj` + `up_proj` into a single contiguous `[K//8, 2 * N_inter]` W4A16 weight so forward reads `x` once, executes one W4A16 projection, and computes `F.silu(gate) * up`. `fuse_swiglu=True` automatically fuses standard Hugging Face Llama/Qwen2/Mistral MLP blocks while keeping `down_proj` as `W4A16Linear` (100% compatible with `torch.compile`, CUDA Graphs, and `StaticCache`).
+- **`w4a16-bench` CLI upgrades**: reports the active kernel `Mode` (`gemv1` / `dot` / `tiled_gemm` / `dequant_cublas`) across `--batch 1,4,8,16,32,64` and adds `--swiglu` to benchmark fused `W4A16SwiGLU` vs separate `gate_proj + up_proj + SiLU`.
+
+### v1.7.0 Verified RTX 4060 Results (`fp16`, `group_size=128`)
+
+**Tensor-Core Tiled W4A16 GEMM (`M=32, 64, 128`) vs old dequant+`F.linear` fallback & eager dense:**
+
+| Shape (`K×N`) | `M` | Tiled GEMM (µs / peak extra VRAM) | Old Dequant Fallback (µs / peak VRAM) | vs Old Fallback | Eager Dense (µs) | vs Eager |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `llama8b gate_up` (`4096×14336`) | 32 | **243.7 µs** (`0.9 MB`) | 1172.5 µs (`112.9 MB`) | **4.81×** | 514.6 µs | **2.11×** |
+| `llama8b gate_up` (`4096×14336`) | 64 | **444.4 µs** (`1.8 MB`) | 1217.5 µs (`113.8 MB`) | **2.74×** | 568.3 µs | **1.28×** |
+| `llama8b gate_up` (`4096×14336`) | 128 | **828.4 µs** (`3.5 MB`) | 1265.2 µs (`115.5 MB`) | **1.53×** | 676.9 µs | 0.82× |
+| `llama8b down_proj` (`14336×4096`) | 32 | **353.3 µs** (`0.2 MB`) | 1176.1 µs (`112.2 MB`) | **3.33×** | 529.4 µs | **1.50×** |
+| `llama8b down_proj` (`14336×4096`) | 64 | **645.1 µs** (`0.5 MB`) | 1165.3 µs (`112.5 MB`) | **1.81×** | 546.8 µs | 0.85× |
+| `llama8b down_proj` (`14336×4096`) | 128 | **944.1 µs** (`1.0 MB`) | 1288.2 µs (`113.0 MB`) | **1.36×** | 674.8 µs | 0.71× |
+| `qwen7b gate_up` (`3584×18944`) | 32 | **290.8 µs** (`1.2 MB`) | 1393.7 µs (`130.7 MB`) | **4.79×** | 624.6 µs | **2.15×** |
+| `qwen7b gate_up` (`3584×18944`) | 64 | **527.4 µs** (`2.3 MB`) | 1432.6 µs (`131.8 MB`) | **2.72×** | 674.8 µs | **1.28×** |
+| `qwen7b gate_up` (`3584×18944`) | 128 | **932.9 µs** (`4.6 MB`) | 1500.2 µs (`134.1 MB`) | **1.61×** | 772.1 µs | 0.83× |
+| `qwen0.5b gate_up` (`896×4864`) | 32 | **32.8 µs** (`0.3 MB`) | 63.5 µs (`8.6 MB`) | **1.94×** | 54.3 µs | **1.66×** |
+
+**Fused `W4A16SwiGLU` microbenchmark & `Qwen/Qwen2.5-0.5B-Instruct` E2E (RTX 4060, `fp16`):**
+
+| MLP (`K -> N_inter`) | `M=1` Fused vs Separate / Eager | `M=8` Fused vs Separate / Eager | `M=32` Fused vs Separate / Eager |
+| --- | --- | --- | --- |
+| `qwen0.5b` (`896 -> 4864`) | **46.1 µs** (**1.27×** sep / **2.43×** eager) | **55.3 µs** (**1.19×** sep / **1.96×** eager) | **72.7 µs** (**1.04×** sep / **1.48×** eager) |
+| `llama8b` (`4096 -> 14336`) | **287.2 µs** (**1.04×** sep / **3.28×** eager) | **365.1 µs** (**1.05×** sep / **2.70×** eager) | **473.1 µs** (**1.05×** sep / **2.15×** eager) |
+| `qwen7b` (`3584 -> 18944`) | **324.6 µs** (**1.05×** sep / **3.32×** eager) | **407.6 µs** (**1.12×** sep / **2.79×** eager) | **532.5 µs** (**1.10×** sep / **2.32×** eager) |
+
+- **`Qwen/Qwen2.5-0.5B-Instruct` E2E** (`fuse_swiglu=True`, 24 MLP blocks fused, 64-token greedy decode): **64/64 exact token match** in both eager and `CUDAGraphDecoder`; eager throughput **28.22 → 30.02 tok/s (+6.4%)**, CUDA-Graph **78.70 → 79.15 tok/s**.
+
+```python
+from w4a16_triton import quantize_model_w4a16, W4A16SwiGLU
+model, report = quantize_model_w4a16(model, group_size=128, fuse_swiglu=True)
+```
+
+```bash
+w4a16-bench --preset qwen0.5b --batch 1,4,8,16,32,64 --swiglu
+```
+
 ## v1.6.1: Data-Driven Split-K Auto Heuristic & Fused Single-Pass Reduction Kernel
 
 v1.6.1 refines the Split-K decode path using the H100 SXM5 and A100 SXM4 `v1.6.0` benchmark matrix:

@@ -49,7 +49,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "1.6.1"
+__version__ = "1.7.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -891,6 +891,79 @@ if _HAS_TRITON:
         )
 
 
+    @triton.jit
+    def _w4a16_gemm_tiled_kernel(
+        x_ptr, qw_ptr, s_ptr, z_ptr, out_ptr, in_scale_ptr,
+        M, N, K,
+        stride_xm, stride_xk,
+        stride_qk, stride_qn,
+        stride_sg, stride_sn,
+        stride_zg, stride_zn,
+        stride_om, stride_on,
+        GROUP: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_SIZE_M: tl.constexpr,
+        HAS_INPUT_SCALE: tl.constexpr,
+    ):
+        """Tensor-Core tiled W4A16 GEMM for M > 16 (prefill / speculative / high-concurrency).
+
+        Unpacks INT4 weights on the fly in registers directly to x.dtype (fp16/bf16)
+        and accumulates via tl.dot(..., out_dtype=tl.float32) without materializing
+        the full [K, N] dense weight tensor in HBM. Deterministic and CUDA-Graph safe.
+        """
+        pid = tl.program_id(0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        num_pid_in_group = GROUP_SIZE_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_SIZE_M
+        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_SIZE_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = offs_m < M
+        n_mask = offs_n < N
+        offs_kp = tl.arange(0, BLOCK_K // 8)
+        offs_k = tl.arange(0, BLOCK_K)
+        shifts = (tl.arange(0, 8) * 4).to(tl.int32)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        num_tiles = K // BLOCK_K
+        for tile in range(0, num_tiles):
+            k0 = tile * BLOCK_K
+            prow = k0 // 8 + offs_kp
+            qw = tl.load(
+                qw_ptr + prow[:, None] * stride_qk + offs_n[None, :] * stride_qn,
+                mask=n_mask[None, :], other=0,
+            )
+            q = (qw[:, None, :] >> shifts[None, :, None]) & 0xF
+            q = tl.reshape(q, (BLOCK_K, BLOCK_N))
+            g = k0 // GROUP
+            sc = tl.load(s_ptr + g * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0)
+            ze = tl.load(z_ptr + g * stride_zg + offs_n * stride_zn, mask=n_mask, other=0.0)
+            w = ((q.to(tl.float32) - ze[None, :].to(tl.float32)) * sc[None, :].to(tl.float32)).to(x_ptr.dtype.element_ty)
+
+            kidx = k0 + offs_k
+            xv = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm + kidx[None, :] * stride_xk,
+                mask=m_mask[:, None], other=0.0,
+            )
+            if HAS_INPUT_SCALE:
+                ins = tl.load(in_scale_ptr + kidx).to(xv.dtype)
+                xv = xv * ins[None, :]
+            acc = tl.dot(xv, w, acc, out_dtype=tl.float32)
+
+        tl.store(
+            out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+            acc.to(out_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+
 def _reduce_splitk_triton(
     partial: torch.Tensor,
     out: torch.Tensor | None = None,
@@ -1191,11 +1264,111 @@ def w4a16_dot_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, co
     return partial
 
 
+TILED_GEMM_MAX_M = 512
+
+
+def select_tiled_gemm_config(
+    m: int,
+    k: int,
+    n: int,
+    group_size: int = GROUP_SIZE,
+    arch: tuple[int, int] | None = None,
+) -> dict:
+    """Select Tensor-Core tile sizes for _w4a16_gemm_tiled_kernel (M > 16)."""
+    block_k = 64 if (group_size % 64 == 0 and k % 64 == 0) else 32
+    if m <= 24:
+        block_m = 16
+    elif m <= 48:
+        block_m = 32
+    else:
+        block_m = 64
+    block_n = 64 if n < 1024 else 128
+    # Keep register pressure comfortable on sm_86/sm_89 consumer GPUs
+    if block_m == 64 and block_n == 128 and block_k == 64:
+        num_warps = 8
+        num_stages = 2
+    elif block_n == 128:
+        num_warps = 4
+        num_stages = 3
+    else:
+        num_warps = 4
+        num_stages = 3
+    if arch is not None and arch[0] >= 9:
+        num_stages = max(num_stages, 3)
+    return dict(
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        GROUP_SIZE_M=8,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+
+
+def w4a16_gemm_tiled_triton(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    group_size: int = GROUP_SIZE,
+    config: dict | None = None,
+    out: torch.Tensor | None = None,
+    input_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Tensor-Core tiled W4A16 GEMM for M > 16 (prefill / speculative / high-concurrency).
+
+    Decompresses INT4 weights on the fly in registers without allocating a [K, N]
+    FP16/BF16 weight tensor in HBM. Falls back to w4a16_linear_ref on CPU or when
+    group_size is not a multiple of 32.
+    """
+    if (not _HAS_TRITON) or (not x.is_cuda) or (group_size % 32 != 0):
+        if input_scale is not None:
+            x = x * input_scale.to(x.dtype)
+        return w4a16_linear_ref(x, qweight, scales, zeros, group_size)
+    assert x.dim() == 2 and x.is_contiguous()
+    M, K = x.shape
+    N = qweight.shape[1]
+    assert qweight.shape[0] * 8 == K and K % group_size == 0
+    if M == 0:
+        return torch.empty((0, N), device=x.device, dtype=x.dtype)
+    if config is None:
+        _, arch = _get_device_props(x.device)
+        cfg = select_tiled_gemm_config(M, K, N, group_size=group_size, arch=arch)
+    else:
+        cfg = config
+    BM = int(cfg["BLOCK_M"])
+    BN = int(cfg["BLOCK_N"])
+    BK = int(cfg["BLOCK_K"])
+    GM = int(cfg.get("GROUP_SIZE_M", 8))
+    assert group_size % BK == 0 and K % BK == 0
+    if out is None:
+        out = torch.empty((M, N), device=x.device, dtype=x.dtype)
+    in_scale_arg = input_scale if input_scale is not None else x
+    grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN),)
+    _w4a16_gemm_tiled_kernel[grid](
+        x, qweight, scales, zeros, out, in_scale_arg,
+        M, N, K,
+        x.stride(0), x.stride(1),
+        qweight.stride(0), qweight.stride(1),
+        scales.stride(0), scales.stride(1),
+        zeros.stride(0), zeros.stride(1),
+        out.stride(0), out.stride(1),
+        GROUP=group_size,
+        BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK, GROUP_SIZE_M=GM,
+        HAS_INPUT_SCALE=input_scale is not None,
+        num_warps=int(cfg["num_warps"]),
+        num_stages=int(cfg["num_stages"]),
+    )
+    return out
+
+
 def w4a16_linear_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, config: dict | None = None, out=None,
                         input_scale=None, split_k: int | str = "auto"):
     """Fused W4A16 linear: y = x @ dequant(qweight). x [M, K].
 
-    M == 1 uses the grouped deterministic Split-K GEMV kernel; M > 1 uses the tl.dot Split-K kernel.
+    M == 1 uses the grouped deterministic Split-K GEMV kernel;
+    2 <= M <= 16 uses the tl.dot Split-K kernel;
+    M > 16 uses the Tensor-Core tiled W4A16 GEMM kernel (zero HBM weight dequant).
     """
     if (not _HAS_TRITON) or (not x.is_cuda):
         if input_scale is not None:
@@ -1214,7 +1387,13 @@ def w4a16_linear_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE,
         if input_scale is not None:
             x = x * input_scale.to(x.dtype)
         return w4a16_gemv1_triton(x, qweight, scales, zeros, group_size, config=c or None, out=out)
-    return w4a16_dot_triton(x, qweight, scales, zeros, group_size, config=config, input_scale=input_scale, split_k=split_k)
+    if M <= PREFILL_M_THRESHOLD:
+        return w4a16_dot_triton(x, qweight, scales, zeros, group_size, config=config, input_scale=input_scale, split_k=split_k)
+    if group_size % 32 == 0:
+        return w4a16_gemm_tiled_triton(x, qweight, scales, zeros, group_size, config=config, out=out, input_scale=input_scale)
+    if input_scale is not None:
+        x = x * input_scale.to(x.dtype)
+    return w4a16_linear_ref(x, qweight, scales, zeros, group_size)
 
 
 
@@ -1223,24 +1402,32 @@ def w4a16_linear_triton(x, qweight, scales, zeros, group_size: int = GROUP_SIZE,
 # ---------------------------------------------------------------------------
 import torch.nn as nn
 
-# Rows above this use dequantize + cuBLAS fp16, which is faster for large prefill.
+# Decode-vs-prefill boundary: 1 <= M <= 16 uses decode Split-K kernels;
+# 17 <= M <= TILED_GEMM_MAX_M uses Tensor-Core tiled W4A16 GEMM;
+# M > TILED_GEMM_MAX_M falls back to dequantize + cuBLAS.
 PREFILL_M_THRESHOLD = 16
 
 
 def _w4a16_linear_impl(x, qweight, scales, zeros, group_size: int, input_scale=None, split_k: int | str = "auto"):
     """2D dispatch used by the public op. x is [M, K], contiguous.
 
-    input_scale: optional [K] AWQ vector. The decode kernels apply it in
-    registers; the prefill fallback multiplies it in PyTorch first.
+    input_scale: optional [K] AWQ vector. All Triton kernels (decode & tiled GEMM)
+    apply it in registers; the large-M/CPU fallback multiplies it in PyTorch first.
     """
     M = x.shape[0]
-    if (not _HAS_TRITON) or (not x.is_cuda) or M > PREFILL_M_THRESHOLD or M == 0:
+    if (not _HAS_TRITON) or (not x.is_cuda) or M == 0:
         if input_scale is not None:
             x = x * input_scale.to(x.dtype)
         return w4a16_linear_ref(x, qweight, scales, zeros, group_size)
     if M == 1:
         return w4a16_gemv1_grouped_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale, split_k=split_k)
-    return w4a16_dot_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale, split_k=split_k)
+    if M <= PREFILL_M_THRESHOLD:
+        return w4a16_dot_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale, split_k=split_k)
+    if M <= TILED_GEMM_MAX_M and (group_size % 32 == 0):
+        return w4a16_gemm_tiled_triton(x, qweight, scales, zeros, group_size, input_scale=input_scale)
+    if input_scale is not None:
+        x = x * input_scale.to(x.dtype)
+    return w4a16_linear_ref(x, qweight, scales, zeros, group_size)
 
 
 def _register_custom_op():
@@ -1307,7 +1494,9 @@ class W4A16Linear(nn.Module):
                  prefill_threshold: int = PREFILL_M_THRESHOLD,
                  input_scale: torch.Tensor | None = None,
                  in_perm: torch.Tensor | None = None,
-                 split_k: int | str = "auto"):
+                 split_k: int | str = "auto",
+                 use_tiled_gemm: bool = True,
+                 tiled_gemm_max_m: int = TILED_GEMM_MAX_M):
         super().__init__()
         assert in_features % group_size == 0
         self.in_features = in_features
@@ -1315,6 +1504,8 @@ class W4A16Linear(nn.Module):
         self.group_size = group_size
         self.prefill_threshold = prefill_threshold
         self.split_k = parse_split_k(split_k)
+        self.use_tiled_gemm = bool(use_tiled_gemm)
+        self.tiled_gemm_max_m = int(tiled_gemm_max_m)
         # When True (default) and input_scale is set, decode applies the AWQ
         # scale inside the Triton kernel. Set False to use the separate multiply.
         self.fuse_input_scale = True
@@ -1384,10 +1575,16 @@ class W4A16Linear(nn.Module):
         if self.in_perm is not None:
             x = x.index_select(-1, self.in_perm)
         rows = x.numel() // K
-        use_fallback = (
-            (not x.is_cuda) or (not _HAS_TRITON) or rows > self.prefill_threshold
-            or x.dtype not in (torch.float16, torch.bfloat16)
+        use_triton = (
+            x.is_cuda and _HAS_TRITON
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and rows > 0
+            and (
+                rows <= self.prefill_threshold
+                or (self.use_tiled_gemm and rows <= self.tiled_gemm_max_m and self.group_size % 32 == 0)
+            )
         )
+        use_fallback = not use_triton
         if use_fallback:
             # Prefill: dequantize + cuBLAS. Apply the AWQ scale in PyTorch.
             if self.input_scale is not None:
@@ -1413,14 +1610,240 @@ class W4A16Linear(nn.Module):
                 f"awq={self.input_scale is not None}")
 
 
+class W4A16SwiGLU(nn.Module):
+    """Fused W4A16 gate_proj + up_proj + SiLU(gate) * up MLP front-end.
+
+    Packs gate_proj [K, N_inter] and up_proj [K, N_inter] into a single contiguous
+    W4A16 weight [K//8, 2 * N_inter] (scales/zeros [K//G, 2 * N_inter]). Forward
+    reads x once, runs one W4A16 projection, splits along the last dimension, and
+    returns F.silu(gate) * up. Compatible with torch.compile, CUDA Graphs, and
+    StaticCache.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        intermediate_size: int,
+        bias: bool = False,
+        group_size: int = GROUP_SIZE,
+        dtype: torch.dtype = torch.float16,
+        device=None,
+        prefill_threshold: int = PREFILL_M_THRESHOLD,
+        input_scale: torch.Tensor | None = None,
+        split_k: int | str = "auto",
+        use_tiled_gemm: bool = True,
+        tiled_gemm_max_m: int = TILED_GEMM_MAX_M,
+    ):
+        super().__init__()
+        if in_features % group_size != 0 or group_size % 8 != 0:
+            raise ValueError(f"in_features={in_features} must be divisible by group_size={group_size} (mult of 8)")
+        self.in_features = in_features
+        self.intermediate_size = intermediate_size
+        self.out_features = intermediate_size
+        self.group_size = group_size
+        self.prefill_threshold = prefill_threshold
+        self.split_k = parse_split_k(split_k)
+        self.use_tiled_gemm = bool(use_tiled_gemm)
+        self.tiled_gemm_max_m = int(tiled_gemm_max_m)
+        self.fuse_input_scale = True
+        two_n = 2 * intermediate_size
+        self.register_buffer("qweight", torch.zeros(in_features // 8, two_n, dtype=torch.int32, device=device))
+        self.register_buffer("scales", torch.zeros(in_features // group_size, two_n, dtype=dtype, device=device))
+        self.register_buffer("zeros", torch.zeros(in_features // group_size, two_n, dtype=dtype, device=device))
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(two_n, dtype=dtype, device=device))
+        else:
+            self.register_parameter("bias", None)
+        if input_scale is None:
+            self.register_buffer("input_scale", None)
+        else:
+            sc = input_scale.detach().reshape(-1).to(device=device, dtype=dtype).contiguous()
+            if sc.numel() != in_features:
+                raise ValueError(f"input_scale must have {in_features} elements, got {sc.numel()}")
+            self.register_buffer("input_scale", sc)
+
+    @classmethod
+    def from_gate_up(
+        cls,
+        gate_proj: nn.Module,
+        up_proj: nn.Module,
+        group_size: int = GROUP_SIZE,
+        split_k: int | str = "auto",
+    ) -> "W4A16SwiGLU":
+        """Pack a (gate_proj, up_proj) pair (nn.Linear or W4A16Linear) into one W4A16SwiGLU."""
+        if isinstance(gate_proj, nn.Linear) and isinstance(up_proj, nn.Linear):
+            K = gate_proj.in_features
+            N_inter = gate_proj.out_features
+            if up_proj.in_features != K or up_proj.out_features != N_inter:
+                raise ValueError(
+                    f"gate_proj ({K}->{N_inter}) and up_proj ({up_proj.in_features}->{up_proj.out_features}) shapes differ"
+                )
+            if K % group_size != 0:
+                raise ValueError(f"in_features={K} must be divisible by group_size={group_size}")
+            wg = gate_proj.weight.detach()
+            wu = up_proj.weight.detach()
+            dtype = wg.dtype if wg.dtype in (torch.float16, torch.bfloat16) else torch.float16
+            # Quantize gate and up separately and concat packed buffers to halve peak VRAM.
+            qw_g, s_g, z_g = quantize_int4_groupwise(wg.to(dtype).t().contiguous(), group_size)
+            qw_u, s_u, z_u = quantize_int4_groupwise(wu.to(dtype).t().contiguous(), group_size)
+            qw = torch.cat([qw_g, qw_u], dim=1).contiguous()
+            s = torch.cat([s_g, s_u], dim=1).contiguous()
+            z = torch.cat([z_g, z_u], dim=1).contiguous()
+            del qw_g, s_g, z_g, qw_u, s_u, z_u
+            has_bias = (gate_proj.bias is not None) or (up_proj.bias is not None)
+            mod = cls(
+                K, N_inter, bias=has_bias, group_size=group_size, dtype=dtype,
+                device=wg.device, split_k=split_k,
+            )
+            mod.qweight.copy_(qw)
+            mod.scales.copy_(s)
+            mod.zeros.copy_(z)
+            if has_bias:
+                b_gate = gate_proj.bias.detach().to(dtype) if gate_proj.bias is not None else torch.zeros(N_inter, dtype=dtype, device=wg.device)
+                b_up = up_proj.bias.detach().to(dtype) if up_proj.bias is not None else torch.zeros(N_inter, dtype=dtype, device=wg.device)
+                mod.bias.data.copy_(torch.cat([b_gate, b_up], dim=0))
+            return mod
+
+        if isinstance(gate_proj, W4A16Linear) and isinstance(up_proj, W4A16Linear):
+            K = gate_proj.in_features
+            N_inter = gate_proj.out_features
+            if up_proj.in_features != K or up_proj.out_features != N_inter:
+                raise ValueError("gate_proj and up_proj shapes must match")
+            if gate_proj.group_size != up_proj.group_size:
+                raise ValueError("gate_proj and up_proj group_size must match")
+            if gate_proj.in_perm is not None or up_proj.in_perm is not None:
+                raise ValueError("W4A16SwiGLU.from_gate_up does not support permuted desc_act W4A16Linear")
+            if (gate_proj.input_scale is None) != (up_proj.input_scale is None):
+                raise ValueError("gate_proj and up_proj must both have or omit input_scale")
+            if gate_proj.input_scale is not None and not torch.equal(gate_proj.input_scale, up_proj.input_scale):
+                raise ValueError("gate_proj and up_proj input_scale must match to fuse")
+            dtype = gate_proj.scales.dtype
+            dev = gate_proj.qweight.device
+            has_bias = (gate_proj.bias is not None) or (up_proj.bias is not None)
+            mod = cls(
+                K, N_inter, bias=has_bias, group_size=gate_proj.group_size, dtype=dtype,
+                device=dev, input_scale=gate_proj.input_scale, split_k=split_k,
+            )
+            mod.qweight.copy_(torch.cat([gate_proj.qweight, up_proj.qweight], dim=1).contiguous())
+            mod.scales.copy_(torch.cat([gate_proj.scales, up_proj.scales], dim=1).contiguous())
+            mod.zeros.copy_(torch.cat([gate_proj.zeros, up_proj.zeros], dim=1).contiguous())
+            if has_bias:
+                b_gate = gate_proj.bias.detach().to(dtype) if gate_proj.bias is not None else torch.zeros(N_inter, dtype=dtype, device=dev)
+                b_up = up_proj.bias.detach().to(dtype) if up_proj.bias is not None else torch.zeros(N_inter, dtype=dtype, device=dev)
+                mod.bias.data.copy_(torch.cat([b_gate, b_up], dim=0))
+            return mod
+
+        raise TypeError("gate_proj and up_proj must both be nn.Linear or both be W4A16Linear")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        K = self.in_features
+        if x.shape[-1] != K:
+            raise ValueError(f"expected last dim {K}, got {x.shape[-1]}")
+        rows = x.numel() // K
+        use_triton = (
+            x.is_cuda and _HAS_TRITON
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and rows > 0
+            and (
+                rows <= self.prefill_threshold
+                or (self.use_tiled_gemm and rows <= self.tiled_gemm_max_m and self.group_size % 32 == 0)
+            )
+        )
+        if not use_triton:
+            if self.input_scale is not None:
+                x = x * self.input_scale.to(dtype=x.dtype)
+            w_dense = fast_dequant(self.qweight, self.scales, self.zeros, self.group_size, self.scales.dtype).t()
+            gate_up = F.linear(x, w_dense.to(x.dtype))
+        elif self.input_scale is not None and self.fuse_input_scale:
+            gate_up = w4a16_linear_op(
+                x, self.qweight, self.scales, self.zeros, self.group_size,
+                self.input_scale, split_k=self.split_k,
+            )
+        else:
+            if self.input_scale is not None:
+                x = x * self.input_scale.to(dtype=x.dtype)
+            gate_up = w4a16_linear_op(
+                x, self.qweight, self.scales, self.zeros, self.group_size,
+                split_k=self.split_k,
+            )
+        if self.bias is not None:
+            gate_up = gate_up + self.bias
+        gate, up = gate_up.chunk(2, dim=-1)
+        return F.silu(gate) * up
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, intermediate_size={self.intermediate_size}, "
+            f"bias={self.bias is not None}, group_size={self.group_size}, bits=4, "
+            f"awq={self.input_scale is not None}"
+        )
+
+
+class _FusedSwiGLUMLP(nn.Module):
+    """Drop-in replacement for HF Llama/Qwen2/Mistral MLP blocks using W4A16SwiGLU."""
+
+    def __init__(self, swiglu: W4A16SwiGLU, down_proj: nn.Module):
+        super().__init__()
+        self.swiglu = swiglu
+        self.down_proj = down_proj
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.swiglu(x))
+
+
+def _is_fusable_swiglu_mlp(mod: nn.Module, prefix: str, group_size: int, skip_modules) -> bool:
+    if not (hasattr(mod, "gate_proj") and hasattr(mod, "up_proj") and hasattr(mod, "down_proj")):
+        return False
+    gp, up, dp = mod.gate_proj, mod.up_proj, mod.down_proj
+    if not (isinstance(gp, nn.Linear) and isinstance(up, nn.Linear) and isinstance(dp, nn.Linear)):
+        return False
+    if gp.in_features != up.in_features or gp.out_features != up.out_features:
+        return False
+    if gp.in_features % group_size != 0:
+        return False
+    g_full = f"{prefix}.gate_proj" if prefix else "gate_proj"
+    u_full = f"{prefix}.up_proj" if prefix else "up_proj"
+    if any(s in g_full or s in u_full for s in skip_modules):
+        return False
+    return True
+
+
 def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_modules=("lm_head",),
-                         verbose: bool = False):
+                         verbose: bool = False, fuse_swiglu: bool = False):
     """Replace nn.Linear children with W4A16Linear, one layer at a time.
+
+    When fuse_swiglu=True, standard Hugging Face Llama/Qwen2/Mistral MLP blocks
+    (having gate_proj, up_proj, down_proj nn.Linear children) have gate_proj + up_proj
+    fused into a single W4A16SwiGLU module while down_proj is quantized as W4A16Linear.
 
     Layers whose name contains any string in skip_modules, or whose in_features is
     not divisible by group_size, are left unchanged. Returns (model, report dict).
     """
-    replaced, skipped = [], []
+    replaced, skipped, fused_swiglu = [], [], []
+    if fuse_swiglu:
+        mlp_targets = []
+        for parent_name, parent in model.named_modules():
+            for child_name, child in parent.named_children():
+                full = f"{parent_name}.{child_name}" if parent_name else child_name
+                if _is_fusable_swiglu_mlp(child, full, group_size, skip_modules):
+                    mlp_targets.append((parent, child_name, full, child))
+        for parent, child_name, full, mlp in mlp_targets:
+            swiglu = W4A16SwiGLU.from_gate_up(mlp.gate_proj, mlp.up_proj, group_size=group_size)
+            down_full = f"{full}.down_proj"
+            down_lin = mlp.down_proj
+            if any(s in down_full for s in skip_modules) or down_lin.in_features % group_size != 0:
+                down_mod = down_lin
+                skipped.append(down_full)
+            else:
+                down_mod = W4A16Linear.from_linear(down_lin, group_size)
+                replaced.append(down_full)
+            setattr(parent, child_name, _FusedSwiGLUMLP(swiglu, down_mod))
+            replaced.append(f"{full}.gate_proj+up_proj")
+            fused_swiglu.append(full)
+            del mlp
+            if verbose:
+                print("fused_swiglu", full)
+
     targets = []
     for name, mod in model.named_modules():
         for child_name, child in mod.named_children():
@@ -1437,7 +1860,16 @@ def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_mo
         del child
         if verbose:
             print("quantized", full)
-    return model, dict(replaced=replaced, skipped=skipped, n_replaced=len(replaced), n_skipped=len(skipped))
+    report = dict(
+        replaced=replaced,
+        skipped=skipped,
+        n_replaced=len(replaced),
+        n_skipped=len(skipped),
+    )
+    if fuse_swiglu:
+        report["fused_swiglu"] = fused_swiglu
+        report["n_fused_swiglu"] = len(fused_swiglu)
+    return model, report
 
 
 def module_weight_bytes(model: nn.Module) -> int:
@@ -4128,3 +4560,46 @@ class CUDAGraphDecoder:
     def __exit__(self, exc_type, exc, tb):
         self.close()
         return False
+
+__all__ = [
+    "__version__",
+    "GROUP_SIZE",
+    "PREFILL_M_THRESHOLD",
+    "TILED_GEMM_MAX_M",
+    "pack_int4",
+    "unpack_int4",
+    "fast_dequant",
+    "dequantize_int4",
+    "quantize_int4_groupwise",
+    "quantize_int4_awq",
+    "w4a16_linear_ref",
+    "w4a16_linear_fp32_ref",
+    "triton_available",
+    "get_device_sm_count",
+    "get_device_arch",
+    "get_autotune_configs",
+    "parse_split_k",
+    "select_decode_tile_config",
+    "select_tiled_gemm_config",
+    "choose_split_k",
+    "w4a16_gemv1_triton",
+    "w4a16_gemv1_grouped_triton",
+    "w4a16_dot_triton",
+    "w4a16_gemm_tiled_triton",
+    "w4a16_linear_triton",
+    "w4a16_linear_op",
+    "W4A16Linear",
+    "W4A16SwiGLU",
+    "quantize_model_w4a16",
+    "quantize_model_w4a16_awq",
+    "module_weight_bytes",
+    "save_w4a16_checkpoint",
+    "load_w4a16_checkpoint",
+    "build_model_skeleton",
+    "repack_awq_to_w4a16",
+    "repack_gptq_to_w4a16",
+    "load_awq_checkpoint",
+    "load_gptq_checkpoint",
+    "Int8StaticKVCache",
+    "CUDAGraphDecoder",
+]

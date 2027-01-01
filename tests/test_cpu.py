@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "1.6.1"
+    assert w4.__version__ == "1.7.0"
 
 
 def test_v160_parse_split_k():
@@ -3208,3 +3208,128 @@ def test_v161_reduce_splitk_cpu_fallback_parity():
             assert y2 is out
             assert torch.equal(y1, ref)
             assert torch.equal(y2, ref)
+
+# ---------------------------------------------------------------------------
+# v1.7.0: Tensor-Core Tiled W4A16 GEMM (M > 16), W4A16SwiGLU & CLI --swiglu
+# ---------------------------------------------------------------------------
+
+
+def test_v170_exports_and_tiled_gemm_config():
+    assert "W4A16SwiGLU" in w4.__all__
+    assert "w4a16_gemm_tiled_triton" in w4.__all__
+    assert "TILED_GEMM_MAX_M" in w4.__all__
+    assert w4.TILED_GEMM_MAX_M >= 512
+
+    c17 = w4.select_tiled_gemm_config(17, 4096, 4096, group_size=128)
+    assert c17["BLOCK_M"] == 16 and c17["BLOCK_K"] == 64
+    c32 = w4.select_tiled_gemm_config(32, 4096, 14336, group_size=128)
+    assert c32["BLOCK_M"] == 32 and c32["BLOCK_N"] == 128 and c32["BLOCK_K"] == 64
+    c64 = w4.select_tiled_gemm_config(64, 896, 4864, group_size=64)
+    assert c64["BLOCK_M"] == 64 and c64["BLOCK_K"] == 64
+    c32_g32 = w4.select_tiled_gemm_config(32, 512, 512, group_size=32)
+    assert c32_g32["BLOCK_K"] == 32 and c32_g32["BLOCK_N"] == 64
+
+
+def test_v170_w4a16_swiglu_from_gate_up_and_bias_cpu():
+    torch.manual_seed(7)
+    for dtype in (torch.float16, torch.bfloat16):
+        for gate_bias, up_bias in ((False, False), (True, True), (True, False), (False, True)):
+            g = torch.nn.Linear(256, 128, bias=gate_bias).to(dtype)
+            u = torch.nn.Linear(256, 128, bias=up_bias).to(dtype)
+            q_g = w4.W4A16Linear.from_linear(g, group_size=128)
+            q_u = w4.W4A16Linear.from_linear(u, group_size=128)
+            fused = w4.W4A16SwiGLU.from_gate_up(g, u, group_size=128)
+            fused_from_q = w4.W4A16SwiGLU.from_gate_up(q_g, q_u, group_size=128)
+
+            assert fused.qweight.shape == (256 // 8, 256)
+            assert fused.scales.shape == (2, 256)
+            assert fused.zeros.shape == (2, 256)
+            assert (fused.bias is not None) == (gate_bias or up_bias)
+            assert torch.equal(fused.qweight, fused_from_q.qweight)
+            assert torch.equal(fused.scales, fused_from_q.scales)
+            assert torch.equal(fused.zeros, fused_from_q.zeros)
+
+            x = torch.randn(3, 4, 256, dtype=dtype)
+            y_fused = fused(x)
+            y_sep = torch.nn.functional.silu(q_g(x)) * q_u(x)
+            assert y_fused.shape == (3, 4, 128)
+            assert y_fused.dtype == dtype
+            assert torch.allclose(y_fused.float(), y_sep.float(), atol=1e-2, rtol=1e-2)
+
+    # Validation errors
+    with pytest.raises(ValueError):
+        w4.W4A16SwiGLU.from_gate_up(torch.nn.Linear(256, 128), torch.nn.Linear(256, 64), group_size=128)
+    with pytest.raises(ValueError):
+        w4.W4A16SwiGLU.from_gate_up(torch.nn.Linear(100, 64), torch.nn.Linear(100, 64), group_size=128)
+
+
+def test_v170_quantize_model_fuse_swiglu_mock_mlp():
+    class MockMLP(torch.nn.Module):
+        def __init__(self, hidden=256, inter=512):
+            super().__init__()
+            self.gate_proj = torch.nn.Linear(hidden, inter, bias=False)
+            self.up_proj = torch.nn.Linear(hidden, inter, bias=False)
+            self.down_proj = torch.nn.Linear(inter, hidden, bias=False)
+
+        def forward(self, x):
+            return self.down_proj(torch.nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    class MockModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = MockMLP()
+            self.lm_head = torch.nn.Linear(256, 128, bias=False)
+
+        def forward(self, x):
+            return self.lm_head(self.mlp(x))
+
+    torch.manual_seed(11)
+    m_base = MockModel().half()
+    import copy
+    m_unfused = copy.deepcopy(m_base)
+    m_fused = copy.deepcopy(m_base)
+
+    m_unfused, rep_u = w4.quantize_model_w4a16(m_unfused, group_size=128, fuse_swiglu=False)
+    m_fused, rep_f = w4.quantize_model_w4a16(m_fused, group_size=128, fuse_swiglu=True)
+
+    assert "n_fused_swiglu" not in rep_u
+    assert rep_f["n_fused_swiglu"] == 1
+    assert rep_f["fused_swiglu"] == ["mlp"]
+    assert isinstance(m_fused.mlp.swiglu, w4.W4A16SwiGLU)
+    assert isinstance(m_fused.mlp.down_proj, w4.W4A16Linear)
+    assert isinstance(m_fused.lm_head, torch.nn.Linear)
+
+    x = torch.randn(2, 5, 256, dtype=torch.float16)
+    with torch.inference_mode():
+        y_u = m_unfused(x)
+        y_f = m_fused(x)
+    assert torch.allclose(y_u.float(), y_f.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_v170_bench_cli_mode_and_swiglu():
+    import w4a16_bench as bench
+
+    p = bench.build_arg_parser()
+    assert p.parse_args([]).swiglu is False
+    assert p.parse_args(["--swiglu", "--batch", "1,4,8,16,32,64"]).swiglu is True
+    assert bench.resolve_kernel_mode(1) == "gemv1"
+    assert bench.resolve_kernel_mode(8) == "dot"
+    assert bench.resolve_kernel_mode(16) == "dot"
+    assert bench.resolve_kernel_mode(32) == "tiled_gemm"
+    assert bench.resolve_kernel_mode(128) == "tiled_gemm"
+    assert bench.resolve_kernel_mode(1024) == "dequant_cublas"
+
+    md = bench.format_markdown_table([{
+        "gpu": "RTX 4060", "dtype": "fp16", "name": "gate_up", "K": 4096, "N": 14336,
+        "M": 64, "mode": "tiled_gemm", "split_k": 1,
+        "w4a16_us": 420.0, "effective_gb_s": 80.0, "eager_us": 500.0, "speedup_vs_eager": 1.19,
+    }])
+    assert "| Mode |" in md and "| tiled_gemm |" in md
+
+    sw_md = bench.format_swiglu_markdown_table([{
+        "gpu": "RTX 4060", "dtype": "fp16", "preset": "llama8b", "K": 4096, "N_inter": 14336,
+        "M": 1, "mode": "gemv1", "fused_us": 260.0, "separate_us": 310.0,
+        "speedup_vs_separate": 1.19, "eager_us": 850.0, "speedup_vs_eager": 3.27,
+    }])
+    assert "| Fused SwiGLU (us) |" in sw_md and "| 1.19x |" in sw_md
+
