@@ -4,6 +4,16 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v2.1.0 (Native On-the-Fly INT8 KV Flash-Decode + Batched `B > 1` Flash-Decode)
+
+- **Native On-the-Fly INT8/UINT8 KV Flash-Decode (`triton_int8_flash_decode_attn`)**: Pure-Triton single-stage + deterministic Split-KV decode attention that reads quantized `int8`/`uint8` KV tensors and dequantizes inside SRAM registers during online FP32 softmax — **zero FP16 KV cache materialization in HBM** (`torch.library.custom_op` + `opcheck` PASS), paired with a fused single-launch `T=1` KV quantize-and-scatter kernel in `Int8StaticLayer`.
+  - **RTX 4060 (`w4a16-bench --int8-flash-decode`, `max_len=2048`)**: **4.08×–31.38×** faster than dequant+`repeat_kv`+SDPA on `qwen0.5b` (`14/2/64`, **46.9% KV VRAM saved**) and **6.12×–138.44×** faster on `llama8b` (`32/8/128`, **48.4% KV VRAM saved**) across `B=1..8, L=128..2048`.
+- **Batched `B > 1` Zero-Copy Flash-Decode (`CUDAGraphDecoder` & `w4a16-serve`)**: Both `triton_flash_decode_attn` and `triton_int8_flash_decode_attn` now accept optional additive `attn_mask` tensors, unlocking zero-copy FP16 and native INT8 Flash-Decode for batched `B > 1` decode (left-padded prompts and continuous-batching `prefill_slot`).
+  - **End-to-end `Qwen/Qwen2.5-0.5B-Instruct` (`fuse_all=True`, RTX 4060, 64 greedy tokens)**:
+    - `B=1, max_cache_len=2048, kv_cache_dtype="int8"`: **64/64 exact match**, **58.20 → 116.22 tok/s (2.00×)** — matching FP16 (`116.67 tok/s`) at **46.9% less KV VRAM** (`12.75 MB` vs `24.00 MB`).
+    - `B=4, max_cache_len=2048, kv_cache_dtype="fp16"`: **256/256 (64/64 per slot) exact match**, **263.63 → 434.32 tok/s (1.65×)**.
+    - `B=4, max_cache_len=2048, kv_cache_dtype="int8"`: **206.57 → 435.74 tok/s (2.11×)** at **46.9% less KV VRAM** (`51.00 MB` vs `96.00 MB`).
+
 ## What's new in v2.0.0 (Zero-Copy GQA Triton Flash-Decode Attention + `w4a16-serve --fuse-all`)
 
 - **Pure-Triton Zero-Copy GQA Flash-Decode Attention (`triton_flash_decode_attn`)**: CUDA-Graph-safe online-softmax decode attention kernel (single-stage + deterministic SM-aware Split-KV for long contexts) reading static `[B, H_kv, max_len, D]` KV caches directly via `q_head // (H_q // H_kv)` with **zero `repeat_kv` HBM copy** and dynamic in-place GPU `cache_lens` (`torch.library.custom_op` + `opcheck` PASS).

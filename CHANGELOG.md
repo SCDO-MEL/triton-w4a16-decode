@@ -2,6 +2,26 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.1.0 (2027-01-01)
+
+- **Native On-the-Fly INT8/UINT8 KV Cache Flash-Decode Attention (`triton_int8_flash_decode_attn`)**:
+  - Pure-Triton single-stage (`_triton_int8_flash_decode_attn_kernel`) and deterministic SM-aware Split-KV (`_triton_int8_flash_decode_splitk_kernel`, reusing `_triton_flash_decode_reduce_kernel`) kernels that read quantized `int8`/`uint8` KV tensors and per-token/per-group `scales` (+ `zeros` in asymmetric mode) directly from HBM and **dequantize inside SRAM registers on the fly** during online FP32 softmax — **zero FP16 KV cache materialization in HBM**, cutting KV memory traffic nearly in half.
+  - Supports `[B, H_q, 1, D]` and `[B, H_q, D]` queries, GQA (`H_q % H_kv == 0`), `fp16`/`bf16`, power-of-2 head dims (`32, 64, 128, 256`), symmetric (`int8`) and asymmetric (`uint8`) modes, optional head-dim grouping (`num_groups`), optional additive `attn_mask`, and clean PyTorch fallback on CPU.
+  - Registered as `torch.ops.w4a16_triton.int8_flash_decode_attn` via `torch.library.custom_op` (passes `torch.library.opcheck`, 120/120 GPU parity + determinism checks across `fp16`/`bf16`, `B=1,4,8`, `L=16..2048` with variable per-batch `cache_lens`, and 4/4 CUDA-Graph capture+replay checks).
+  - Added fused single-launch `_quantize_scatter_kv_t1_kernel` (using IEEE `tl.div_rn` + `rint`, bit-exact vs PyTorch `_quantize_kv`) inside `Int8StaticLayer.update(...)` so `T=1` INT8 KV decode quantizes and scatters K+V in one Triton launch and passes raw `uint8`/`int8` buffers directly to `triton_int8_flash_decode_attn`.
+  - Verified on RTX 4060 (`w4a16-bench --int8-flash-decode`, `fp16`, `max_len=2048` vs dequant + `repeat_kv` + SDPA):
+    - `qwen0.5b` (`14/2/64`, **46.9% KV VRAM saved**): `B=1` **21.5–44.0 µs** (**4.37×–8.95×**), `B=4` **15.4–94.2 µs** (**4.08×–25.13×**), `B=8` **24.6–128.0 µs** (**6.05×–31.38×**) across `L=128..2048`.
+    - `llama8b` (`32/8/128`, **48.4% KV VRAM saved**): `B=1` **24.6–85.5 µs** (**6.12×–21.27×**), `B=4` **25.6–235.5 µs** (**7.70×–70.96×**), `B=8` **42.0–409.6 µs** (**14.20×–138.44×**) across `L=128..2048`.
+- **Batched `B > 1` Zero-Copy Flash-Decode in `CUDAGraphDecoder` & `w4a16-serve`**:
+  - Added optional additive `attn_mask` (`HAS_MASK`) support to both `triton_flash_decode_attn` and `triton_int8_flash_decode_attn`, enabling `CUDAGraphDecoder(..., batch_size > 1, use_flash_decode=True)` (and `w4a16-serve` continuous batching) to run zero-copy Flash-Decode with left-padded prompts, inactive slots, and `prefill_slot` holes.
+  - Registered `"w4a16_flash_decode"` in `transformers.masking_utils.ALL_MASK_ATTENTION_FUNCTIONS` (mirroring `"sdpa"`) and updated `_static_cache_lens` for single-token chunked prefill steps, ensuring bit-exact multi-chunk CUDA-Graph prefill parity.
+- **`w4a16-bench --int8-flash-decode` CLI**:
+  - Added `--int8-flash-decode` to `w4a16-bench` with Markdown tables (`format_int8_flash_decode_markdown_table`, including `KV VRAM Saved`) and JSON report field `int8_flash_decode_results`.
+- **End-to-End `Qwen/Qwen2.5-0.5B-Instruct` (`fuse_all=True`, RTX 4060, `fp16`, 64 greedy tokens)**:
+  - `B=1`, `max_cache_len=2048`, `kv_cache_dtype="int8"`: **64/64 exact greedy match**, **58.20 → 116.22 tok/s (2.00×)** — matching FP16 (`116.67 tok/s`) while cutting KV VRAM by **46.9%** (`24.00 → 12.75 MB`).
+  - `B=4` left-padded batched decode, `kv_cache_dtype="fp16"`: **256/256 (64/64 per slot) exact match**, **330.09 → 437.19 tok/s (1.32×)** at `max_cache_len=1024` and **263.63 → 434.32 tok/s (1.65×)** at `max_cache_len=2048`.
+  - `B=4` left-padded batched decode, `kv_cache_dtype="int8"`: **257.62 → 435.57 tok/s (1.69×)** at `max_cache_len=1024` (`25.50 MB` KV) and **206.57 → 435.74 tok/s (2.11×)** at `max_cache_len=2048` (`51.00 MB` vs `96.00 MB` FP16, **46.9% KV VRAM saved**).
+
 ## v2.0.0 (2027-01-01)
 
 - **Pure-Triton CUDA-Graph-Safe Zero-Copy GQA Flash-Decode Attention (`triton_flash_decode_attn`)**:

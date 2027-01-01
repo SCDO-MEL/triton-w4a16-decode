@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "2.0.0"
+    assert w4.__version__ == "2.1.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "2.0.0"
+    assert w4.__version__ == "2.1.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3733,3 +3733,135 @@ def test_quantize_model_v200_fuse_flash_decode_flag():
     assert "fused_flash_decode" in rep
     if rep["fused_flash_decode"]:
         assert m.config._attn_implementation == "w4a16_flash_decode"
+
+
+# ---------------------------------------------------------------------------
+# v2.1.0: Native on-the-fly INT8 KV Flash-Decode, batched B>1 masked Flash-Decode,
+# and w4a16-bench --int8-flash-decode
+# ---------------------------------------------------------------------------
+
+
+def test_v210_int8_flash_decode_cpu_symmetric_and_asymmetric():
+    torch.manual_seed(210)
+    B, H_q, H_kv, max_len, D = 2, 8, 2, 32, 64
+    q = torch.randn((B, H_q, 1, D), dtype=torch.float32)
+    k_fp = torch.randn((B, H_kv, max_len, D), dtype=torch.float32)
+    v_fp = torch.randn((B, H_kv, max_len, D), dtype=torch.float32)
+    lens = torch.tensor([11, 25], dtype=torch.int32)
+
+    # Symmetric int8 (G=1)
+    ks = (k_fp.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-6)
+    vs = (v_fp.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-6)
+    kq = torch.round(k_fp / ks).clamp(-127, 127).to(torch.int8)
+    vq = torch.round(v_fp / vs).clamp(-127, 127).to(torch.int8)
+
+    out_sym = w4.triton_int8_flash_decode_attn(q, kq, vq, ks, vs, lens)
+    ref_sym = w4._flash_decode_attn_ref(q, kq.float() * ks, vq.float() * vs, lens)
+    assert out_sym.shape == q.shape
+    assert torch.allclose(out_sym, ref_sym, atol=1e-5, rtol=1e-5)
+
+    # 3D query [B, H_q, D]
+    out_3d = w4.triton_int8_flash_decode_attn(q.squeeze(2), kq, vq, ks, vs, lens)
+    assert out_3d.shape == (B, H_q, D)
+    assert torch.allclose(out_3d, ref_sym.squeeze(2), atol=1e-5, rtol=1e-5)
+
+    # Asymmetric uint8 with grouped head-dim (G=2, group_size=32)
+    G = 2
+    GD = D // G
+    kg = k_fp.view(B, H_kv, max_len, G, GD)
+    vg = v_fp.view(B, H_kv, max_len, G, GD)
+    kmin, kmax = kg.amin(dim=-1), kg.amax(dim=-1)
+    vmin, vmax = vg.amin(dim=-1), vg.amax(dim=-1)
+    ks_g = ((kmax - kmin) / 255.0).clamp_min(1e-6)
+    vs_g = ((vmax - vmin) / 255.0).clamp_min(1e-6)
+    kz_g, vz_g = kmin, vmin
+    ku8 = torch.round((kg - kz_g.unsqueeze(-1)) / ks_g.unsqueeze(-1)).clamp(0, 255).to(torch.uint8).view(B, H_kv, max_len, D)
+    vu8 = torch.round((vg - vz_g.unsqueeze(-1)) / vs_g.unsqueeze(-1)).clamp(0, 255).to(torch.uint8).view(B, H_kv, max_len, D)
+
+    out_asym = w4.triton_int8_flash_decode_attn(q, ku8, vu8, ks_g, vs_g, lens, k_zero=kz_g, v_zero=vz_g)
+    ref_asym = w4._int8_flash_decode_attn_ref(q, ku8, vu8, ks_g, vs_g, lens, k_zero=kz_g, v_zero=vz_g)
+    assert torch.allclose(out_asym, ref_asym, atol=1e-5, rtol=1e-5)
+
+
+def test_v210_flash_decode_batched_additive_mask_cpu():
+    torch.manual_seed(211)
+    B, H_q, H_kv, max_len, D = 3, 6, 2, 24, 32
+    q = torch.randn((B, H_q, 1, D), dtype=torch.float32)
+    k = torch.randn((B, H_kv, max_len, D), dtype=torch.float32)
+    v = torch.randn((B, H_kv, max_len, D), dtype=torch.float32)
+    lens = torch.tensor([16, 16, 16], dtype=torch.int32)
+    # Slot 0: left-padded [0, 4) masked; Slot 1: hole [6, 12) masked; Slot 2: all [0, 16) valid
+    mask = torch.full((B, 1, 1, max_len), -65504.0, dtype=torch.float32)
+    mask[0, 0, 0, 4:16] = 0.0
+    mask[1, 0, 0, :6] = 0.0
+    mask[1, 0, 0, 12:16] = 0.0
+    mask[2, 0, 0, :16] = 0.0
+
+    out = w4.triton_flash_decode_attn(q, k, v, lens, attn_mask=mask)
+    # Compare against explicit SDPA with repeat_kv
+    k_rep = k.repeat_interleave(H_q // H_kv, dim=1)
+    v_rep = v.repeat_interleave(H_q // H_kv, dim=1)
+    ref = torch.nn.functional.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=mask)
+    assert torch.allclose(out, ref, atol=1e-5, rtol=1e-5)
+
+    # Same with symmetric int8 KV + additive mask
+    ks = (k.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-6)
+    vs = (v.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-6)
+    kq = torch.round(k / ks).clamp(-127, 127).to(torch.int8)
+    vq = torch.round(v / vs).clamp(-127, 127).to(torch.int8)
+    out_i8 = w4.triton_int8_flash_decode_attn(q, kq, vq, ks, vs, lens, attn_mask=mask)
+    ref_i8 = torch.nn.functional.scaled_dot_product_attention(
+        q,
+        (kq.float() * ks).repeat_interleave(H_q // H_kv, dim=1),
+        (vq.float() * vs).repeat_interleave(H_q // H_kv, dim=1),
+        attn_mask=mask,
+    )
+    assert torch.allclose(out_i8, ref_i8, atol=1e-5, rtol=1e-5)
+
+
+def test_v210_int8_static_cache_native_decode_flag():
+    cache = w4.Int8StaticCache(num_hidden_layers=2, max_cache_len=16, quant_mode="asymmetric")
+    k0 = torch.randn((1, 2, 4, 32), dtype=torch.float16)
+    v0 = torch.randn((1, 2, 4, 32), dtype=torch.float16)
+    # Prefill returns fp16 dequantized tensors even if native decode is disabled
+    ko, vo = cache.update(k0, v0, 0, {"cache_position": torch.arange(4)})
+    assert ko.dtype == torch.float16 and vo.dtype == torch.float16
+
+    # Native decode enabled + kv_length == 1 returns raw uint8 tensors without dequant
+    cache.set_native_int8_decode(True)
+    k1 = torch.randn((1, 2, 1, 32), dtype=torch.float16)
+    v1 = torch.randn((1, 2, 1, 32), dtype=torch.float16)
+    ko1, vo1 = cache.update(k1, v1, 0, {"cache_position": torch.tensor([4])})
+    assert ko1.dtype == torch.uint8 and vo1.dtype == torch.uint8
+    assert ko1.data_ptr() == cache.layers[0].keys_int8.data_ptr()
+    assert vo1.data_ptr() == cache.layers[0].values_int8.data_ptr()
+
+    # Disabling restores fp16 dequant output
+    cache.set_native_int8_decode(False)
+    ko2, vo2 = cache.update(k1, v1, 0, {"cache_position": torch.tensor([5])})
+    assert ko2.dtype == torch.float16 and vo2.dtype == torch.float16
+
+
+def test_v210_int8_flash_decode_validation_and_bench_cli():
+    q = torch.randn((1, 4, 1, 32), dtype=torch.float32)
+    k_i8 = torch.zeros((1, 2, 16, 32), dtype=torch.int8)
+    v_i8 = torch.zeros((1, 2, 16, 32), dtype=torch.int8)
+    ks = torch.ones((1, 2, 16, 1), dtype=torch.float32)
+    vs = torch.ones((1, 2, 16, 1), dtype=torch.float32)
+    lens = torch.tensor([4], dtype=torch.int32)
+    with pytest.raises(ValueError):
+        w4.triton_int8_flash_decode_attn(q, k_i8, v_i8, ks, vs, lens, k_zero=ks, v_zero=None)
+    with pytest.raises(ValueError):
+        w4.triton_int8_flash_decode_attn(q, k_i8.float(), v_i8.float(), ks, vs, lens)
+
+    import w4a16_bench as bench
+    args = bench.build_arg_parser().parse_args(["--int8-flash-decode", "--seq-lens", "128,512"])
+    assert args.int8_flash_decode is True
+    rows = [{
+        "preset": "qwen0.5b", "H_q": 14, "H_kv": 2, "D": 64, "B": 1, "L": 512,
+        "triton_us": 18.2, "pytorch_us": 195.4, "speedup_vs_pytorch": 10.74, "kv_vram_savings_pct": 46.88,
+    }]
+    md = bench.format_int8_flash_decode_markdown_table(rows)
+    assert "INT8 Flash-Decode (us)" in md and "46.9%" in md and "10.74x" in md
+    rep = bench.build_json_report({"gpu": "test"}, [], int8_flash_decode_rows=rows)
+    assert "int8_flash_decode_results" in rep and len(rep["int8_flash_decode_results"]) == 1
