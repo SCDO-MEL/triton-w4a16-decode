@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "1.6.0"
+    assert w4.__version__ == "1.6.1"
 
 
 def test_v160_parse_split_k():
@@ -3072,45 +3072,53 @@ def test_v160_parse_split_k():
 
 
 def test_v160_choose_split_k_multi_gpu_profiles():
-    # High-SM data-center GPUs: H100 (132), A100 (108), L40S (142), RTX 4090 (128)
-    # 8B down_proj (14336x4096, block_n=64 -> 64 N-blocks) needs Split-K to fill 2*SMs
-    assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=132, split_k="auto") == 8  # H100
-    assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=108, split_k="auto") == 4  # A100
-    assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=142, split_k="auto") == 8  # L40S
-    assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=128, split_k="auto") == 4  # 4090
+    # v1.6.1 data-driven heuristic across all 6 GPUs:
+    # High-SM GPUs (sm_count >= 64): H100 (132), A100 (108), L40S (142), RTX 4090 (128)
+    high_sm_gpus = (132, 108, 142, 128)
+    low_sm_gpus = (24, 28)  # RTX 4060 (24 SMs), RTX 3060 (28 SMs)
 
-    # 8B gate_up (4096x14336, block_n=64 -> 224 N-blocks)
-    assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=132, split_k="auto") == 2  # H100
-    assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=108, split_k="auto") == 1  # A100 (224 >= 216)
-    assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=142, split_k="auto") == 2  # L40S
-    assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=128, split_k="auto") == 2  # 4090
+    for sm in high_sm_gpus:
+        # Tall-K / 70B shapes (K >= 8192) -> split_k=8
+        assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=sm, split_k="auto") == 8   # llama8b down
+        assert w4.choose_split_k(4, 18944, 3584, 128, block_n=64, sm_count=sm, split_k="auto") == 8   # qwen7b down
+        assert w4.choose_split_k(1, 8192, 8192, 128, block_n=64, sm_count=sm, split_k="auto") == 8    # llama70b q_proj
+        assert w4.choose_split_k(1, 8192, 28672, 128, block_n=64, sm_count=sm, split_k="auto") == 8   # llama70b gate_up
+        assert w4.choose_split_k(1, 28672, 8192, 128, block_n=64, sm_count=sm, split_k="auto") == 8   # llama70b down_proj
+        assert w4.choose_split_k(8, 28672, 8192, 128, block_n=64, sm_count=sm, split_k="auto") == 8   # llama70b down M=8
 
-    # 7B down_proj (18944x3584, block_n=64 -> 56 N-blocks)
-    assert w4.choose_split_k(4, 18944, 3584, 128, block_n=64, sm_count=132, split_k="auto") == 8
+        # Wide-N batched MLP (K < 8192, M >= 2, N >= 14336, K >= 3584) -> split_k=4
+        assert w4.choose_split_k(4, 4096, 14336, 128, block_n=64, sm_count=sm, split_k="auto") == 4   # llama8b gate_up M=4
+        assert w4.choose_split_k(8, 3584, 18944, 128, block_n=64, sm_count=sm, split_k="auto") == 4   # qwen7b gate_up M=8
 
-    # 70B gate_up (8192x28672, block_n=64 -> 448 N-blocks) already saturates H100/A100
-    assert w4.choose_split_k(1, 8192, 28672, 128, block_n=64, sm_count=132, split_k="auto") == 1
-    assert w4.choose_split_k(1, 8192, 28672, 128, block_n=64, sm_count=108, split_k="auto") == 1
-    # 70B down_proj (28672x8192, block_n=64 -> 128 N-blocks) splits on H100 (target=264)
-    assert w4.choose_split_k(1, 28672, 8192, 128, block_n=64, sm_count=132, split_k="auto") == 4
+        # Small projections & M=1 gate_up (K < 8192) -> split_k=1 (no two-stage overhead regression)
+        assert w4.choose_split_k(1, 4096, 4096, 128, block_n=64, sm_count=sm, split_k="auto") == 1    # llama8b q_proj M=1
+        assert w4.choose_split_k(4, 4096, 4096, 128, block_n=64, sm_count=sm, split_k="auto") == 1    # llama8b q_proj M=4
+        assert w4.choose_split_k(1, 3584, 3584, 128, block_n=64, sm_count=sm, split_k="auto") == 1    # qwen7b q_proj M=1
+        assert w4.choose_split_k(1, 4096, 1024, 128, block_n=64, sm_count=sm, split_k="auto") == 1    # llama8b k_proj M=1
+        assert w4.choose_split_k(1, 3584, 512, 128, block_n=64, sm_count=sm, split_k="auto") == 1     # qwen7b k_proj M=1
+        assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=sm, split_k="auto") == 1   # llama8b gate_up M=1
+        assert w4.choose_split_k(1, 3584, 18944, 128, block_n=64, sm_count=sm, split_k="auto") == 1   # qwen7b gate_up M=1
+        assert w4.choose_split_k(1, 896, 4864, 128, block_n=64, sm_count=sm, split_k="auto") == 1     # qwen0.5b gate_up
 
-    # Consumer GPUs: RTX 4060 (24 SMs, target=48) and RTX 3060 (28 SMs, target=56)
-    # 8B shapes (N>=4096, 64+ N-blocks) stay split_k=1 -> zero overhead/regression
-    assert w4.choose_split_k(1, 4096, 4096, 128, block_n=64, sm_count=24, split_k="auto") == 1
-    assert w4.choose_split_k(1, 4096, 14336, 128, block_n=64, sm_count=24, split_k="auto") == 1
-    assert w4.choose_split_k(1, 14336, 4096, 128, block_n=64, sm_count=28, split_k="auto") == 1
-    # 0.5B down_proj (4864x896, block_n=64 -> 14 N-blocks) uses split_k=4 on 4060/3060
-    assert w4.choose_split_k(4, 4864, 896, 128, block_n=64, sm_count=24, split_k="auto") == 4
-    assert w4.choose_split_k(4, 4864, 896, 128, block_n=64, sm_count=28, split_k="auto") == 4
-    # 0.5B small K (K=896 < 2048) stays split_k=1
-    assert w4.choose_split_k(1, 896, 4864, 128, block_n=64, sm_count=132, split_k="auto") == 1
+    # Consumer / low-SM GPUs (sm_count < 64): always split_k=1 in auto mode -> zero regression
+    for sm in low_sm_gpus:
+        for m, k, n in [
+            (1, 4096, 4096), (1, 4096, 14336), (1, 14336, 4096),
+            (4, 4096, 14336), (4, 4864, 896), (1, 8192, 28672), (1, 28672, 8192),
+        ]:
+            assert w4.choose_split_k(m, k, n, 128, block_n=64, sm_count=sm, split_k="auto") == 1
 
 
 def test_v160_choose_split_k_prefill_alignment_and_explicit():
     # Prefill (M > 16) always returns 1 in auto mode
     assert w4.choose_split_k(32, 14336, 4096, 128, block_n=64, sm_count=132, split_k="auto") == 1
-    # Group-size alignment: K=2048, group_size=256 -> only 8 groups, so max auto split_k is 4 (2*4 <= 8)
-    assert w4.choose_split_k(1, 2048, 512, 256, block_n=64, sm_count=132, split_k="auto") == 4
+    assert w4.choose_split_k(32, 28672, 8192, 128, block_n=64, sm_count=132, split_k="auto") == 1
+    # Group-size alignment clamping: K=8192 with large group_size=1024 -> 8 groups -> max auto split_k is 4 (2*4 <= 8)
+    assert w4.choose_split_k(1, 8192, 8192, 1024, block_n=64, sm_count=132, split_k="auto") == 4
+    # Group-size alignment clamping: K=8192 with group_size=2048 -> 4 groups -> max auto split_k is 2
+    assert w4.choose_split_k(1, 8192, 8192, 2048, block_n=64, sm_count=132, split_k="auto") == 2
+    # Group-size alignment clamping on wide-N batched MLP: K=4096, group_size=1024 -> 4 groups -> clamped to 2
+    assert w4.choose_split_k(4, 4096, 14336, 1024, block_n=64, sm_count=132, split_k="auto") == 2
     # Explicit split_k is respected and clamped to n_groups
     assert w4.choose_split_k(1, 4096, 4096, 128, block_n=64, sm_count=24, split_k=4) == 4
     assert w4.choose_split_k(1, 4096, 4096, 128, block_n=64, sm_count=132, split_k=1) == 1
@@ -3186,3 +3194,17 @@ def test_v160_bench_cli_split_k_and_markdown():
     md = bench.format_markdown_table(rows, include_compile=False)
     assert "| Split-K |" in md
     assert "| 8 |" in md
+
+
+def test_v161_reduce_splitk_cpu_fallback_parity():
+    torch.manual_seed(42)
+    for dtype in (torch.float16, torch.bfloat16):
+        for sk in (2, 4, 8):
+            partial = torch.randn(sk, 3, 128, dtype=torch.float32)
+            ref = partial.sum(dim=0).to(dtype)
+            y1 = w4._reduce_splitk_triton(partial, dtype=dtype)
+            out = torch.empty((3, 128), dtype=dtype)
+            y2 = w4._reduce_splitk_triton(partial, out=out, dtype=dtype)
+            assert y2 is out
+            assert torch.equal(y1, ref)
+            assert torch.equal(y2, ref)

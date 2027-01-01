@@ -2,6 +2,15 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v1.6.1
+
+- **Data-driven `choose_split_k` (`"auto"`) heuristic**: calibrated directly from `v1.6.0` H100 SXM5 and A100 SXM4 Split-K benchmarks:
+  - Consumer / low-SM GPUs (`sm_count < 64`, e.g. RTX 4060, RTX 3060): returns `1` for zero two-stage overhead.
+  - High-SM GPUs (`sm_count >= 64`, e.g. H100, A100, L40S, RTX 4090): targets `split_k=8` on tall-K / 70B shapes (`K >= 8192`, including `llama70b` and 7B/8B `down_proj`, capturing `1.15x–2.45x` wins over `split_k=1`), targets `split_k=4` on wide-N batched MLP (`K < 8192`, `M >= 2`, `N >= 14336`, `K >= 3584`, capturing `1.10x–1.31x` wins on batched `gate_up`), and returns `1` on small projections (`q_proj`, `k_proj`, `M=1` `gate_up`), eliminating the 5–27% two-stage regression on small shapes.
+- **Fused single-pass Triton Split-K reduction kernel (`_w4a16_splitk_reduce_kernel`)**: replaced the two-op `workspace.sum(dim=0).to(out_dtype)` (plus optional `out.copy_`) with a dedicated, static-unrolled FP32->FP16/BF16 Triton reduction kernel (`_reduce_splitk_triton`). 100% bit-deterministic, CUDA-Graph safe, and up to **1.34x faster** end-to-end on RTX 4060 for `split_k=4/8` (`q_proj M=1 sk=8`: `103.24 us` -> `77.15 us`, `gate_up M=4 sk=4`: `351.84 us` -> `323.90 us`).
+- **Hot-path dispatch caching**: added `_DECODE_PLAN_CACHE` and fast-path `_get_device_props` / `parse_split_k` / `w4a16_linear_op` dispatch to eliminate per-token Python dict allocation and repeated heuristic parsing on the decode hot path.
+- **Verification**: 104/104 CPU tests, 120/120 RTX 4060 Split-K parity & determinism cases (0 NaN), 8/8 bit-exact CUDA-Graph capture/replay (`split_k=4,8`, `M=1,4`, `fp16`/`bf16`), `check_fused.py` 64/64 + OPCHECK, `test_checkpoint.py` `ALL_OK True`, and `w4a16-bench` zero-regression verification (`llama8b gate_up bf16 M=1`: `149.5 us`, `3.14x` vs eager).
+
 ## v1.6.0
 
 - **Deterministic two-stage Split-K W4A16 decode kernels**: added `_w4a16_gemv1_splitk_kernel` (`M=1`) and `_w4a16_dot_splitk_kernel` (`2 <= M <= 16`) with contiguous quantization-group-aligned K-slicing and a reusable per-device FP32 `[SPLIT_K, M, N]` workspace buffer (`_get_splitk_workspace`) reduced via `sum(dim=0).to(out_dtype)`. Eliminates `tl.atomic_add` non-determinism and contention while remaining 100% CUDA-Graph capture/replay safe for both `fp16` and `bf16`.

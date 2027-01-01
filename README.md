@@ -4,6 +4,13 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## v1.6.1: Data-Driven Split-K Auto Heuristic & Fused Single-Pass Reduction Kernel
+
+v1.6.1 refines the Split-K decode path using the H100 SXM5 and A100 SXM4 `v1.6.0` benchmark matrix:
+
+- **Calibrated `choose_split_k("auto")`**: on high-SM GPUs (`sm_count >= 64`: H100, A100, L40S, RTX 4090), `"auto"` now picks `split_k=8` for all tall-`K` / 70B shapes (`K >= 8192`, including `llama70b` and 7B/8B `down_proj`, capturing **1.15×–2.45×** over `split_k=1`), `split_k=4` for wide-`N` batched MLP (`M >= 2`, `N >= 14336`, `K >= 3584`), and `split_k=1` for small projections (`q_proj`, `k_proj`, `M=1` `gate_up`) to eliminate two-stage overhead regressions. Consumer GPUs (`sm_count < 64`: RTX 4060, RTX 3060) stay at `split_k=1`.
+- **Fused Triton Split-K reduction (`_w4a16_splitk_reduce_kernel`)**: replaces `workspace.sum(dim=0).to(dtype)` with a single deterministic, CUDA-Graph-safe Triton kernel that unrolls `SPLIT_K` FP32 partial loads in fixed order and stores directly to `fp16`/`bf16` output — cutting end-to-end `split_k=4/8` latency by **25–28 µs** on RTX 4060 (**up to 1.34× faster** than `v1.6.0`), paired with decode plan caching (`_DECODE_PLAN_CACHE`) to minimize Python dispatch overhead.
+
 ## v1.6.0: High-SM Deterministic Split-K Decode Kernel & Cross-Architecture Multi-GPU Benchmark Matrix
 
 v1.6.0 introduces a **deterministic, CUDA-Graph-safe two-stage Split-K W4A16 decode path** (`_w4a16_gemv1_splitk_kernel` for `M=1` and `_w4a16_dot_splitk_kernel` for `2 <= M <= 16`) with an **SM-aware adaptive heuristic (`choose_split_k`)**, an expanded `sm_80` / `sm_89` / `sm_90` autotune config space (`BLOCK_N in {32, 64, 128}`, `num_warps in {4, 8}`, `num_stages in {2, 3, 4}`), and `--split-k auto|1|2|4|8` in `w4a16-bench`.
