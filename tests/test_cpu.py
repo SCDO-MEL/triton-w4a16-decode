@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "2.1.0"
+    assert w4.__version__ == "2.2.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "2.1.0"
+    assert w4.__version__ == "2.2.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3865,3 +3865,146 @@ def test_v210_int8_flash_decode_validation_and_bench_cli():
     assert "INT8 Flash-Decode (us)" in md and "46.9%" in md and "10.74x" in md
     rep = bench.build_json_report({"gpu": "test"}, [], int8_flash_decode_rows=rows)
     assert "int8_flash_decode_results" in rep and len(rep["int8_flash_decode_results"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# v2.2.0: Packed INT4 StaticCache, Native INT4 Flash-Decode, CLI integration
+# ---------------------------------------------------------------------------
+
+
+def test_v220_version_and_exports():
+    assert w4.__version__ == "2.2.0"
+    assert hasattr(w4, "Int4StaticLayer")
+    assert hasattr(w4, "Int4StaticCache")
+    assert hasattr(w4, "Int4StaticKVCache")
+    assert hasattr(w4, "triton_int4_flash_decode_attn")
+    for name in ("Int4StaticLayer", "Int4StaticCache", "triton_int4_flash_decode_attn"):
+        assert name in w4.__all__
+
+
+def test_v220_int4_static_cache_cpu_api_and_vram_savings():
+    for quant_mode in ("asymmetric", "symmetric"):
+        for group_size in (None, 32):
+            cache = w4.Int4StaticCache(
+                num_hidden_layers=2,
+                max_cache_len=16,
+                quant_mode=quant_mode,
+                group_size=group_size,
+            )
+            k0 = torch.randn((2, 2, 4, 64), dtype=torch.float16)
+            v0 = torch.randn((2, 2, 4, 64), dtype=torch.float16)
+            pos0 = torch.arange(4, dtype=torch.long)
+            k_out, v_out = cache.update(k0, v0, layer_idx=0, cache_kwargs={"cache_position": pos0})
+            assert k_out.shape == (2, 2, 16, 64)
+            assert v_out.shape == (2, 2, 16, 64)
+            assert int(cache.get_seq_length(0)) == 4
+
+            # Check packed shape & VRAM savings (68.75% - 75.0% vs FP16)
+            layer0 = cache.layers[0]
+            assert layer0.keys_int4.shape == (2, 2, 16, 32)
+            assert layer0.keys_int4.dtype == torch.uint8
+            saved = 1.0 - (layer0.memory_bytes() / layer0.fp16_equivalent_bytes())
+            assert 0.68 <= saved <= 0.76, f"unexpected INT4 KV savings: {saved:.4f}"
+
+            # Native INT4 decode flag returns packed uint8 for T=1
+            cache.set_native_int4_decode(True)
+            k1 = torch.randn((2, 2, 1, 64), dtype=torch.float16)
+            v1 = torch.randn((2, 2, 1, 64), dtype=torch.float16)
+            k_nat, v_nat = cache.update(
+                k1, v1, layer_idx=0, cache_kwargs={"cache_position": torch.tensor([4], dtype=torch.long)}
+            )
+            assert k_nat.dtype == torch.uint8 and k_nat.shape == (2, 2, 16, 32)
+            assert v_nat.dtype == torch.uint8 and v_nat.shape == (2, 2, 16, 32)
+            assert int(cache.get_seq_length(0)) == 5
+
+            # Rewind & reset
+            w4.rewind_static_cache(cache, 3, zero_from=3)
+            assert int(cache.get_seq_length(0)) == 3
+            assert int(layer0.keys_int4[:, :, 3:, :].abs().sum().item()) == 0
+            cache.reset()
+            assert int(cache.get_seq_length(0)) == 0
+            assert int(layer0.keys_int4.abs().sum().item()) == 0
+
+
+def test_v220_int4_flash_decode_cpu_parity_gqa_and_mask():
+    torch.manual_seed(220)
+    B, H_q, H_kv, max_len, D = 2, 8, 2, 16, 64
+    q = torch.randn((B, H_q, 1, D), dtype=torch.float32)
+    k_fp = torch.randn((B, H_kv, max_len, D), dtype=torch.float32)
+    v_fp = torch.randn((B, H_kv, max_len, D), dtype=torch.float32)
+    lens = torch.tensor([7, 13], dtype=torch.int32)
+
+    for quant_mode in ("asymmetric", "symmetric"):
+        for num_groups in (1, 2):
+            kp, ks, kz = w4._quantize_kv_int4(k_fp, num_groups=num_groups, quant_mode=quant_mode)
+            vp, vs, vz = w4._quantize_kv_int4(v_fp, num_groups=num_groups, quant_mode=quant_mode)
+            out4 = w4.triton_int4_flash_decode_attn(
+                q, kp, vp, ks, vs, lens, k_zero=kz, v_zero=vz
+            )
+            out3 = w4.triton_int4_flash_decode_attn(
+                q.squeeze(2), kp, vp, ks, vs, lens, k_zero=kz, v_zero=vz
+            )
+            assert out4.shape == (B, H_q, 1, D)
+            assert out3.shape == (B, H_q, D)
+            assert torch.allclose(out4.squeeze(2), out3, atol=1e-6, rtol=1e-6)
+
+            # Verify against manual dequant + _flash_decode_attn_ref
+            if quant_mode == "asymmetric":
+                kd = w4._dequant_kv_int4_asym(kp, ks, kz)
+                vd = w4._dequant_kv_int4_asym(vp, vs, vz)
+            else:
+                kd = w4._dequant_kv_int4_sym(kp, ks)
+                vd = w4._dequant_kv_int4_sym(vp, vs)
+            ref = w4._flash_decode_attn_ref(q, kd, vd, lens)
+            assert torch.allclose(out4, ref, atol=1e-6, rtol=1e-6)
+
+            # Masked batched decode (left-padded slot 0)
+            mask = torch.zeros((B, 1, 1, max_len), dtype=torch.float32)
+            mask[0, :, :, :3] = -1e9
+            out_m = w4.triton_int4_flash_decode_attn(
+                q, kp, vp, ks, vs, lens, k_zero=kz, v_zero=vz, attn_mask=mask
+            )
+            ref_m = w4._flash_decode_attn_ref(q, kd, vd, lens, attn_mask=mask)
+            assert torch.allclose(out_m, ref_m, atol=1e-6, rtol=1e-6)
+
+
+def test_v220_int4_flash_decode_validation():
+    q = torch.randn((1, 4, 1, 64), dtype=torch.float32)
+    kp = torch.zeros((1, 2, 8, 32), dtype=torch.uint8)
+    ks = torch.ones((1, 2, 8, 1), dtype=torch.float32)
+    lens = torch.tensor([4], dtype=torch.int32)
+    with pytest.raises(ValueError, match="uint8"):
+        w4.triton_int4_flash_decode_attn(q, kp.to(torch.int8), kp.to(torch.int8), ks, ks, lens)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        w4.triton_int4_flash_decode_attn(q, torch.zeros((1, 2, 8, 16), dtype=torch.uint8), kp, ks, ks, lens)
+    with pytest.raises(ValueError, match="both be provided"):
+        w4.triton_int4_flash_decode_attn(q, kp, kp, ks, ks, lens, k_zero=ks, v_zero=None)
+
+
+def test_v220_serve_and_bench_int4_cli():
+    import w4a16_bench
+    import w4a16_serve
+    serve_args = w4a16_serve.build_arg_parser().parse_args(["--model", "m", "--kv-cache-dtype", "int4"])
+    assert serve_args.kv_cache_dtype == "int4"
+
+    bench_args = w4a16_bench.build_arg_parser().parse_args(["--int4-flash-decode"])
+    assert bench_args.int4_flash_decode is True
+
+    sample_rows = [
+        {
+            "preset": "qwen0.5b",
+            "H_q": 14,
+            "H_kv": 2,
+            "D": 64,
+            "B": 1,
+            "L": 2048,
+            "triton_us": 25.0,
+            "pytorch_us": 400.0,
+            "speedup_vs_pytorch": 16.0,
+            "kv_vram_savings_pct": 71.88,
+        }
+    ]
+    md = w4a16_bench.format_int4_flash_decode_markdown_table(sample_rows)
+    assert "INT4 Flash-Decode (us)" in md and "71.9%" in md and "16.00x" in md
+    rep = w4a16_bench.build_json_report({"gpu": "test"}, [], int4_flash_decode_rows=sample_rows)
+    assert "int4_flash_decode_results" in rep and len(rep["int4_flash_decode_results"]) == 1

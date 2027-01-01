@@ -4,6 +4,20 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v2.2.0 (Packed INT4 Static KV Cache + Native On-the-Fly INT4 KV Flash-Decode)
+
+- **Native Packed INT4 KV Cache (`Int4StaticCache`, `kv_cache_dtype="int4"`)**: Packs 2x 4-bit quantized KV values per `uint8` byte (`[B, H_kv, max_len, D // 2]` uint8 + `fp16`/`bf16` scales & zeros), cutting KV cache VRAM by **68.8%-73.4%** vs FP16 with a fused single-launch `T=1` Triton quantize-pack-scatter kernel (`16/16` bit-exact vs PyTorch reference, 100% CUDA-Graph safe).
+- **Native On-the-Fly INT4 KV Flash-Decode (`triton_int4_flash_decode_attn`)**: Pure-Triton single-stage + deterministic Split-KV decode attention that reads packed 4-bit K/V directly from HBM and unpacks + dequantizes inside SRAM registers during online FP32 softmax — **zero FP16 KV materialization** (`torch.library.custom_op` + `opcheck` PASS, supports `B=1` & masked `B>1` batched decode).
+  - **RTX 4060 (`w4a16-bench --int4-flash-decode`, `max_len=2048`)**: **4.24x-43.44x** faster than dequant+`repeat_kv`+SDPA on `qwen0.5b` (`14/2/64`, **71.9% KV VRAM saved**) and **9.06x-379.14x** faster on `llama8b` (`32/8/128`, **73.4% KV VRAM saved**) across `B=1..8, L=128..2048`.
+- **End-to-end `Qwen/Qwen2.5-0.5B-Instruct` (`fuse_all=True`, RTX 4060, `max_cache_len=2048`)**:
+  - `B=1, kv_cache_dtype="int4"`: **47.92 -> 114.47 tok/s (2.39x)** vs Dequant+SDPA INT4 (`116.62 tok/s` FP16) at **71.88% less KV VRAM** (`6.75 MiB` vs `24.00 MiB`).
+  - `B=4, kv_cache_dtype="int4"`: **153.28 -> 426.62 tok/s (2.78x)** vs Dequant+SDPA INT4 (`431.35 tok/s` FP16) at **71.88% less KV VRAM** (`27.00 MiB` vs `96.00 MiB`).
+
+```bash
+w4a16-serve --model Qwen/Qwen2.5-0.5B-Instruct --fuse-all --kv-cache-dtype int4 --max-cache-len 2048
+w4a16-bench --preset llama8b --batch 1,4,8 --int4-flash-decode --seq-lens 128,512,1024,2048
+```
+
 ## What's new in v2.1.0 (Native On-the-Fly INT8 KV Flash-Decode + Batched `B > 1` Flash-Decode)
 
 - **Native On-the-Fly INT8/UINT8 KV Flash-Decode (`triton_int8_flash_decode_attn`)**: Pure-Triton single-stage + deterministic Split-KV decode attention that reads quantized `int8`/`uint8` KV tensors and dequantizes inside SRAM registers during online FP32 softmax — **zero FP16 KV cache materialization in HBM** (`torch.library.custom_op` + `opcheck` PASS), paired with a fused single-launch `T=1` KV quantize-and-scatter kernel in `Int8StaticLayer`.

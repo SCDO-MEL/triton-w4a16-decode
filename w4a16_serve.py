@@ -1,6 +1,6 @@
 """Zero-extra-dependency OpenAI-compatible local streaming server for w4a16-triton.
 
-Wraps CUDAGraphDecoder (W4A16 + StaticCache / Int8StaticCache + CUDA Graph) in a
+Wraps CUDAGraphDecoder (W4A16 + StaticCache / Int8StaticCache / Int4StaticCache + CUDA Graph) in a
 pure-stdlib ThreadingHTTPServer exposing:
   GET  /health
   GET  /v1/models
@@ -2689,7 +2689,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cache-len", type=int, default=2048, help="Static KV cache length")
     p.add_argument(
         "--kv-cache-dtype",
-        choices=["fp16", "int8"],
+        choices=["fp16", "int8", "int4"],
         default="fp16",
         help="KV cache dtype (default: fp16)",
     )

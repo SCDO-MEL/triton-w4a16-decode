@@ -2,6 +2,25 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.2.0 (2027-01-02)
+
+- **Native Packed INT4 Static KV Cache (`Int4StaticCache` / `Int4StaticLayer` / `kv_cache_dtype="int4"`)**:
+  - Packs **2x 4-bit quantized KV values per `uint8` byte** (`[B, H_kv, max_len, D // 2]` uint8, even-low / odd-high nibble layout) with per-token or per-group (`kv_group_size`) asymmetric (`0..15` + `scale` + `zero`) or offset-binary symmetric (`-7..7` stored as `+8`) quantization, cutting KV cache VRAM by **68.8%-73.4%** vs FP16 while remaining 100% CUDA-Graph safe and API-compatible with `StaticCache` / `Int8StaticCache`.
+  - Added fused single-launch `_quantize_scatter_kv_int4_t1_kernel` (IEEE `tl.div_rn` + `rint`, **16/16 bit-exact** vs PyTorch `_quantize_kv_int4`) inside `Int4StaticLayer.update(...)` so `T=1` decode quantizes, packs, and scatters K+V+scales+zeros in one Triton launch and passes raw packed `uint8` buffers directly to `triton_int4_flash_decode_attn`.
+- **Native On-the-Fly INT4 KV Flash-Decode Attention (`triton_int4_flash_decode_attn`)**:
+  - Pure-Triton single-stage (`_triton_int4_flash_decode_attn_kernel`) and deterministic SM-aware Split-KV (`_triton_int4_flash_decode_splitk_kernel`, reusing `_triton_flash_decode_reduce_kernel`) kernels reading packed `[B, H_kv, max_len, D // 2]` uint8 K/V directly from HBM and **unpacking + dequantizing 4-bit nibbles inside SRAM registers on the fly** during online FP32 softmax — zero FP16 KV cache materialization in HBM.
+  - Supports `[B, H_q, 1, D]` and `[B, H_q, D]` queries, GQA (`H_q % H_kv == 0`), `fp16`/`bf16`, `D in (32, 64, 128, 256)`, asymmetric & symmetric modes, optional head-dim grouping, optional additive `attn_mask` (`HAS_MASK`) for `B > 1` batched decode, and clean PyTorch fallback on CPU.
+  - Registered as `torch.ops.w4a16_triton.int4_flash_decode_attn` via `torch.library.custom_op` (**4/4 `torch.library.opcheck`**, **192/192** GPU parity + determinism checks with `max_err_fp16=0.000488`, `max_err_bf16=0.003906`, and **4/4** CUDA-Graph capture+replay checks).
+  - Verified on RTX 4060 (`w4a16-bench --int4-flash-decode`, `fp16`, `max_len=2048` vs dequant + `repeat_kv` + SDPA):
+    - `qwen0.5b` (`14/2/64`, **71.9% KV VRAM saved**): `B=1` **23.6-55.3 us** (**4.67x-10.91x**), `B=4` **24.6-122.9 us** (**4.24x-21.35x**), `B=8` **25.6-208.9 us** (**5.34x-43.44x**) across `L=128..2048`.
+    - `llama8b` (`32/8/128`, **73.4% KV VRAM saved**): `B=1` **25.6-96.3 us** (**9.06x-33.80x**), `B=4` **33.8-267.8 us** (**35.45x-281.29x**), `B=8` **50.2-503.8 us** (**37.76x-379.14x**) across `L=128..2048`.
+- **End-to-End Integration (`CUDAGraphDecoder`, `w4a16-serve`, `w4a16-bench`)**:
+  - Wired `kv_cache_dtype="int4"` into `CUDAGraphDecoder` (routing `"w4a16_flash_decode"` directly to `triton_int4_flash_decode_attn` for both `B=1` and `B>1`), `w4a16-serve --kv-cache-dtype int4`, and `w4a16-bench --int4-flash-decode` (with `KV VRAM Saved` column and JSON field `int4_flash_decode_results`).
+  - End-to-end `Qwen/Qwen2.5-0.5B-Instruct` (`fuse_all=True`, RTX 4060, `fp16`, `max_cache_len=2048`, 64 greedy tokens):
+    - `B=1, kv_cache_dtype="int4"`: **47.92 -> 114.47 tok/s (2.39x)** vs Dequant+SDPA INT4 (matching FP16 `116.62 tok/s` while cutting KV VRAM by **71.88%**, `24.00 -> 6.75 MiB`; Layer 0 attention max diff `0.000015` vs Dequant+SDPA; `kv_group_size=32` gives `113.98 tok/s` at **68.75%** saved, `24.00 -> 7.50 MiB`).
+    - `B=4` left-padded, `kv_cache_dtype="int4"`: **153.28 -> 426.62 tok/s (2.78x)** vs Dequant+SDPA INT4 (matching FP16 `431.35 tok/s` while cutting KV VRAM by **71.88%**, `96.00 -> 27.00 MiB`).
+- **Tests**: `132/132` CPU unit tests (`pytest tests/test_cpu.py`), `192/192` GPU parity & determinism checks, `16/16` bit-exact `T=1` quantize-pack-scatter checks, `4/4` `opcheck`, `4/4` CUDA-Graph, `check_fused.py`, and `test_checkpoint.py` (`ALL_OK True`).
+
 ## v2.1.0 (2027-01-01)
 
 - **Native On-the-Fly INT8/UINT8 KV Cache Flash-Decode Attention (`triton_int8_flash_decode_attn`)**:
