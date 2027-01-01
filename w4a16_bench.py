@@ -33,6 +33,19 @@ PRESETS: dict[str, list[tuple[str, int, int]]] = {
 }
 
 
+
+QKV_PRESETS: dict[str, tuple[int, int, int, int, bool]] = {
+    "qwen0.5b": (896, 896, 128, 128, True),
+    "qwen7b": (3584, 3584, 512, 512, True),
+    "llama8b": (4096, 4096, 1024, 1024, False),
+}
+
+RMSNORM_PRESETS: dict[str, int] = {
+    "qwen0.5b": 896,
+    "qwen7b": 3584,
+    "llama8b": 4096,
+}
+
 def parse_shapes(shapes_str: str) -> list[tuple[str, int, int]]:
     """Parse comma-separated KxN or label:KxN shape specs."""
     out: list[tuple[str, int, int]] = []
@@ -217,7 +230,77 @@ def format_swiglu_markdown_table(rows: Sequence[dict]) -> str:
     return chr(10).join(lines)
 
 
-def build_json_report(meta: dict, rows: Sequence[dict], swiglu_rows: Sequence[dict] | None = None) -> dict:
+def format_qkv_markdown_table(rows: Sequence[dict]) -> str:
+    """Render W4A16QKV vs 3 separate W4A16Linear vs dense eager rows as Markdown."""
+    headers = [
+        "GPU",
+        "Dtype",
+        "QKV (K->Q+K+V)",
+        "M",
+        "Mode",
+        "Fused QKV (us)",
+        "Separate 3x W4A16 (us)",
+        "vs Separate",
+        "Eager Dense (us)",
+        "vs Eager",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for r in rows:
+        cols = [
+            str(r["gpu"]),
+            str(r["dtype"]),
+            f"{r['preset']} ({r['K']}->{r['q_dim']}+{r['k_dim']}+{r['v_dim']})",
+            str(r["M"]),
+            str(r["mode"]),
+            f"{r['fused_us']:.1f}",
+            f"{r['separate_us']:.1f}",
+            f"{r['speedup_vs_separate']:.2f}x",
+            f"{r['eager_us']:.1f}",
+            f"{r['speedup_vs_eager']:.2f}x",
+        ]
+        lines.append("| " + " | ".join(cols) + " |")
+    return chr(10).join(lines)
+
+
+def format_rmsnorm_markdown_table(rows: Sequence[dict]) -> str:
+    """Render Triton RMSNorm vs PyTorch RMSNorm benchmark rows as Markdown."""
+    headers = [
+        "GPU",
+        "Dtype",
+        "Hidden (H)",
+        "M",
+        "Triton RMSNorm (us)",
+        "PyTorch RMSNorm (us)",
+        "Speedup",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for r in rows:
+        cols = [
+            str(r["gpu"]),
+            str(r["dtype"]),
+            f"{r['preset']} ({r['H']})",
+            str(r["M"]),
+            f"{r['triton_us']:.1f}",
+            f"{r['pytorch_us']:.1f}",
+            f"{r['speedup_vs_pytorch']:.2f}x",
+        ]
+        lines.append("| " + " | ".join(cols) + " |")
+    return chr(10).join(lines)
+
+
+def build_json_report(
+    meta: dict,
+    rows: Sequence[dict],
+    swiglu_rows: Sequence[dict] | None = None,
+    qkv_rows: Sequence[dict] | None = None,
+    rmsnorm_rows: Sequence[dict] | None = None,
+) -> dict:
     """Build structured JSON report payload."""
     payload = {
         "meta": dict(meta),
@@ -225,6 +308,10 @@ def build_json_report(meta: dict, rows: Sequence[dict], swiglu_rows: Sequence[di
     }
     if swiglu_rows is not None:
         payload["swiglu_results"] = [dict(r) for r in swiglu_rows]
+    if qkv_rows is not None:
+        payload["qkv_results"] = [dict(r) for r in qkv_rows]
+    if rmsnorm_rows is not None:
+        payload["rmsnorm_results"] = [dict(r) for r in rmsnorm_rows]
     return payload
 
 
@@ -367,6 +454,90 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                 del g_lin, u_lin, wg_dense, wu_dense, q_gate, q_up, q_fused
                 torch.cuda.empty_cache()
 
+    qkv_rows: list[dict] | None = None
+    if getattr(args, "qkv", False):
+        qkv_rows = []
+        if args.preset in QKV_PRESETS:
+            qk, qq, qk_d, qv_d, q_bias = QKV_PRESETS[args.preset]
+            qkv_specs = [(args.preset, qk, qq, qk_d, qv_d, q_bias)]
+        else:
+            qkv_specs = [(lbl, kk, nn, max(128, nn // 4), max(128, nn // 4), False) for (lbl, kk, nn) in shapes]
+        with torch.inference_mode():
+            for preset_lbl, k, q_dim, k_dim, v_dim, has_bias in qkv_specs:
+                q_lin = torch.nn.Linear(k, q_dim, bias=has_bias, device="cuda", dtype=torch_dtype)
+                k_lin = torch.nn.Linear(k, k_dim, bias=has_bias, device="cuda", dtype=torch_dtype)
+                v_lin = torch.nn.Linear(k, v_dim, bias=has_bias, device="cuda", dtype=torch_dtype)
+                torch.nn.init.normal_(q_lin.weight, std=0.02)
+                torch.nn.init.normal_(k_lin.weight, std=0.02)
+                torch.nn.init.normal_(v_lin.weight, std=0.02)
+                wq_d, wk_d, wv_d = q_lin.weight.detach().clone(), k_lin.weight.detach().clone(), v_lin.weight.detach().clone()
+                bq_d = q_lin.bias.detach().clone() if has_bias else None
+                bk_d = k_lin.bias.detach().clone() if has_bias else None
+                bv_d = v_lin.bias.detach().clone() if has_bias else None
+                q_mod = w4.W4A16Linear.from_linear(q_lin, group_size=group_size, split_k=split_k_mode).to("cuda")
+                k_mod = w4.W4A16Linear.from_linear(k_lin, group_size=group_size, split_k=split_k_mode).to("cuda")
+                v_mod = w4.W4A16Linear.from_linear(v_lin, group_size=group_size, split_k=split_k_mode).to("cuda")
+                qkv_fused = w4.W4A16QKV.from_linears(q_lin, k_lin, v_lin, group_size=group_size, split_k=split_k_mode).to("cuda")
+                for m in batches:
+                    x = torch.randn((m, k), device="cuda", dtype=torch_dtype)
+                    fused_us = _bench_cuda_fn(lambda: qkv_fused(x), args.warmup, args.iters)
+                    sep_us = _bench_cuda_fn(lambda: (q_mod(x), k_mod(x), v_mod(x)), args.warmup, args.iters)
+                    eager_us = _bench_cuda_fn(
+                        lambda: (F.linear(x, wq_d, bq_d), F.linear(x, wk_d, bk_d), F.linear(x, wv_d, bv_d)),
+                        args.warmup, args.iters,
+                    )
+                    qkv_rows.append({
+                        "gpu": gpu_name,
+                        "dtype": args.dtype,
+                        "preset": preset_lbl,
+                        "K": k,
+                        "q_dim": q_dim,
+                        "k_dim": k_dim,
+                        "v_dim": v_dim,
+                        "bias": has_bias,
+                        "M": m,
+                        "mode": resolve_kernel_mode(m, group_size=group_size),
+                        "fused_us": round(fused_us, 3),
+                        "separate_us": round(sep_us, 3),
+                        "speedup_vs_separate": round(sep_us / fused_us, 3) if fused_us > 0 else 0.0,
+                        "eager_us": round(eager_us, 3),
+                        "speedup_vs_eager": round(eager_us / fused_us, 3) if fused_us > 0 else 0.0,
+                    })
+                del q_lin, k_lin, v_lin, wq_d, wk_d, wv_d, q_mod, k_mod, v_mod, qkv_fused
+                torch.cuda.empty_cache()
+
+    rmsnorm_rows: list[dict] | None = None
+    if getattr(args, "rmsnorm", False):
+        rmsnorm_rows = []
+        if args.preset in RMSNORM_PRESETS:
+            rms_specs = [(args.preset, RMSNORM_PRESETS[args.preset])]
+        else:
+            seen_h: list[tuple[str, int]] = []
+            for lbl, kk, _ in shapes:
+                if all(hh != kk for _, hh in seen_h):
+                    seen_h.append((lbl, kk))
+            rms_specs = seen_h
+        with torch.inference_mode():
+            for preset_lbl, h_dim in rms_specs:
+                w_norm = torch.ones(h_dim, device="cuda", dtype=torch_dtype)
+                eps = 1e-6
+                for m in batches:
+                    x = torch.randn((m, h_dim), device="cuda", dtype=torch_dtype)
+                    tri_us = _bench_cuda_fn(lambda: w4.triton_rms_norm(x, w_norm, eps), args.warmup, args.iters)
+                    pt_us = _bench_cuda_fn(lambda: w4._rms_norm_ref(x, w_norm, eps), args.warmup, args.iters)
+                    rmsnorm_rows.append({
+                        "gpu": gpu_name,
+                        "dtype": args.dtype,
+                        "preset": preset_lbl,
+                        "H": h_dim,
+                        "M": m,
+                        "triton_us": round(tri_us, 3),
+                        "pytorch_us": round(pt_us, 3),
+                        "speedup_vs_pytorch": round(pt_us / tri_us, 3) if tri_us > 0 else 0.0,
+                    })
+                del w_norm
+                torch.cuda.empty_cache()
+
     meta = {
         "gpu": gpu_name,
         "sm_count": sm_count,
@@ -381,11 +552,19 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         "triton_available": w4.triton_available(),
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    report = build_json_report(meta, rows, swiglu_rows=swiglu_rows)
+    report = build_json_report(
+        meta, rows, swiglu_rows=swiglu_rows, qkv_rows=qkv_rows, rmsnorm_rows=rmsnorm_rows,
+    )
     print(format_markdown_table(rows, include_compile=bool(args.compare_compile)))
     if swiglu_rows:
         print()
         print(format_swiglu_markdown_table(swiglu_rows))
+    if qkv_rows:
+        print()
+        print(format_qkv_markdown_table(qkv_rows))
+    if rmsnorm_rows:
+        print()
+        print(format_rmsnorm_markdown_table(rmsnorm_rows))
 
     if args.json:
         out_path = os.path.abspath(args.json)
@@ -457,6 +636,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--swiglu",
         action="store_true",
         help="Also benchmark fused W4A16SwiGLU vs separate gate_proj + up_proj + SiLU",
+    )
+    p.add_argument(
+        "--qkv",
+        action="store_true",
+        help="Also benchmark fused W4A16QKV vs 3 separate W4A16Linear Q/K/V projections",
+    )
+    p.add_argument(
+        "--rmsnorm",
+        action="store_true",
+        help="Also benchmark Triton RMSNorm vs PyTorch FP32-variance RMSNorm",
     )
     p.add_argument(
         "--json",

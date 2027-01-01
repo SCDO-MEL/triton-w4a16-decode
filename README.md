@@ -4,6 +4,21 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v1.8.0 (Fused `W4A16QKV` + Pure-Triton `RMSNorm`)
+
+- **Fused `W4A16QKV` (`fuse_qkv=True`)**: Packs `q_proj`, `k_proj`, and `v_proj` into one contiguous W4A16 projection (GQA + optional per-projection biases + zero-copy `torch.split` + checkpoint save/reload). On RTX 4060 (`fp16`): **1.70×–2.04×** vs 3× separate `W4A16Linear` on `qwen0.5b` (`896→896+128+128`) and **1.87×–2.42×** on `llama8b` (`4096→4096+1024+1024`, **2.54×–2.98×** vs dense eager).
+- **Pure-Triton `RMSNorm` (`triton_rms_norm`, `W4A16RMSNorm`, `fuse_rmsnorm=True`)**: Single-pass CUDA-Graph-safe Triton kernel registered via `torch.library.custom_op` (`opcheck` PASS, bit-exact `0/17,920` diff vs `Qwen2RMSNorm`). On RTX 4060 (`fp16`): **3.78×–4.11×** faster than PyTorch on `H=896` (`9.2 µs`) and **3.30×–4.76×** faster on `H=4096` (`9.2–10.8 µs`).
+- **End-to-end `Qwen2.5-0.5B-Instruct` on RTX 4060** (`fuse_swiglu=True, fuse_qkv=True, fuse_rmsnorm=True`): **64/64 exact greedy match**, eager **30.05 → 39.75 tok/s (1.32×)**, CUDA-Graph **80.86 → 111.73 tok/s (1.38×)**.
+- **`w4a16-bench` CLI**: Added `--qkv` and `--rmsnorm` benchmark modes.
+
+```python
+from w4a16_triton import quantize_model_w4a16
+
+model, report = quantize_model_w4a16(
+    model, group_size=128, fuse_swiglu=True, fuse_qkv=True, fuse_rmsnorm=True
+)
+```
+
 ## v1.7.0: Tensor-Core Tiled W4A16 GEMM (`M > 16`) & Fused `W4A16SwiGLU` MLP
 
 v1.7.0 closes the `M > 16` prefill / speculative-verification / high-concurrency gap and adds a fused SwiGLU MLP front-end:

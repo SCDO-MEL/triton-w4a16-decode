@@ -49,7 +49,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -964,6 +964,30 @@ if _HAS_TRITON:
         )
 
 
+
+    @triton.jit
+    def _triton_rms_norm_kernel(
+        x_ptr,
+        w_ptr,
+        y_ptr,
+        stride_xm,
+        stride_ym,
+        H: tl.constexpr,
+        eps,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK_SIZE)
+        mask = cols < H
+        x = tl.load(x_ptr + row * stride_xm + cols, mask=mask, other=0.0)
+        x_f32 = x.to(tl.float32)
+        mean_sq = tl.sum(x_f32 * x_f32, axis=0) / H
+        rstd = 1.0 / tl.sqrt(mean_sq + eps)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0)
+        y = (x_f32 * rstd).to(x.dtype) * w.to(x.dtype)
+        tl.store(y_ptr + row * stride_ym + cols, y, mask=mask)
+
+
 def _reduce_splitk_triton(
     partial: torch.Tensor,
     out: torch.Tensor | None = None,
@@ -1480,6 +1504,130 @@ def w4a16_linear_op(x, qweight, scales, zeros, group_size: int = GROUP_SIZE, inp
     return y.reshape(*x.shape[:-1], qweight.shape[1])
 
 
+
+def _rms_norm_ref(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Reference FP32-variance RMSNorm matching Qwen2RMSNorm / LlamaRMSNorm."""
+    input_dtype = x.dtype
+    x_f32 = x.to(torch.float32)
+    variance = x_f32.pow(2).mean(-1, keepdim=True)
+    normed = x_f32 * torch.rsqrt(variance + eps)
+    return normed.to(input_dtype) * weight.to(input_dtype)
+
+
+def _rms_norm_impl(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Dispatch RMSNorm to the Triton kernel on CUDA or pure-PyTorch reference on CPU."""
+    H = x.shape[-1]
+    if weight.ndim != 1 or weight.shape[0] != H:
+        raise ValueError(f"weight must be 1D of length {H}, got shape {tuple(weight.shape)}")
+    M = x.numel() // H
+    if M == 0:
+        return x.new_empty(x.shape)
+    if (
+        (not _HAS_TRITON)
+        or (not x.is_cuda)
+        or (not weight.is_cuda)
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or H > 32768
+    ):
+        return _rms_norm_ref(x, weight, eps)
+    x2 = x.reshape(M, H)
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    w = weight if weight.is_contiguous() else weight.contiguous()
+    if w.dtype != x2.dtype:
+        w = w.to(x2.dtype)
+    y2 = torch.empty_like(x2)
+    block_size = triton.next_power_of_2(H)
+    if block_size <= 1024:
+        num_warps = 4
+    elif block_size <= 4096:
+        num_warps = 8
+    else:
+        num_warps = 16
+    _triton_rms_norm_kernel[(M,)](
+        x2, w, y2,
+        x2.stride(0), y2.stride(0),
+        H=H,
+        eps=float(eps),
+        BLOCK_SIZE=block_size,
+        num_warps=num_warps,
+    )
+    return y2.reshape(x.shape)
+
+
+def _register_rms_norm_op():
+    if getattr(torch.library, "custom_op", None) is None:  # pragma: no cover
+        return None
+
+    @torch.library.custom_op("w4a16_triton::rms_norm", mutates_args=())
+    def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        return _rms_norm_impl(x, weight, eps)
+
+    @rms_norm.register_fake
+    def _(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        torch._check(weight.ndim == 1)
+        torch._check(x.shape[-1] == weight.shape[0])
+        return x.new_empty(x.shape)
+
+    return rms_norm
+
+
+_RMS_NORM_OP = _register_rms_norm_op()
+
+
+def triton_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """CUDA-Graph-safe, torch.compile-opaque RMSNorm (Triton on CUDA, PyTorch on CPU)."""
+    if _RMS_NORM_OP is not None:
+        return torch.ops.w4a16_triton.rms_norm(x, weight, float(eps))
+    return _rms_norm_impl(x, weight, float(eps))
+
+
+class W4A16RMSNorm(nn.Module):
+    """Drop-in CUDA-Graph-safe Triton RMSNorm replacing Qwen2RMSNorm / LlamaRMSNorm."""
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6, dtype: torch.dtype = torch.float16, device=None):
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.variance_epsilon = float(eps)
+        self.weight = nn.Parameter(torch.ones(self.hidden_size, dtype=dtype, device=device))
+
+    @property
+    def eps(self) -> float:
+        return self.variance_epsilon
+
+    @classmethod
+    @torch.no_grad()
+    def from_module(cls, mod: nn.Module) -> "W4A16RMSNorm":
+        if not hasattr(mod, "weight") or mod.weight is None or mod.weight.ndim != 1:
+            raise ValueError("module must have a 1D weight tensor")
+        eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-6)))
+        w = mod.weight.detach()
+        out = cls(w.shape[0], eps=eps, dtype=w.dtype, device=w.device)
+        out.weight.data.copy_(w)
+        return out
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return triton_rms_norm(hidden_states, self.weight, self.variance_epsilon)
+
+    def extra_repr(self) -> str:
+        return f"({self.hidden_size},), eps={self.variance_epsilon}"
+
+
+def _is_fusable_rmsnorm(mod: nn.Module) -> bool:
+    if isinstance(mod, W4A16RMSNorm):
+        return False
+    cls_name = type(mod).__name__
+    if not cls_name.endswith("RMSNorm"):
+        return False
+    if "Gemma" in cls_name:
+        return False
+    w = getattr(mod, "weight", None)
+    if not isinstance(w, (nn.Parameter, torch.Tensor)) or w.ndim != 1:
+        return False
+    if getattr(mod, "bias", None) is not None:
+        return False
+    return True
+
 class W4A16Linear(nn.Module):
     """Drop-in replacement for nn.Linear with group-wise INT4 weights.
 
@@ -1808,18 +1956,271 @@ def _is_fusable_swiglu_mlp(mod: nn.Module, prefix: str, group_size: int, skip_mo
     return True
 
 
+
+class W4A16QKV(nn.Module):
+    """Fused W4A16 Q/K/V attention projection (supports MHA, GQA, and per-projection biases)."""
+
+    def __init__(
+        self,
+        in_features: int,
+        q_dim: int,
+        k_dim: int,
+        v_dim: int,
+        bias: bool = False,
+        group_size: int = GROUP_SIZE,
+        dtype: torch.dtype = torch.float16,
+        device=None,
+        prefill_threshold: int = PREFILL_M_THRESHOLD,
+        input_scale: torch.Tensor | None = None,
+        split_k: int | str = "auto",
+        use_tiled_gemm: bool = True,
+        tiled_gemm_max_m: int = TILED_GEMM_MAX_M,
+    ):
+        super().__init__()
+        if in_features % group_size != 0 or group_size % 8 != 0:
+            raise ValueError(f"in_features={in_features} must be divisible by group_size={group_size} (mult of 8)")
+        if q_dim <= 0 or k_dim <= 0 or v_dim <= 0:
+            raise ValueError(f"q_dim, k_dim, v_dim must be positive, got {(q_dim, k_dim, v_dim)}")
+        self.in_features = int(in_features)
+        self.q_dim = int(q_dim)
+        self.k_dim = int(k_dim)
+        self.v_dim = int(v_dim)
+        self.out_features = self.q_dim + self.k_dim + self.v_dim
+        self.group_size = int(group_size)
+        self.prefill_threshold = int(prefill_threshold)
+        self.split_k = parse_split_k(split_k)
+        self.use_tiled_gemm = bool(use_tiled_gemm)
+        self.tiled_gemm_max_m = int(tiled_gemm_max_m)
+        self.fuse_input_scale = True
+        total_n = self.out_features
+        self.register_buffer("qweight", torch.zeros(self.in_features // 8, total_n, dtype=torch.int32, device=device))
+        self.register_buffer("scales", torch.zeros(self.in_features // self.group_size, total_n, dtype=dtype, device=device))
+        self.register_buffer("zeros", torch.zeros(self.in_features // self.group_size, total_n, dtype=dtype, device=device))
+        if input_scale is not None:
+            self.register_buffer("input_scale", input_scale.detach().to(device=device, dtype=dtype).contiguous())
+        else:
+            self.register_buffer("input_scale", None)
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(total_n, dtype=dtype, device=device))
+        else:
+            self.register_parameter("bias", None)
+
+    @classmethod
+    @torch.no_grad()
+    def from_linears(
+        cls,
+        q_proj: nn.Module,
+        k_proj: nn.Module,
+        v_proj: nn.Module,
+        group_size: int = GROUP_SIZE,
+        split_k: int | str = "auto",
+    ) -> "W4A16QKV":
+        """Build a fused W4A16QKV from three nn.Linear or three W4A16Linear modules."""
+        if isinstance(q_proj, nn.Linear) and isinstance(k_proj, nn.Linear) and isinstance(v_proj, nn.Linear):
+            K = q_proj.in_features
+            if k_proj.in_features != K or v_proj.in_features != K:
+                raise ValueError(f"q/k/v in_features must match: got {K}, {k_proj.in_features}, {v_proj.in_features}")
+            if K % group_size != 0:
+                raise ValueError(f"in_features={K} must be divisible by group_size={group_size}")
+            q_dim, k_dim, v_dim = q_proj.out_features, k_proj.out_features, v_proj.out_features
+            wq, wk, wv = q_proj.weight.detach(), k_proj.weight.detach(), v_proj.weight.detach()
+            dtype = wq.dtype if wq.dtype in (torch.float16, torch.bfloat16) else torch.float16
+            qw_q, s_q, z_q = quantize_int4_groupwise(wq.to(dtype).t().contiguous(), group_size)
+            qw_k, s_k, z_k = quantize_int4_groupwise(wk.to(dtype).t().contiguous(), group_size)
+            qw_v, s_v, z_v = quantize_int4_groupwise(wv.to(dtype).t().contiguous(), group_size)
+            qw = torch.cat([qw_q, qw_k, qw_v], dim=1).contiguous()
+            s = torch.cat([s_q, s_k, s_v], dim=1).contiguous()
+            z = torch.cat([z_q, z_k, z_v], dim=1).contiguous()
+            del qw_q, s_q, z_q, qw_k, s_k, z_k, qw_v, s_v, z_v
+            has_bias = (q_proj.bias is not None) or (k_proj.bias is not None) or (v_proj.bias is not None)
+            mod = cls(
+                K, q_dim, k_dim, v_dim, bias=has_bias, group_size=group_size, dtype=dtype,
+                device=wq.device, split_k=split_k,
+            )
+            mod.qweight.copy_(qw)
+            mod.scales.copy_(s)
+            mod.zeros.copy_(z)
+            if has_bias:
+                bq = q_proj.bias.detach().to(dtype) if q_proj.bias is not None else torch.zeros(q_dim, dtype=dtype, device=wq.device)
+                bk = k_proj.bias.detach().to(dtype) if k_proj.bias is not None else torch.zeros(k_dim, dtype=dtype, device=wq.device)
+                bv = v_proj.bias.detach().to(dtype) if v_proj.bias is not None else torch.zeros(v_dim, dtype=dtype, device=wq.device)
+                mod.bias.data.copy_(torch.cat([bq, bk, bv], dim=0))
+            return mod
+
+        if isinstance(q_proj, W4A16Linear) and isinstance(k_proj, W4A16Linear) and isinstance(v_proj, W4A16Linear):
+            K = q_proj.in_features
+            if k_proj.in_features != K or v_proj.in_features != K:
+                raise ValueError("q/k/v in_features must match")
+            if k_proj.group_size != q_proj.group_size or v_proj.group_size != q_proj.group_size:
+                raise ValueError("q/k/v group_size must match")
+            if q_proj.in_perm is not None or k_proj.in_perm is not None or v_proj.in_perm is not None:
+                raise ValueError("W4A16QKV.from_linears does not support permuted desc_act W4A16Linear")
+            in_scales = (q_proj.input_scale, k_proj.input_scale, v_proj.input_scale)
+            if any(x is not None for x in in_scales):
+                if any(x is None for x in in_scales) or not (
+                    torch.equal(q_proj.input_scale, k_proj.input_scale)
+                    and torch.equal(q_proj.input_scale, v_proj.input_scale)
+                ):
+                    raise ValueError("q/k/v input_scale must match to fuse")
+            q_dim, k_dim, v_dim = q_proj.out_features, k_proj.out_features, v_proj.out_features
+            dtype = q_proj.scales.dtype
+            dev = q_proj.qweight.device
+            has_bias = (q_proj.bias is not None) or (k_proj.bias is not None) or (v_proj.bias is not None)
+            mod = cls(
+                K, q_dim, k_dim, v_dim, bias=has_bias, group_size=q_proj.group_size, dtype=dtype,
+                device=dev, input_scale=q_proj.input_scale, split_k=split_k,
+            )
+            mod.qweight.copy_(torch.cat([q_proj.qweight, k_proj.qweight, v_proj.qweight], dim=1).contiguous())
+            mod.scales.copy_(torch.cat([q_proj.scales, k_proj.scales, v_proj.scales], dim=1).contiguous())
+            mod.zeros.copy_(torch.cat([q_proj.zeros, k_proj.zeros, v_proj.zeros], dim=1).contiguous())
+            if has_bias:
+                bq = q_proj.bias.detach().to(dtype) if q_proj.bias is not None else torch.zeros(q_dim, dtype=dtype, device=dev)
+                bk = k_proj.bias.detach().to(dtype) if k_proj.bias is not None else torch.zeros(k_dim, dtype=dtype, device=dev)
+                bv = v_proj.bias.detach().to(dtype) if v_proj.bias is not None else torch.zeros(v_dim, dtype=dtype, device=dev)
+                mod.bias.data.copy_(torch.cat([bq, bk, bv], dim=0))
+            return mod
+
+        raise TypeError("q_proj, k_proj, v_proj must all be nn.Linear or all be W4A16Linear")
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        K = self.in_features
+        if x.shape[-1] != K:
+            raise ValueError(f"expected last dim {K}, got {x.shape[-1]}")
+        rows = x.numel() // K
+        use_triton = (
+            x.is_cuda and _HAS_TRITON
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and rows > 0
+            and (
+                rows <= self.prefill_threshold
+                or (self.use_tiled_gemm and rows <= self.tiled_gemm_max_m and self.group_size % 32 == 0)
+            )
+        )
+        if not use_triton:
+            if self.input_scale is not None:
+                x = x * self.input_scale.to(dtype=x.dtype)
+            w_dense = fast_dequant(self.qweight, self.scales, self.zeros, self.group_size, self.scales.dtype).t()
+            qkv = F.linear(x, w_dense.to(x.dtype))
+        elif self.input_scale is not None and self.fuse_input_scale:
+            qkv = w4a16_linear_op(
+                x, self.qweight, self.scales, self.zeros, self.group_size,
+                self.input_scale, split_k=self.split_k,
+            )
+        else:
+            if self.input_scale is not None:
+                x = x * self.input_scale.to(dtype=x.dtype)
+            qkv = w4a16_linear_op(
+                x, self.qweight, self.scales, self.zeros, self.group_size,
+                split_k=self.split_k,
+            )
+        if self.bias is not None:
+            qkv = qkv + self.bias
+        return torch.split(qkv, (self.q_dim, self.k_dim, self.v_dim), dim=-1)
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, q_dim={self.q_dim}, k_dim={self.k_dim}, "
+            f"v_dim={self.v_dim}, bias={self.bias is not None}, group_size={self.group_size}, "
+            f"bits=4, awq={self.input_scale is not None}"
+        )
+
+
+class _QKVProjProxy(nn.Module):
+    """Non-owning proxy replacing q_proj/k_proj/v_proj on fused HF attention blocks."""
+
+    def __init__(self, qkv: W4A16QKV, slot: int, cache_box: list):
+        super().__init__()
+        object.__setattr__(self, "_qkv", qkv)
+        object.__setattr__(self, "_slot", int(slot))
+        object.__setattr__(self, "_cache_box", cache_box)
+        self.in_features = qkv.in_features
+        self.out_features = (qkv.q_dim, qkv.k_dim, qkv.v_dim)[slot]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        qkv = self._qkv
+        slot = self._slot
+        box = self._cache_box
+        if slot == 0:
+            q, k, v = qkv(x)
+            box[0] = (x, k, v)
+            return q
+        cached = box[0]
+        if cached is not None and cached[0] is x:
+            if slot == 1:
+                return cached[1]
+            box[0] = None
+            return cached[2]
+        return qkv(x)[slot]
+
+    def extra_repr(self) -> str:
+        name = ("q", "k", "v")[self._slot]
+        return f"slot={name}, in_features={self.in_features}, out_features={self.out_features}"
+
+
+def _attach_fused_qkv(attn: nn.Module, qkv: W4A16QKV) -> None:
+    box: list = [None]
+    attn.qkv_proj = qkv
+    attn.q_proj = _QKVProjProxy(qkv, 0, box)
+    attn.k_proj = _QKVProjProxy(qkv, 1, box)
+    attn.v_proj = _QKVProjProxy(qkv, 2, box)
+
+
+def _is_fusable_qkv_attn(mod: nn.Module, prefix: str, group_size: int, skip_modules) -> bool:
+    if not (hasattr(mod, "q_proj") and hasattr(mod, "k_proj") and hasattr(mod, "v_proj")):
+        return False
+    qp, kp, vp = mod.q_proj, mod.k_proj, mod.v_proj
+    if not (isinstance(qp, nn.Linear) and isinstance(kp, nn.Linear) and isinstance(vp, nn.Linear)):
+        return False
+    if qp.in_features != kp.in_features or qp.in_features != vp.in_features:
+        return False
+    if qp.in_features % group_size != 0:
+        return False
+    for child_name in ("q_proj", "k_proj", "v_proj"):
+        full = f"{prefix}.{child_name}" if prefix else child_name
+        if any(s in full for s in skip_modules):
+            return False
+    return True
+
 def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_modules=("lm_head",),
-                         verbose: bool = False, fuse_swiglu: bool = False):
+                         verbose: bool = False, fuse_swiglu: bool = False,
+                         fuse_qkv: bool = False, fuse_rmsnorm: bool = False):
     """Replace nn.Linear children with W4A16Linear, one layer at a time.
 
-    When fuse_swiglu=True, standard Hugging Face Llama/Qwen2/Mistral MLP blocks
-    (having gate_proj, up_proj, down_proj nn.Linear children) have gate_proj + up_proj
-    fused into a single W4A16SwiGLU module while down_proj is quantized as W4A16Linear.
+    Optional fusions (all CUDA-Graph-safe):
+    - fuse_swiglu=True: fuse gate_proj + up_proj into W4A16SwiGLU on HF MLP blocks.
+    - fuse_qkv=True: fuse q_proj + k_proj + v_proj into W4A16QKV on HF attention blocks.
+    - fuse_rmsnorm=True: replace Qwen2RMSNorm / LlamaRMSNorm / MistralRMSNorm with W4A16RMSNorm.
 
     Layers whose name contains any string in skip_modules, or whose in_features is
     not divisible by group_size, are left unchanged. Returns (model, report dict).
     """
-    replaced, skipped, fused_swiglu = [], [], []
+    replaced, skipped, fused_swiglu, fused_qkv, fused_rmsnorm = [], [], [], [], []
+    if fuse_qkv:
+        attn_targets = []
+        for name, mod in model.named_modules():
+            if _is_fusable_qkv_attn(mod, name, group_size, skip_modules):
+                attn_targets.append((name, mod))
+        for full, attn in attn_targets:
+            qkv = W4A16QKV.from_linears(attn.q_proj, attn.k_proj, attn.v_proj, group_size=group_size)
+            _attach_fused_qkv(attn, qkv)
+            replaced.append(f"{full}.q_proj+k_proj+v_proj" if full else "q_proj+k_proj+v_proj")
+            fused_qkv.append(full)
+            if verbose:
+                print("fused_qkv", full)
+
+    if fuse_rmsnorm:
+        norm_targets = []
+        for parent_name, parent in model.named_modules():
+            for child_name, child in parent.named_children():
+                full = f"{parent_name}.{child_name}" if parent_name else child_name
+                if _is_fusable_rmsnorm(child) and not any(s in full for s in skip_modules):
+                    norm_targets.append((parent, child_name, full, child))
+        for parent, child_name, full, child in norm_targets:
+            setattr(parent, child_name, W4A16RMSNorm.from_module(child))
+            fused_rmsnorm.append(full)
+            del child
+            if verbose:
+                print("fused_rmsnorm", full)
     if fuse_swiglu:
         mlp_targets = []
         for parent_name, parent in model.named_modules():
@@ -1869,6 +2270,12 @@ def quantize_model_w4a16(model: nn.Module, group_size: int = GROUP_SIZE, skip_mo
     if fuse_swiglu:
         report["fused_swiglu"] = fused_swiglu
         report["n_fused_swiglu"] = len(fused_swiglu)
+    if fuse_qkv:
+        report["fused_qkv"] = fused_qkv
+        report["n_fused_qkv"] = len(fused_qkv)
+    if fuse_rmsnorm:
+        report["fused_rmsnorm"] = fused_rmsnorm
+        report["n_fused_rmsnorm"] = len(fused_rmsnorm)
     return model, report
 
 
@@ -2104,6 +2511,7 @@ def save_w4a16_checkpoint(model: nn.Module, path: str, meta: dict | None = None)
     """
     os.makedirs(path, exist_ok=True)
     quant = {}
+    quant_qkv = {}
     for name, mod in model.named_modules():
         if isinstance(mod, W4A16Linear):
             quant[name] = dict(
@@ -2116,7 +2524,19 @@ def save_w4a16_checkpoint(model: nn.Module, path: str, meta: dict | None = None)
                 dtype=_dtype_name(mod.scales.dtype),
                 prefill_threshold=int(mod.prefill_threshold),
             )
-    if not quant:
+        elif isinstance(mod, W4A16QKV):
+            quant_qkv[name] = dict(
+                in_features=int(mod.in_features),
+                q_dim=int(mod.q_dim),
+                k_dim=int(mod.k_dim),
+                v_dim=int(mod.v_dim),
+                group_size=int(mod.group_size),
+                bias=mod.bias is not None,
+                has_input_scale=mod.input_scale is not None,
+                dtype=_dtype_name(mod.scales.dtype),
+                prefill_threshold=int(mod.prefill_threshold),
+            )
+    if not quant and not quant_qkv:
         raise ValueError("model has no W4A16Linear modules; quantize it before saving")
 
     tensors, aliases, kinds = {}, {}, {}
@@ -2131,19 +2551,22 @@ def save_w4a16_checkpoint(model: nn.Module, path: str, meta: dict | None = None)
         tensors[name] = t.detach().to("cpu").contiguous().clone()
         kinds[name] = kind
 
-    group_sizes = sorted({q["group_size"] for q in quant.values()})
-    dtypes = sorted({q["dtype"] for q in quant.values()})
+    all_specs = list(quant.values()) + list(quant_qkv.values())
+    group_sizes = sorted({q["group_size"] for q in all_specs})
+    dtypes = sorted({q["dtype"] for q in all_specs})
     manifest = dict(
         format="w4a16_triton",
         version=CHECKPOINT_VERSION,
         group_size=group_sizes[0] if len(group_sizes) == 1 else group_sizes,
         dtype=dtypes[0] if len(dtypes) == 1 else dtypes,
-        has_input_scale=any(q["has_input_scale"] for q in quant.values()),
+        has_input_scale=any(q["has_input_scale"] for q in all_specs),
         quantized_modules=quant,
         tensor_kinds=kinds,
         tied_tensors=aliases,
         model_class=type(model).__name__,
     )
+    if quant_qkv:
+        manifest["fused_qkv_modules"] = quant_qkv
     cfg = getattr(model, "config", None)
     if cfg is not None and hasattr(cfg, "to_dict"):
         try:
@@ -2219,6 +2642,23 @@ def load_w4a16_checkpoint(model: nn.Module, path: str, device=None, dtype: torch
         raise ValueError(f"dtype must be float16 or bfloat16, got {dtype}")
     manifest, tensors = _read_checkpoint(path, device)
     target = torch.device("cpu") if device is None else torch.device(device)
+
+    for full, spec in manifest.get("fused_qkv_modules", {}).items():
+        parent, child = _resolve_parent(model, full)
+        mod_dtype = dtype if dtype is not None else getattr(torch, spec["dtype"])
+        old = getattr(parent, child, None)
+        if not isinstance(old, W4A16QKV):
+            qkv = W4A16QKV(
+                spec["in_features"], spec["q_dim"], spec["k_dim"], spec["v_dim"],
+                bias=spec["bias"], group_size=spec["group_size"], dtype=mod_dtype,
+                device=target, prefill_threshold=spec.get("prefill_threshold", PREFILL_M_THRESHOLD),
+                input_scale=(torch.ones(spec["in_features"], dtype=mod_dtype, device=target)
+                             if spec.get("has_input_scale") else None),
+            )
+            if child == "qkv_proj" and hasattr(parent, "q_proj") and hasattr(parent, "k_proj") and hasattr(parent, "v_proj"):
+                _attach_fused_qkv(parent, qkv)
+            else:
+                setattr(parent, child, qkv)
 
     for full, spec in manifest["quantized_modules"].items():
         parent, child = _resolve_parent(model, full)
@@ -4588,8 +5028,11 @@ __all__ = [
     "w4a16_gemm_tiled_triton",
     "w4a16_linear_triton",
     "w4a16_linear_op",
+    "triton_rms_norm",
+    "W4A16RMSNorm",
     "W4A16Linear",
     "W4A16SwiGLU",
+    "W4A16QKV",
     "quantize_model_w4a16",
     "quantize_model_w4a16_awq",
     "module_weight_bytes",

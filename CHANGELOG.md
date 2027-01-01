@@ -2,6 +2,25 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v1.8.0 (2027-01-01)
+
+- **Fused `W4A16QKV` Attention Projection & `quantize_model_w4a16(..., fuse_qkv=True)`**:
+  - Packs `q_proj`, `k_proj`, and `v_proj` (`nn.Linear` or `W4A16Linear`) into one contiguous `[K//8, q_dim + k_dim + v_dim]` W4A16 weight with full GQA (`q_dim != k_dim == v_dim`), optional per-projection biases (e.g. Qwen2.5), AWQ `input_scale`, zero-copy `torch.split` output, and checkpoint save/reload support (`fused_qkv_modules`).
+  - Eliminates 2 kernel launches and 2 redundant HBM reads of `x` per attention layer while preserving RoPE, KV cache, and Hugging Face attention forward compatibility.
+  - Verified on RTX 4060 (`fp16`): `qwen0.5b` (`896 -> 896+128+128`, with biases) **1.70×–2.04×** faster than 3 separate `W4A16Linear` calls (`24.6–35.3 µs` vs `47.1–63.0 µs`, **1.03×–1.50×** vs dense eager); `llama8b` (`4096 -> 4096+1024+1024`) **1.87×–2.42×** faster than 3 separate `W4A16Linear` calls (`80.9–109.6 µs` vs `151.0–265.2 µs`, **2.54×–2.98×** vs dense eager).
+- **Pure-Triton CUDA-Graph-Safe `RMSNorm` (`triton_rms_norm`, `W4A16RMSNorm`, `fuse_rmsnorm=True`)**:
+  - Single-pass row-wise Triton kernel (`_triton_rms_norm_kernel`) with FP32 variance accumulation and IEEE `1.0 / tl.sqrt` for bit-exact parity (`0 / 17,920` differing elements vs PyTorch `Qwen2RMSNorm`), registered as `torch.ops.w4a16_triton.rms_norm` via `torch.library.custom_op` (passes all 4 `torch.library.opcheck` suites for `fp16` and `bf16`) with CPU fallback.
+  - Drop-in `W4A16RMSNorm.from_module()` wired into `quantize_model_w4a16(..., fuse_rmsnorm=True)` for `Qwen2RMSNorm` / `LlamaRMSNorm` / `MistralRMSNorm` (excluding Gemma `1 + weight` norms).
+  - Verified on RTX 4060 (`fp16`): `qwen0.5b` (`H=896`) **9.2 µs** vs `34.8–37.9 µs` PyTorch (**3.78×–4.11× faster** across `M=1,4,8,32`); `llama8b` (`H=4096`) **9.2–10.8 µs** vs `33.8–51.2 µs` PyTorch (**3.30×–4.76× faster**).
+- **End-to-End `Qwen/Qwen2.5-0.5B-Instruct` (`fuse_swiglu=True, fuse_qkv=True, fuse_rmsnorm=True`, RTX 4060)**:
+  - Fuses 24 MLPs + 24 QKV attention blocks + 49 RMSNorm layers with **64/64 exact greedy token match** vs baseline W4A16 across eager and CUDA-Graph decode.
+  - Eager decode: **30.05 → 39.75 tok/s** (**1.32×**, vs `32.01 tok/s` in v1.7.0).
+  - CUDA-Graph decode: **80.86 → 111.73 tok/s** (**1.38×**).
+- **`w4a16-bench` CLI**:
+  - Adds `--qkv` and `--rmsnorm` benchmark flags with Markdown tables and JSON report sections (`qkv_results`, `rmsnorm_results`).
+- **Verification**:
+  - CPU unit tests **114/114**, `W4A16QKV` GPU parity & determinism **8/8**, `triton_rms_norm` GPU parity & determinism **24/24**, `torch.library.opcheck` (`fp16` + `bf16`) **8/8 SUCCESS**, CUDA-Graph capture+replay bit-exact **PASS**, `check_fused.py` **64/64 + OPCHECK**, and `test_checkpoint.py` **PASS**.
+
 ## v1.7.0 (2027-01-01)
 
 - **Tensor-Core Tiled W4A16 GEMM (`_w4a16_gemm_tiled_kernel`, `w4a16_gemm_tiled_triton`)**:

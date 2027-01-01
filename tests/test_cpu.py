@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "1.7.0"
+    assert w4.__version__ == "1.8.0"
 
 
 def test_v160_parse_split_k():
@@ -3333,3 +3333,153 @@ def test_v170_bench_cli_mode_and_swiglu():
     }])
     assert "| Fused SwiGLU (us) |" in sw_md and "| 1.19x |" in sw_md
 
+
+
+
+# ---------------------------------------------------------------------------
+# v1.8.0: W4A16QKV, triton_rms_norm, W4A16RMSNorm, fuse_qkv, fuse_rmsnorm, CLI
+# ---------------------------------------------------------------------------
+
+
+def test_v180_version():
+    assert w4.__version__ == "1.8.0"
+    assert "W4A16QKV" in w4.__all__
+    assert "W4A16RMSNorm" in w4.__all__
+    assert "triton_rms_norm" in w4.__all__
+
+
+def test_w4a16_qkv_gqa_and_bias_parity():
+    torch.manual_seed(1801)
+    K, q_dim, k_dim, v_dim = 256, 256, 64, 64
+    q_lin = nn.Linear(K, q_dim, bias=True).half()
+    k_lin = nn.Linear(K, k_dim, bias=True).half()
+    v_lin = nn.Linear(K, v_dim, bias=True).half()
+    q_sep = w4.W4A16Linear.from_linear(q_lin, group_size=64)
+    k_sep = w4.W4A16Linear.from_linear(k_lin, group_size=64)
+    v_sep = w4.W4A16Linear.from_linear(v_lin, group_size=64)
+    qkv_from_dense = w4.W4A16QKV.from_linears(q_lin, k_lin, v_lin, group_size=64)
+    qkv_from_w4 = w4.W4A16QKV.from_linears(q_sep, k_sep, v_sep, group_size=64)
+    assert torch.equal(qkv_from_dense.qweight, qkv_from_w4.qweight)
+    assert torch.equal(qkv_from_dense.bias, qkv_from_w4.bias)
+    x = torch.randn(2, 3, K, dtype=torch.float16)
+    qf, kf, vf = qkv_from_dense(x)
+    assert qf.shape == (2, 3, q_dim) and kf.shape == (2, 3, k_dim) and vf.shape == (2, 3, v_dim)
+    assert torch.allclose(qf.float(), q_sep(x).float(), atol=1e-3, rtol=1e-3)
+    assert torch.allclose(kf.float(), k_sep(x).float(), atol=1e-3, rtol=1e-3)
+    assert torch.allclose(vf.float(), v_sep(x).float(), atol=1e-3, rtol=1e-3)
+    assert "q_dim=256" in repr(qkv_from_dense)
+
+
+def test_w4a16_qkv_partial_bias_and_validation():
+    torch.manual_seed(1802)
+    q_lin = nn.Linear(128, 128, bias=True).half()
+    k_lin = nn.Linear(128, 64, bias=False).half()
+    v_lin = nn.Linear(128, 64, bias=True).half()
+    qkv = w4.W4A16QKV.from_linears(q_lin, k_lin, v_lin, group_size=64)
+    assert qkv.bias is not None and qkv.bias.shape == (256,)
+    assert torch.all(qkv.bias[128:192] == 0)
+    with pytest.raises(ValueError):
+        w4.W4A16QKV.from_linears(nn.Linear(128, 64), nn.Linear(64, 64), nn.Linear(128, 64), group_size=64)
+    with pytest.raises(TypeError):
+        w4.W4A16QKV.from_linears(q_lin, w4.W4A16Linear.from_linear(k_lin, 64), v_lin, group_size=64)
+
+
+def test_quantize_model_fuse_qkv_and_rmsnorm_and_checkpoint(tmp_path):
+    class FakeQwen2RMSNorm(nn.Module):
+        def __init__(self, h, eps=1e-6):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(h, dtype=torch.float16))
+            self.variance_epsilon = eps
+        def forward(self, x):
+            return w4._rms_norm_ref(x, self.weight, self.variance_epsilon)
+
+    class FakeGemmaRMSNorm(nn.Module):
+        def __init__(self, h, eps=1e-6):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(h, dtype=torch.float16))
+            self.eps = eps
+        def forward(self, x):
+            return x * (1 + self.weight)
+
+    class FakeAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(128, 128, bias=True).half()
+            self.k_proj = nn.Linear(128, 64, bias=True).half()
+            self.v_proj = nn.Linear(128, 64, bias=True).half()
+            self.o_proj = nn.Linear(128, 128, bias=False).half()
+        def forward(self, x):
+            q = self.q_proj(x)
+            k = self.k_proj(x)
+            v = self.v_proj(x)
+            return self.o_proj(q) + k.sum(dim=-1, keepdim=True) * 0.0 + v.sum(dim=-1, keepdim=True) * 0.0
+
+    class ToyBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = FakeQwen2RMSNorm(128, eps=1e-5)
+            self.gemma_norm = FakeGemmaRMSNorm(128)
+            self.self_attn = FakeAttn()
+        def forward(self, x):
+            return self.self_attn(self.input_layernorm(x))
+
+    torch.manual_seed(1803)
+    m_base = ToyBlock()
+    import copy
+    m_fused = copy.deepcopy(m_base)
+    m_reload = copy.deepcopy(m_base)
+    w4.quantize_model_w4a16(m_base, group_size=64)
+    _, rep = w4.quantize_model_w4a16(m_fused, group_size=64, fuse_qkv=True, fuse_rmsnorm=True)
+    assert rep["n_fused_qkv"] == 1 and rep["n_fused_rmsnorm"] == 1
+    assert isinstance(m_fused.self_attn.qkv_proj, w4.W4A16QKV)
+    assert isinstance(m_fused.input_layernorm, w4.W4A16RMSNorm)
+    assert isinstance(m_fused.gemma_norm, FakeGemmaRMSNorm)
+    assert w4.module_weight_bytes(m_fused) == w4.module_weight_bytes(m_base)
+
+    x = torch.randn(2, 4, 128, dtype=torch.float16)
+    y_base = m_base(x)
+    y_fused = m_fused(x)
+    assert torch.allclose(y_fused.float(), y_base.float(), atol=1e-3, rtol=1e-3)
+    # Standalone proxy fallback when k_proj or v_proj is called without q_proj first
+    k_standalone = m_fused.self_attn.k_proj(x)
+    assert torch.allclose(k_standalone.float(), m_base.self_attn.k_proj(x).float(), atol=1e-3, rtol=1e-3)
+
+    # Checkpoint save & reload with W4A16QKV
+    ckpt_dir = tmp_path / "qkv_ckpt"
+    manifest = w4.save_w4a16_checkpoint(m_fused, str(ckpt_dir))
+    assert "self_attn.qkv_proj" in manifest["fused_qkv_modules"]
+    w4.load_w4a16_checkpoint(m_reload, str(ckpt_dir))
+    assert isinstance(m_reload.self_attn.qkv_proj, w4.W4A16QKV)
+    assert torch.allclose(m_reload(x).float(), y_fused.float(), atol=1e-4, rtol=1e-4)
+
+
+def test_triton_rms_norm_cpu_dtypes_and_empty():
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        x = torch.randn(3, 5, 192, dtype=dtype)
+        w = torch.randn(192, dtype=dtype)
+        y = w4.triton_rms_norm(x, w, eps=1e-6)
+        ref = w4._rms_norm_ref(x, w, eps=1e-6)
+        assert y.dtype == dtype and y.shape == x.shape
+        assert torch.allclose(y.float(), ref.float(), atol=1e-5, rtol=1e-5)
+    empty = torch.empty(0, 192, dtype=torch.float16)
+    assert w4.triton_rms_norm(empty, torch.ones(192, dtype=torch.float16)).shape == (0, 192)
+
+
+def test_bench_v180_qkv_and_rmsnorm_cli():
+    import w4a16_bench as B
+    args = B.build_arg_parser().parse_args(["--preset", "qwen0.5b", "--qkv", "--rmsnorm"])
+    assert args.qkv is True and args.rmsnorm is True
+    qkv_md = B.format_qkv_markdown_table([{
+        "gpu": "RTX 4060", "dtype": "fp16", "preset": "qwen0.5b",
+        "K": 896, "q_dim": 896, "k_dim": 128, "v_dim": 128, "bias": True,
+        "M": 1, "mode": "gemv1", "fused_us": 25.0, "separate_us": 50.0,
+        "speedup_vs_separate": 2.0, "eager_us": 60.0, "speedup_vs_eager": 2.4,
+    }])
+    assert "| Fused QKV (us) |" in qkv_md and "| 2.00x |" in qkv_md
+    rms_md = B.format_rmsnorm_markdown_table([{
+        "gpu": "RTX 4060", "dtype": "fp16", "preset": "qwen0.5b",
+        "H": 896, "M": 1, "triton_us": 8.0, "pytorch_us": 24.0, "speedup_vs_pytorch": 3.0,
+    }])
+    assert "| Triton RMSNorm (us) |" in rms_md and "| 3.00x |" in rms_md
+    rep = B.build_json_report({"gpu": "RTX 4060"}, [], qkv_rows=[{"M": 1}], rmsnorm_rows=[{"M": 1}])
+    assert "qkv_results" in rep and "rmsnorm_results" in rep
