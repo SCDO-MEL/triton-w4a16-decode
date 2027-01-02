@@ -583,6 +583,24 @@ def format_speculative_markdown_table(rows: Sequence[dict]) -> str:
     return "\n".join(lines)
 
 
+def format_continuous_batching_markdown_table(rows: Sequence[dict]) -> str:
+    """Format ContinuousBatchingEngine vs Sequential benchmark rows as a Markdown table."""
+    header = (
+        "| KV Dtype | Reqs (N) | Seq (tok/s) | CB (tok/s) | Speedup | "
+        "Seq TTFT (ms) | CB TTFT (ms) | Prefix Hit | Peak KV (MiB) | Exact Match | Leaked |"
+    )
+    sep = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    lines = [header, sep]
+    for r in rows:
+        lines.append(
+            f"| {r['kv_cache_dtype']} | {r['num_requests']} | {r['seq_tok_s']:.2f} | "
+            f"{r['cb_tok_s']:.2f} | {r['speedup']:.2f}x | {r['seq_ttft_ms']:.1f} | "
+            f"{r['cb_ttft_ms']:.1f} | {100.0 * r['prefix_cache_hit_rate']:.1f}% | "
+            f"{r['peak_kv_mib']:.2f} | {r['exact_match']} | {r['leaked_blocks']} |"
+        )
+    return "\n".join(lines)
+
+
 def build_json_report(
     meta: dict,
     rows: Sequence[dict],
@@ -598,6 +616,7 @@ def build_json_report(
     int8_paged_decode_rows: Sequence[dict] | None = None,
     int4_paged_decode_rows: Sequence[dict] | None = None,
     speculative_rows: Sequence[dict] | None = None,
+    continuous_batching_rows: Sequence[dict] | None = None,
 ) -> dict:
     """Build structured JSON report payload."""
     payload = {
@@ -628,6 +647,8 @@ def build_json_report(
         payload["int4_paged_decode_results"] = [dict(r) for r in int4_paged_decode_rows]
     if speculative_rows is not None:
         payload["speculative_results"] = [dict(r) for r in speculative_rows]
+    if continuous_batching_rows is not None:
+        payload["continuous_batching_results"] = [dict(r) for r in continuous_batching_rows]
     return payload
 
 
@@ -1470,8 +1491,151 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                 )
         speculative_rows = spec_rows
 
+    continuous_batching_rows: list[dict] | None = None
+    if getattr(args, "continuous_batching", False):
+        if not getattr(args, "model", None):
+            raise ValueError("--continuous-batching requires --model <hf_id_or_local_path>")
+        import time as _time
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        req_counts = [int(x.strip()) for x in str(getattr(args, "cb_requests", "4,8,16")).split(",") if x.strip()]
+        kv_dtypes = [x.strip().lower() for x in str(getattr(args, "cb_kv_dtypes", "fp16,int8,int4")).split(",") if x.strip()]
+        cb_chunk = int(getattr(args, "cb_prefill_chunk", 256))
+        print(f"\nLoading {args.model} for ContinuousBatchingEngine benchmark (fuse_all=True)...", flush=True)
+        cb_tok = AutoTokenizer.from_pretrained(args.model)
+        cb_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch_dtype).to("cuda")
+        w4.quantize_model_w4a16(cb_model, group_size=args.group_size, fuse_all=True)
+        cb_model.eval()
+
+        sys_prefix = (
+            "You are a senior systems engineer specializing in GPU kernels, PyTorch, Triton, "
+            "quantized LLM inference, memory bandwidth optimization, PagedAttention, and continuous batching. "
+            "Provide concise, hardware-aware technical answers covering HBM bandwidth, SRAM tiling, "
+            "Copy-on-Write prefix sharing, and kernel launch overhead.\n\n"
+        )
+        base_questions = [
+            "Explain why W4A16 decode is memory-bandwidth bound on modern GPUs.",
+            "What is the benefit of Copy-on-Write block-level prefix caching in PagedAttention?",
+            "How does chunked prefill reduce tail latency for concurrent decode requests?",
+            "Compare INT8 vs INT4 KV cache quantization trade-offs for long-context serving.",
+            "Why does iteration-level batching outperform static micro-batching on mixed output lengths?",
+            "How do GQA heads reduce KV cache memory footprint during long-context generation?",
+            "What causes CUDA-Graph capture overhead and how does paged decoding help?",
+            "Explain how LRU eviction prevents physical KV block leaks under memory pressure.",
+        ]
+        length_cycle = [32, 64, 48, 80]
+
+        continuous_batching_rows = []
+        for kv_dt in kv_dtypes:
+            for n_reqs in req_counts:
+                prompts = [
+                    cb_tok.encode(
+                        sys_prefix + f"Request #{i+1} Question: {base_questions[i % len(base_questions)]}\nAnswer:",
+                        add_special_tokens=True,
+                    )
+                    for i in range(n_reqs)
+                ]
+                max_news = [length_cycle[i % len(length_cycle)] for i in range(n_reqs)]
+
+                # Warmup
+                with w4.ContinuousBatchingEngine(
+                    cb_model, cb_tok, max_batch_size=n_reqs, kv_cache_dtype=kv_dt,
+                    enable_prefix_caching=True, prefill_chunk_size=cb_chunk,
+                ) as warm_eng:
+                    warm_eng.generate_batch(prompts[:2], w4.SamplingParams(max_new_tokens=4, temperature=0.0, ignore_eos=True))
+                torch.cuda.synchronize()
+
+                # 1. Sequential baseline (B=1, no prefix caching)
+                seq_outs = []
+                torch.cuda.synchronize()
+                t0 = _time.perf_counter()
+                with w4.ContinuousBatchingEngine(
+                    cb_model, cb_tok, max_batch_size=1, kv_cache_dtype=kv_dt,
+                    enable_prefix_caching=False, prefill_chunk_size=cb_chunk,
+                ) as seq_eng:
+                    for p, m in zip(prompts, max_news):
+                        o = seq_eng.generate_batch([p], w4.SamplingParams(max_new_tokens=m, temperature=0.0, ignore_eos=True))[0]
+                        seq_outs.append(o)
+                torch.cuda.synchronize()
+                seq_s = _time.perf_counter() - t0
+                seq_gen_toks = sum(o.generated_tokens for o in seq_outs)
+                seq_tok_s = seq_gen_toks / max(seq_s, 1e-9)
+                seq_ttft_ms = 1000.0 * sum(o.ttft_s for o in seq_outs) / max(len(seq_outs), 1)
+
+                # 2. ContinuousBatchingEngine (B=N, prefix caching + chunked prefill)
+                peak_active_bytes = 0
+                torch.cuda.synchronize()
+                t1 = _time.perf_counter()
+                with w4.ContinuousBatchingEngine(
+                    cb_model, cb_tok, max_batch_size=n_reqs, kv_cache_dtype=kv_dt,
+                    enable_prefix_caching=True, prefill_chunk_size=cb_chunk,
+                ) as cb_eng:
+                    rids = [
+                        cb_eng.add_request(p, w4.SamplingParams(max_new_tokens=m, temperature=0.0, ignore_eos=True))
+                        for p, m in zip(prompts, max_news)
+                    ]
+                    while cb_eng.has_unfinished_requests():
+                        cb_eng.step()
+                        av = cb_eng.paged_cache.active_vram_bytes()
+                        if av > peak_active_bytes:
+                            peak_active_bytes = av
+                    cb_outs = [cb_eng._finished_outputs[rid] for rid in rids]
+                    cb_st = cb_eng.stats()
+                torch.cuda.synchronize()
+                cb_s = _time.perf_counter() - t1
+                cb_gen_toks = sum(o.generated_tokens for o in cb_outs)
+                cb_tok_s = cb_gen_toks / max(cb_s, 1e-9)
+                cb_ttft_ms = 1000.0 * sum(o.ttft_s for o in cb_outs) / max(len(cb_outs), 1)
+
+                # Exact-match check on B=1 prefix-cached vs sequential for first 2 prompts (same chunk=64)
+                with w4.ContinuousBatchingEngine(
+                    cb_model, cb_tok, max_batch_size=1, kv_cache_dtype=kv_dt,
+                    enable_prefix_caching=False, prefill_chunk_size=64,
+                ) as ref64_eng:
+                    ref64 = [
+                        ref64_eng.generate_batch([prompts[i]], w4.SamplingParams(max_new_tokens=max_news[i], temperature=0.0, ignore_eos=True))[0]
+                        for i in range(min(2, n_reqs))
+                    ]
+                with w4.ContinuousBatchingEngine(
+                    cb_model, cb_tok, max_batch_size=1, kv_cache_dtype=kv_dt,
+                    enable_prefix_caching=True, prefill_chunk_size=64,
+                ) as pc64_eng:
+                    pc64 = [
+                        pc64_eng.generate_batch([prompts[i]], w4.SamplingParams(max_new_tokens=max_news[i], temperature=0.0, ignore_eos=True))[0]
+                        for i in range(min(2, n_reqs))
+                    ]
+                exact_num = sum(
+                    a == b
+                    for ref_o, pc_o in zip(ref64, pc64)
+                    for a, b in zip(ref_o.generated_ids, pc_o.generated_ids)
+                )
+                exact_den = sum(len(o.generated_ids) for o in ref64)
+
+                continuous_batching_rows.append({
+                    "kv_cache_dtype": kv_dt,
+                    "num_requests": n_reqs,
+                    "total_generated_tokens": cb_gen_toks,
+                    "seq_tok_s": round(seq_tok_s, 2),
+                    "cb_tok_s": round(cb_tok_s, 2),
+                    "speedup": round(cb_tok_s / max(seq_tok_s, 1e-9), 2),
+                    "seq_ttft_ms": round(seq_ttft_ms, 2),
+                    "cb_ttft_ms": round(cb_ttft_ms, 2),
+                    "prefix_cache_hit_rate": round(cb_st.prefix_cache_hit_rate, 4),
+                    "cached_prompt_tokens": cb_st.total_cached_prompt_tokens,
+                    "total_prompt_tokens": cb_st.total_prompt_tokens,
+                    "peak_kv_mib": round(peak_active_bytes / (1024 * 1024), 3),
+                    "exact_match": f"{exact_num}/{exact_den}",
+                    "leaked_blocks": cb_st.kv_blocks_used,
+                })
+
+        print("\n## ContinuousBatchingEngine vs Sequential (PagedKV + CoW Prefix Caching)\n")
+        print(format_continuous_batching_markdown_table(continuous_batching_rows))
+        del cb_model
+        torch.cuda.empty_cache()
+
     report = build_json_report(
-        meta, rows,
+        meta,
+        rows,
         swiglu_rows=swiglu_rows,
         qkv_rows=qkv_rows,
         rmsnorm_rows=rmsnorm_rows,
@@ -1484,6 +1648,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         int8_paged_decode_rows=int8_paged_decode_rows,
         int4_paged_decode_rows=int4_paged_decode_rows,
         speculative_rows=speculative_rows,
+        continuous_batching_rows=continuous_batching_rows,
     )
     print(format_markdown_table(rows, include_compile=bool(args.compare_compile)))
     if swiglu_rows:
@@ -1670,6 +1835,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=128,
         help="Number of generated tokens per prompt for --speculative benchmark (default: 128)",
+    )
+    p.add_argument(
+        "--continuous-batching",
+        action="store_true",
+        help="Benchmark ContinuousBatchingEngine vs sequential single-request generation (requires --model)",
+    )
+    p.add_argument(
+        "--cb-requests",
+        default="4,8,16",
+        help="Comma-separated concurrent request counts for --continuous-batching (default: 4,8,16)",
+    )
+    p.add_argument(
+        "--cb-kv-dtypes",
+        default="fp16,int8,int4",
+        help="Comma-separated paged KV cache dtypes for --continuous-batching (default: fp16,int8,int4)",
+    )
+    p.add_argument(
+        "--cb-prefill-chunk",
+        type=int,
+        default=256,
+        help="Prefill chunk size for --continuous-batching (default: 256)",
     )
     p.add_argument(
         "--json",

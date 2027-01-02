@@ -1007,6 +1007,9 @@ class W4A16ServerEngine:
         request_timeout_s: float = 0.0,
         speculative_ngram: bool = False,
         speculative_k: int = 5,
+        paged_continuous_batching: bool = False,
+        max_num_blocks: int | None = None,
+        cb_prefill_chunk_size: int = 256,
     ):
         max_batch_size = int(max_batch_size)
         if max_batch_size < 1:
@@ -1023,6 +1026,15 @@ class W4A16ServerEngine:
         self.speculative_ngram = bool(speculative_ngram)
         self.speculative_k = max(1, int(speculative_k))
         self._spec_decoder = None
+        self.paged_continuous_batching = bool(paged_continuous_batching)
+        self.max_num_blocks = max_num_blocks
+        self.cb_prefill_chunk_size = int(cb_prefill_chunk_size)
+        self._cb_engine = None
+        self._cb_pending: deque = deque()
+        self._cb_active_items: dict[str, dict] = {}
+        self._cb_cond = threading.Condition()
+        self._cb_stop = False
+        self._cb_thread: threading.Thread | None = None
         if dtype is None:
             inferred = "fp16"
             model_obj = getattr(decoder, "model", None)
@@ -1078,7 +1090,27 @@ class W4A16ServerEngine:
                 self.eos_token_ids = tuple(int(x) for x in raw_eos)
         else:
             self.eos_token_ids = tuple(int(x) for x in eos_token_ids)
-        if self.max_batch_size > 1:
+        if self.paged_continuous_batching:
+            import w4a16_triton as _w4
+            self._cb_engine = _w4.ContinuousBatchingEngine(
+                self.decoder.model,
+                tokenizer=self.tokenizer,
+                max_batch_size=self.max_batch_size,
+                max_num_blocks=self.max_num_blocks,
+                kv_cache_dtype=getattr(self.decoder, "kv_cache_dtype", "fp16"),
+                kv_quant_mode=getattr(self.decoder, "kv_quant_mode", "asymmetric"),
+                kv_group_size=getattr(self.decoder, "kv_group_size", None),
+                enable_prefix_caching=self.prefix_cache,
+                prefill_chunk_size=self.cb_prefill_chunk_size,
+                eos_token_id=self.eos_token_ids or None,
+            )
+            self._cb_thread = threading.Thread(
+                target=self._cb_worker_loop,
+                name="w4a16-paged-cb-worker",
+                daemon=True,
+            )
+            self._cb_thread.start()
+        elif self.max_batch_size > 1:
             self._batcher_thread = threading.Thread(
                 target=self._batcher_loop,
                 name="w4a16-micro-batcher",
@@ -1108,6 +1140,9 @@ class W4A16ServerEngine:
         fuse_all: bool = False,
         speculative_ngram: bool = False,
         speculative_k: int = 5,
+        paged_continuous_batching: bool = False,
+        max_num_blocks: int | None = None,
+        cb_prefill_chunk_size: int = 256,
     ) -> "W4A16ServerEngine":
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1134,7 +1169,7 @@ class W4A16ServerEngine:
 
         decoder = w4.CUDAGraphDecoder(
             model,
-            batch_size=int(max_batch_size),
+            batch_size=1 if paged_continuous_batching else int(max_batch_size),
             max_cache_len=max_cache_len,
             device=device,
             kv_cache_dtype=kv_cache_dtype,
@@ -1173,6 +1208,9 @@ class W4A16ServerEngine:
             request_timeout_s=request_timeout_s,
             speculative_ngram=speculative_ngram,
             speculative_k=speculative_k,
+            paged_continuous_batching=paged_continuous_batching,
+            max_num_blocks=max_num_blocks,
+            cb_prefill_chunk_size=cb_prefill_chunk_size,
         )
 
 
@@ -1199,6 +1237,9 @@ class W4A16ServerEngine:
         fuse_all: bool = False,
         speculative_ngram: bool = False,
         speculative_k: int = 5,
+        paged_continuous_batching: bool = False,
+        max_num_blocks: int | None = None,
+        cb_prefill_chunk_size: int = 256,
     ) -> "W4A16ServerEngine":
         """Load a pre-quantized W4A16 checkpoint directly onto the GPU.
 
@@ -1265,7 +1306,7 @@ class W4A16ServerEngine:
 
         decoder = w4.CUDAGraphDecoder(
             model,
-            batch_size=int(max_batch_size),
+            batch_size=1 if paged_continuous_batching else int(max_batch_size),
             max_cache_len=max_cache_len,
             device=device,
             kv_cache_dtype=kv_cache_dtype,
@@ -1303,6 +1344,9 @@ class W4A16ServerEngine:
             request_timeout_s=request_timeout_s,
             speculative_ngram=speculative_ngram,
             speculative_k=speculative_k,
+            paged_continuous_batching=paged_continuous_batching,
+            max_num_blocks=max_num_blocks,
+            cb_prefill_chunk_size=cb_prefill_chunk_size,
         )
         engine.loaded_from_checkpoint = True
         engine.checkpoint_format = ckpt_format
@@ -1310,7 +1354,7 @@ class W4A16ServerEngine:
         return engine
 
     def health_info(self) -> dict:
-        return {
+        info = {
             "status": "ok",
             "model": self.model_name,
             "dtype": self.dtype,
@@ -1320,13 +1364,28 @@ class W4A16ServerEngine:
             "group_size": self.group_size,
             "max_cache_len": getattr(self.decoder, "max_cache_len", 0),
             "prefix_cache": self.prefix_cache,
-            "prefill_chunk_size": getattr(self.decoder, "prefill_chunk_size", None),
+            "prefill_chunk_size": self.cb_prefill_chunk_size if self.paged_continuous_batching else getattr(self.decoder, "prefill_chunk_size", None),
             "checkpoint_format": self.checkpoint_format,
             "max_batch_size": self.max_batch_size,
             "batch_wait_ms": self.batch_wait_ms,
+            "continuous_batching": bool(self.paged_continuous_batching or (self.max_batch_size > 1 and self.continuous_batching)),
+            "paged_continuous_batching": self.paged_continuous_batching,
             "speculative_ngram": self.speculative_ngram,
             "speculative_k": self.speculative_k,
         }
+        if self._cb_engine is not None:
+            with self._cb_cond:
+                st_cb = self._cb_engine.stats()
+            info.update({
+                "active_requests": st_cb.active_requests,
+                "waiting_requests": st_cb.waiting_requests,
+                "kv_blocks_used": st_cb.kv_blocks_used,
+                "kv_blocks_cached": st_cb.kv_blocks_cached,
+                "kv_blocks_free": st_cb.kv_blocks_free,
+                "kv_blocks_total": st_cb.kv_blocks_total,
+                "prefix_cache_hit_rate": st_cb.prefix_cache_hit_rate,
+            })
+        return info
 
     def models_info(self) -> dict:
         return {
@@ -1380,6 +1439,42 @@ class W4A16ServerEngine:
                 f"Prompt length ({prompt_tokens}) must be < max_cache_len ({max_cache_len})"
             )
         max_new = min(int(req["max_tokens"]), max_cache_len - prompt_tokens)
+
+        if self._cb_engine is not None:
+            if self._closed:
+                raise RuntimeError("W4A16ServerEngine has been closed")
+            item = _BatchRequest(
+                req=req,
+                input_ids=[int(t) for t in input_ids[0].tolist()],
+                max_new=max_new,
+                stop_filter=stop_filter,
+                tools_active=tools_active,
+                json_mode=json_mode,
+                buffered=buffered,
+                out_queue=queue.Queue(),
+                enqueued_at=time.perf_counter(),
+                cancel_event=cancel_event,
+                json_schema=req.get("json_schema"),
+            )
+            with self._cb_cond:
+                self._cb_pending.append(item)
+                self._cb_cond.notify()
+            finished_cleanly = False
+            try:
+                while True:
+                    ev = item.out_queue.get()
+                    if ev["type"] == "error":
+                        finished_cleanly = True
+                        raise ev["error"]
+                    yield ev
+                    if ev["type"] == "done":
+                        finished_cleanly = True
+                        return
+            finally:
+                if not finished_cleanly:
+                    cancel_event.set()
+                    with self._cb_cond:
+                        self._cb_cond.notify()
 
         if self.max_batch_size > 1:
             if self._closed:
@@ -2152,8 +2247,22 @@ class W4A16ServerEngine:
                 "prefix_cache_misses_total": self._prefix_cache_misses_total,
                 "slot_refills_total": self._slot_refills_total,
                 "cancelled_requests_total": self._cancelled_requests_total,
-                "continuous_batching": self.continuous_batching,
+                "continuous_batching": bool(self.paged_continuous_batching or self.continuous_batching),
+                "paged_continuous_batching": self.paged_continuous_batching,
                 "model": self.model_name,
+                **(
+                    {
+                        "waiting_requests": cb_st.waiting_requests,
+                        "kv_blocks_used": cb_st.kv_blocks_used,
+                        "kv_blocks_cached": cb_st.kv_blocks_cached,
+                        "kv_blocks_free": cb_st.kv_blocks_free,
+                        "kv_blocks_total": cb_st.kv_blocks_total,
+                        "cb_active_requests": cb_st.active_requests,
+                        "cb_prefix_cache_hit_rate": cb_st.prefix_cache_hit_rate,
+                    }
+                    if (cb_st := (self._cb_engine.stats() if self._cb_engine is not None else None)) is not None
+                    else {}
+                ),
             }
 
     def prometheus_metrics(self) -> str:
@@ -2234,8 +2343,221 @@ class W4A16ServerEngine:
         ]
         return "\n".join(lines) + "\n"
 
+    def _cb_worker_loop(self) -> None:
+        """Background iteration-level continuous batching worker driving ContinuousBatchingEngine.step()."""
+        import w4a16_triton as _w4
+
+        while True:
+            with self._cb_cond:
+                while not self._cb_stop and not self._cb_pending and not self._cb_engine.has_unfinished_requests():
+                    self._cb_cond.wait(timeout=0.05)
+                if self._cb_stop:
+                    # Drain pending items on shutdown
+                    while self._cb_pending:
+                        it = self._cb_pending.popleft()
+                        it.out_queue.put({"type": "error", "error": RuntimeError("Server shutting down")})
+                    for meta in list(self._cb_active_items.values()):
+                        meta["item"].out_queue.put({"type": "error", "error": RuntimeError("Server shutting down")})
+                    self._cb_active_items.clear()
+                    return
+
+                # Admit newly arrived requests into ContinuousBatchingEngine
+                while self._cb_pending:
+                    it = self._cb_pending.popleft()
+                    if it.cancel_event.is_set():
+                        with self._metrics_lock:
+                            self._cancelled_requests_total += 1
+                        self._finalize_batch_slot(
+                            it,
+                            generated_ids=[],
+                            finish_reason="cancelled",
+                            buffered_parts=[],
+                            ttft_ms=0.0,
+                            t_start=it.enqueued_at,
+                        )
+                        continue
+                    req = it.req
+                    sp = _w4.SamplingParams(
+                        max_new_tokens=it.max_new,
+                        temperature=float(req.get("temperature", 0.0)),
+                        top_p=float(req.get("top_p", 1.0)),
+                        top_k=int(req.get("top_k", 0)),
+                        repetition_penalty=float(req.get("repetition_penalty", 1.0)),
+                        presence_penalty=float(req.get("presence_penalty", 0.0)),
+                        frequency_penalty=float(req.get("frequency_penalty", 0.0)),
+                        seed=req.get("seed"),
+                    )
+                    rid = self._cb_engine.add_request(it.input_ids, sampling_params=sp)
+                    self._cb_active_items[rid] = {
+                        "item": it,
+                        "generated_ids": [],
+                        "emitted_text": "",
+                        "buffered_parts": [],
+                        "ttft_ms": None,
+                        "cached_tokens": 0,
+                    }
+                    with self._metrics_lock:
+                        self._active_requests = len(self._cb_active_items)
+
+                # Abort any cancelled or timed-out active requests immediately
+                now = time.perf_counter()
+                for rid in list(self._cb_active_items.keys()):
+                    meta = self._cb_active_items[rid]
+                    it = meta["item"]
+                    if it.cancel_event.is_set():
+                        self._cb_engine.abort_request(rid)
+                        self._cb_active_items.pop(rid, None)
+                        with self._metrics_lock:
+                            self._cancelled_requests_total += 1
+                            self._active_requests = len(self._cb_active_items)
+                        self._finalize_batch_slot(
+                            it,
+                            generated_ids=meta["generated_ids"],
+                            finish_reason="cancelled",
+                            buffered_parts=meta["buffered_parts"],
+                            ttft_ms=meta["ttft_ms"],
+                            t_start=it.enqueued_at,
+                        )
+                    elif self.request_timeout_s > 0.0 and (now - it.enqueued_at) >= self.request_timeout_s:
+                        self._cb_engine.abort_request(rid)
+                        self._cb_active_items.pop(rid, None)
+                        with self._metrics_lock:
+                            self._cancelled_requests_total += 1
+                            self._active_requests = len(self._cb_active_items)
+                        it.out_queue.put(
+                            {"type": "error", "error": TimeoutError(f"Request exceeded timeout of {self.request_timeout_s}s")}
+                        )
+
+                if not self._cb_engine.has_unfinished_requests():
+                    continue
+
+                try:
+                    step_outs = self._cb_engine.step()
+                except Exception as exc:
+                    for rid, meta in list(self._cb_active_items.items()):
+                        self._cb_engine.abort_request(rid)
+                        meta["item"].out_queue.put({"type": "error", "error": exc})
+                    self._cb_active_items.clear()
+                    with self._metrics_lock:
+                        self._active_requests = 0
+                    continue
+
+                if step_outs:
+                    with self._metrics_lock:
+                        self._batches_total += 1
+                        self._batch_size_sum += len(step_outs)
+
+                for so in step_outs:
+                    meta = self._cb_active_items.get(so.request_id)
+                    if meta is None:
+                        continue
+                    it = meta["item"]
+                    meta["cached_tokens"] = so.cached_prompt_tokens
+                    if meta["ttft_ms"] is None:
+                        meta["ttft_ms"] = (time.perf_counter() - it.enqueued_at) * 1000.0
+
+                    tok_id = so.token_id
+                    stopped_by_filter = False
+                    if tok_id is not None and not (so.finished and so.finish_reason == "stop" and tok_id in self.eos_token_ids):
+                        meta["generated_ids"].append(tok_id)
+                        decoded = self.tokenizer.decode(meta["generated_ids"], skip_special_tokens=True)
+                        if not decoded.endswith("�") and len(decoded) > len(meta["emitted_text"]):
+                            delta = decoded[len(meta["emitted_text"]):]
+                            meta["emitted_text"] = decoded
+                            safe = it.stop_filter.push(delta)
+                            if safe:
+                                if it.buffered:
+                                    meta["buffered_parts"].append(safe)
+                                else:
+                                    it.out_queue.put({"type": "delta", "text": safe})
+                            if it.stop_filter.stopped:
+                                stopped_by_filter = True
+
+                    if stopped_by_filter and not so.finished:
+                        self._cb_engine.abort_request(so.request_id)
+                        self._cb_active_items.pop(so.request_id, None)
+                        with self._metrics_lock:
+                            self._active_requests = len(self._cb_active_items)
+                        total_s = time.perf_counter() - it.enqueued_at
+                        self._finalize_cb_item(meta, finish_reason="stop", total_s=total_s)
+                    elif so.finished:
+                        self._cb_active_items.pop(so.request_id, None)
+                        with self._metrics_lock:
+                            self._active_requests = len(self._cb_active_items)
+                        total_s = time.perf_counter() - it.enqueued_at
+                        self._finalize_cb_item(meta, finish_reason=so.finish_reason or "length", total_s=total_s)
+
+    def _finalize_cb_item(self, meta: dict, *, finish_reason: str, total_s: float) -> None:
+        it = meta["item"]
+        generated_ids = meta["generated_ids"]
+        buffered_parts = meta["buffered_parts"]
+        rem = it.stop_filter.flush()
+        if rem:
+            if it.buffered:
+                buffered_parts.append(rem)
+            else:
+                it.out_queue.put({"type": "delta", "text": rem})
+
+        tool_calls = None
+        if it.buffered:
+            full_text = "".join(buffered_parts)
+            if it.tools_active:
+                tool_calls, clean_text = parse_tool_calls(full_text)
+                if tool_calls:
+                    finish_reason = "tool_calls"
+                    if clean_text:
+                        it.out_queue.put({"type": "delta", "text": clean_text})
+                elif full_text:
+                    it.out_queue.put({"type": "delta", "text": full_text})
+            elif it.json_mode:
+                extracted, _ = extract_json_object(full_text)
+                if extracted:
+                    it.out_queue.put({"type": "delta", "text": extracted})
+                elif full_text:
+                    it.out_queue.put({"type": "delta", "text": full_text})
+
+        total_ms = total_s * 1000.0
+        n_comp = len(generated_ids)
+        tok_per_s = (n_comp / total_s) if total_s > 0 else 0.0
+        eff_ttft = meta["ttft_ms"] if meta["ttft_ms"] is not None else total_ms
+        cached_toks = int(meta.get("cached_tokens", 0))
+        self.record_request(
+            streaming=bool(it.req.get("stream", False)),
+            prompt_tokens=len(it.input_ids),
+            cached_tokens=cached_toks,
+            completion_tokens=n_comp,
+            ttft_ms=eff_ttft,
+            total_ms=total_ms,
+        )
+        it.out_queue.put(
+            {
+                "type": "done",
+                "finish_reason": finish_reason,
+                "prompt_tokens": len(it.input_ids),
+                "completion_tokens": n_comp,
+                "cached_tokens": cached_toks,
+                "ttft_ms": eff_ttft,
+                "total_ms": total_ms,
+                "tok_per_s": tok_per_s,
+                "tool_calls": tool_calls,
+                "logprobs_entries": None,
+            }
+        )
+
     def close(self) -> None:
         self._closed = True
+        if self._cb_thread is not None:
+            with self._cb_cond:
+                self._cb_stop = True
+                self._cb_cond.notify_all()
+            self._cb_thread.join(timeout=5.0)
+            self._cb_thread = None
+        if self._cb_engine is not None:
+            try:
+                self._cb_engine.close()
+            except Exception:
+                pass
+            self._cb_engine = None
         if getattr(self, "_spec_decoder", None) is not None:
             try:
                 self._spec_decoder.close()
@@ -2339,7 +2661,7 @@ def create_server(
             if path == "/v1/models":
                 self._send_json(HTTPStatus.OK, engine.models_info())
                 return
-            if path == "/metrics":
+            if path in ("/metrics", "/v1/metrics"):
                 self._send_json(HTTPStatus.OK, engine.metrics_info())
                 return
             if path == "/metrics/prometheus":
@@ -2823,6 +3145,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=5,
         help="Max draft tokens proposed per step when --speculative-ngram is enabled (default: 5)",
     )
+    p.add_argument(
+        "--continuous-batching",
+        action="store_true",
+        help="Enable iteration-level paged ContinuousBatchingEngine (auto-raises max-batch-size to 16 if unset)",
+    )
+    p.add_argument(
+        "--prefix-caching",
+        dest="prefix_caching",
+        action="store_true",
+        default=None,
+        help="Enable automatic block-level CoW prefix caching (default: enabled)",
+    )
+    p.add_argument(
+        "--no-prefix-caching",
+        dest="prefix_caching",
+        action="store_false",
+        help="Disable automatic block-level CoW prefix caching",
+    )
+    p.add_argument(
+        "--max-num-blocks",
+        type=int,
+        default=None,
+        help="Optional physical KV block pool size for --continuous-batching (default: auto)",
+    )
     return p
 
 
@@ -2849,9 +3195,9 @@ def main(argv: list[str] | None = None) -> int:
             kv_group_size=args.kv_group_size,
             dtype=args.dtype,
             device=args.device,
-            prefix_cache=not args.no_prefix_cache,
+            prefix_cache=(not args.no_prefix_cache) if args.prefix_caching is None else bool(args.prefix_caching),
             prefill_chunk_size=args.prefill_chunk_size,
-            max_batch_size=args.max_batch_size,
+            max_batch_size=(16 if (args.continuous_batching and args.max_batch_size == 1) else args.max_batch_size),
             batch_wait_ms=args.batch_wait_ms,
             revision=args.revision,
             continuous_batching=not args.no_continuous_batching,
@@ -2859,6 +3205,9 @@ def main(argv: list[str] | None = None) -> int:
             fuse_all=args.fuse_all,
             speculative_ngram=args.speculative_ngram,
             speculative_k=args.speculative_k,
+            paged_continuous_batching=args.continuous_batching,
+            max_num_blocks=args.max_num_blocks,
+            cb_prefill_chunk_size=(256 if (args.continuous_batching and args.prefill_chunk_size == 32) else args.prefill_chunk_size),
         )
         return _serve_engine(engine, args)
     if not args.model:
@@ -2880,15 +3229,18 @@ def main(argv: list[str] | None = None) -> int:
         dtype=args.dtype,
         checkpoint=args.checkpoint,
         device=args.device,
-        prefix_cache=not args.no_prefix_cache,
+        prefix_cache=(not args.no_prefix_cache) if args.prefix_caching is None else bool(args.prefix_caching),
         prefill_chunk_size=args.prefill_chunk_size,
-        max_batch_size=args.max_batch_size,
+        max_batch_size=(16 if (args.continuous_batching and args.max_batch_size == 1) else args.max_batch_size),
         batch_wait_ms=args.batch_wait_ms,
         continuous_batching=not args.no_continuous_batching,
         request_timeout_s=args.request_timeout_s,
         fuse_all=args.fuse_all,
         speculative_ngram=args.speculative_ngram,
         speculative_k=args.speculative_k,
+        paged_continuous_batching=args.continuous_batching,
+        max_num_blocks=args.max_num_blocks,
+        cb_prefill_chunk_size=(256 if (args.continuous_batching and args.prefill_chunk_size == 32) else args.prefill_chunk_size),
     )
     return _serve_engine(engine, args)
 

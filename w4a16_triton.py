@@ -51,7 +51,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -9278,7 +9278,7 @@ class PagedKVLayer(_HFCacheLayerMixinBase):
             if self.layer_idx == len(parent.layers) - 1:
                 parent._step_prepared = False
 
-        if parent._native_paged_decode and T == 1:
+        if parent._native_paged_decode and T == 1 and key_states.is_cuda:
             return self.k_pool, self.v_pool
 
         return self.gather_contiguous(parent._gpu_block_tables, parent._gpu_seq_lens)
@@ -9340,8 +9340,23 @@ class PagedKVLayer(_HFCacheLayerMixinBase):
         return total
 
 
+def hash_prefix_block(prev_hash: int, block_tokens: Sequence[int]) -> int:
+    """Deterministic 64-bit rolling blake2b hash for a full block_size-aligned prefix block."""
+    import hashlib
+    import struct
+
+    h = hashlib.blake2b(digest_size=8)
+    h.update(struct.pack("<Q", int(prev_hash) & 0xFFFFFFFFFFFFFFFF))
+    buf = bytearray(8 * len(block_tokens))
+    for idx, tok in enumerate(block_tokens):
+        struct.pack_into("<q", buf, idx * 8, int(tok))
+    h.update(buf)
+    return int.from_bytes(h.digest(), "little", signed=False)
+
+
 class PagedKVCache(_HFCacheBase):
-    """Dynamic paged KV cache with fixed-size physical blocks, CoW shared-prefix forking, and CUDA-Graph support.
+    """Dynamic paged KV cache with fixed-size physical blocks, CoW shared-prefix forking,
+    automatic block-level prefix caching (LRU eviction), and CUDA-Graph support.
 
     Supports FP16/BF16, native INT8/UINT8, and native packed INT4 physical block pools
     (kv_cache_dtype="fp16" | "bf16" | "int8" | "int4") with on-the-fly SRAM dequantization
@@ -9358,6 +9373,7 @@ class PagedKVCache(_HFCacheBase):
         kv_cache_dtype: str = "fp16",
         kv_quant_mode: str = "asymmetric",
         kv_group_size: int | None = None,
+        enable_prefix_caching: bool = False,
         offloading: bool = False,
         offload_only_non_sliding: bool = True,
         **kwargs,
@@ -9392,6 +9408,17 @@ class PagedKVCache(_HFCacheBase):
         self._seq_lens: dict[int, int] = {}
         self._active_seq_ids: list[int] = []
 
+        # Automatic block-level CoW prefix caching state (LRU eviction for ref_count == 0 blocks)
+        from collections import OrderedDict as _OrderedDict
+        self.enable_prefix_caching: bool = bool(enable_prefix_caching)
+        self._prefix_hash_to_block: dict[int, int] = {}
+        self._block_to_prefix_hash: dict[int, int] = {}
+        self._evictable_cached_blocks: _OrderedDict[int, int] = _OrderedDict()
+        self._prefix_cache_block_hits: int = 0
+        self._prefix_cache_block_misses: int = 0
+        self._prefix_cache_token_hits: int = 0
+        self._prefix_cache_evictions: int = 0
+
         self._step_prepared: bool = False
         self._step_post_max_len: int = 0
         self._static_decode_mode: bool = False
@@ -9408,13 +9435,20 @@ class PagedKVCache(_HFCacheBase):
         )
 
     def _alloc_physical_block(self) -> int:
-        if not self._free_blocks:
-            raise RuntimeError(
-                f"PagedKVCache out of physical blocks (num_blocks={self.num_blocks}, active_seqs={len(self._seq_block_tables)})"
-            )
-        blk = self._free_blocks.pop()
-        self._ref_counts[blk] = 1
-        return blk
+        if self._free_blocks:
+            blk = self._free_blocks.pop()
+            self._ref_counts[blk] = 1
+            return blk
+        if self._evictable_cached_blocks:
+            blk, bh = self._evictable_cached_blocks.popitem(last=False)
+            self._prefix_hash_to_block.pop(bh, None)
+            self._block_to_prefix_hash.pop(blk, None)
+            self._prefix_cache_evictions += 1
+            self._ref_counts[blk] = 1
+            return blk
+        raise RuntimeError(
+            f"PagedKVCache out of physical blocks (num_blocks={self.num_blocks}, active_seqs={len(self._seq_block_tables)})"
+        )
 
     def _decref_physical_block(self, blk: int) -> None:
         rc = self._ref_counts[blk] - 1
@@ -9422,7 +9456,111 @@ class PagedKVCache(_HFCacheBase):
             raise RuntimeError(f"Physical block {blk} ref_count underflow")
         self._ref_counts[blk] = rc
         if rc == 0:
+            bh = self._block_to_prefix_hash.get(blk)
+            if self.enable_prefix_caching and bh is not None:
+                self._evictable_cached_blocks[blk] = bh
+            else:
+                if bh is not None:
+                    self._prefix_hash_to_block.pop(bh, None)
+                    self._block_to_prefix_hash.pop(blk, None)
+                self._free_blocks.append(blk)
+
+    def num_available_blocks(self) -> int:
+        """Total blocks available for immediate allocation (free + LRU-evictable cached prefix blocks)."""
+        return len(self._free_blocks) + len(self._evictable_cached_blocks)
+
+    def match_prefix(self, seq_id: int, prompt_tokens: Sequence[int]) -> int:
+        """Attach cached full prefix blocks to seq_id (CoW) and return matched token count.
+
+        Always leaves at least 1 prompt token uncached so the model computes logits for the last token.
+        """
+        if seq_id not in self._seq_block_tables:
+            self.allocate_seq(seq_id, 0)
+        if self._seq_lens[seq_id] != 0:
+            raise ValueError(f"match_prefix requires an empty sequence (seq_id={seq_id}, len={self._seq_lens[seq_id]})")
+        if not self.enable_prefix_caching:
+            return 0
+        n_toks = len(prompt_tokens)
+        bs = self.block_size
+        # Leave at least 1 token uncached so logits for the last prompt token are always produced
+        max_full_blocks = (n_toks - 1) // bs if n_toks > 1 else 0
+        if max_full_blocks <= 0:
+            return 0
+
+        blocks = self._seq_block_tables[seq_id]
+        prev_h = 0
+        matched_blocks = 0
+        for i in range(max_full_blocks):
+            blk_toks = prompt_tokens[i * bs : (i + 1) * bs]
+            h = hash_prefix_block(prev_h, blk_toks)
+            phys = self._prefix_hash_to_block.get(h)
+            if phys is None:
+                self._prefix_cache_block_misses += max_full_blocks - i
+                break
+            if self._ref_counts[phys] == 0:
+                self._evictable_cached_blocks.pop(phys, None)
+            self._ref_counts[phys] += 1
+            blocks.append(phys)
+            matched_blocks += 1
+            self._prefix_cache_block_hits += 1
+            prev_h = h
+
+        matched_tokens = matched_blocks * bs
+        self._seq_lens[seq_id] = matched_tokens
+        self._prefix_cache_token_hits += matched_tokens
+        return matched_tokens
+
+    def register_prefix_blocks(self, seq_id: int, tokens: Sequence[int]) -> int:
+        """Register all populated full block_size-aligned blocks of seq_id in the prefix cache."""
+        if not self.enable_prefix_caching:
+            return 0
+        if seq_id not in self._seq_block_tables:
+            raise KeyError(f"Sequence {seq_id} is not allocated")
+        bs = self.block_size
+        populated = min(len(tokens), self._seq_lens[seq_id])
+        num_full = populated // bs
+        if num_full <= 0:
+            return 0
+        blocks = self._seq_block_tables[seq_id]
+        prev_h = 0
+        newly_registered = 0
+        for i in range(num_full):
+            blk_toks = tokens[i * bs : (i + 1) * bs]
+            h = hash_prefix_block(prev_h, blk_toks)
+            phys = blocks[i]
+            existing = self._prefix_hash_to_block.get(h)
+            if existing is None and phys not in self._block_to_prefix_hash:
+                self._prefix_hash_to_block[h] = phys
+                self._block_to_prefix_hash[phys] = h
+                newly_registered += 1
+            prev_h = h
+        return newly_registered
+
+    def clear_prefix_cache(self) -> int:
+        """Evict all unreferenced cached prefix blocks back to the free list."""
+        evicted = 0
+        while self._evictable_cached_blocks:
+            blk, bh = self._evictable_cached_blocks.popitem(last=False)
+            self._prefix_hash_to_block.pop(bh, None)
+            self._block_to_prefix_hash.pop(blk, None)
             self._free_blocks.append(blk)
+            evicted += 1
+        return evicted
+
+    def prefix_cache_stats(self) -> dict[str, int | float]:
+        hits = self._prefix_cache_block_hits
+        misses = self._prefix_cache_block_misses
+        total = hits + misses
+        return {
+            "enabled": bool(self.enable_prefix_caching),
+            "hits": hits,
+            "misses": misses,
+            "hit_tokens": self._prefix_cache_token_hits,
+            "evictions": self._prefix_cache_evictions,
+            "cached_blocks": len(self._evictable_cached_blocks),
+            "indexed_blocks": len(self._prefix_hash_to_block),
+            "hit_rate": round(hits / total, 4) if total > 0 else 0.0,
+        }
 
     def allocate_seq(self, seq_id: int, num_tokens: int = 0) -> list[int]:
         """Register a new sequence and allocate physical slots for num_tokens."""
@@ -9490,7 +9628,9 @@ class PagedKVCache(_HFCacheBase):
 
         # If writing into a partially-filled tail block that is shared (ref_count > 1), Copy-on-Write!
         tail_offset = cur_len % bs
-        if tail_offset != 0 and blocks and self._ref_counts[blocks[-1]] > 1:
+        if tail_offset != 0 and blocks and (
+            self._ref_counts[blocks[-1]] > 1 or blocks[-1] in self._block_to_prefix_hash
+        ):
             old_blk = blocks[-1]
             new_blk = self._alloc_physical_block()
             for layer in self.layers:
@@ -9657,7 +9797,9 @@ class PagedKVCache(_HFCacheBase):
                 cfg._attn_implementation = self._prev_attn_impl
 
     def utilization(self) -> dict[str, int | float | str]:
-        used = self.num_blocks - len(self._free_blocks)
+        active = sum(1 for rc in self._ref_counts if rc > 0)
+        cached = len(self._evictable_cached_blocks)
+        free = len(self._free_blocks)
         shared = sum(1 for rc in self._ref_counts if rc > 1)
         total_refs = sum(self._ref_counts)
         total_tokens = sum(self._seq_lens.values())
@@ -9665,13 +9807,16 @@ class PagedKVCache(_HFCacheBase):
             "kv_cache_dtype": self.kv_cache_dtype,
             "kv_quant_mode": self.kv_quant_mode,
             "num_blocks": self.num_blocks,
-            "used_blocks": used,
-            "free_blocks": len(self._free_blocks),
+            "used_blocks": active,
+            "cached_blocks": cached,
+            "free_blocks": free,
+            "available_blocks": free + cached,
             "shared_blocks": shared,
             "total_ref_blocks": total_refs,
-            "utilization_pct": round(100.0 * used / self.num_blocks, 2) if self.num_blocks > 0 else 0.0,
+            "utilization_pct": round(100.0 * active / self.num_blocks, 2) if self.num_blocks > 0 else 0.0,
             "active_seqs": len(self._seq_block_tables),
             "total_tokens": total_tokens,
+            "prefix_cache_hit_rate": self.prefix_cache_stats()["hit_rate"],
         }
 
     def vram_bytes(self) -> int:
@@ -9681,8 +9826,8 @@ class PagedKVCache(_HFCacheBase):
         return self.vram_bytes()
 
     def active_vram_bytes(self) -> int:
-        used = self.num_blocks - len(self._free_blocks)
-        return used * sum(layer.block_bytes() for layer in self.layers)
+        active = sum(1 for rc in self._ref_counts if rc > 0)
+        return active * sum(layer.block_bytes() for layer in self.layers)
 
     def fp16_static_equivalent_bytes(self, max_cache_len: int, num_seqs: int | None = None) -> int:
         nseq = len(self._seq_block_tables) if num_seqs is None else int(num_seqs)
@@ -9701,6 +9846,13 @@ class PagedKVCache(_HFCacheBase):
         self._seq_block_tables.clear()
         self._seq_lens.clear()
         self._active_seq_ids.clear()
+        self._prefix_hash_to_block.clear()
+        self._block_to_prefix_hash.clear()
+        self._evictable_cached_blocks.clear()
+        self._prefix_cache_block_hits = 0
+        self._prefix_cache_block_misses = 0
+        self._prefix_cache_token_hits = 0
+        self._prefix_cache_evictions = 0
         self._step_prepared = False
         self._step_post_max_len = 0
         self._static_decode_mode = False
@@ -11651,6 +11803,602 @@ class SpeculativeDecoder:
         self.close()
         return False
 
+
+
+# ---------------------------------------------------------------------------
+# v2.6.0: Iteration-Level Continuous Batching Engine + Chunked Prefill + CoW Prefix Caching
+# ---------------------------------------------------------------------------
+
+from dataclasses import dataclass as _dataclass, field as _field
+
+
+@_dataclass
+class SamplingParams:
+    """Per-request sampling and stopping parameters for ContinuousBatchingEngine."""
+    max_new_tokens: int = 128
+    temperature: float = 0.0
+    top_p: float = 1.0
+    top_k: int = 0
+    repetition_penalty: float = 1.0
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    stop_token_ids: tuple[int, ...] | list[int] | None = None
+    ignore_eos: bool = False
+    seed: int | None = None
+
+
+@_dataclass
+class RequestState:
+    """Live scheduler state for one request inside ContinuousBatchingEngine."""
+    request_id: str
+    prompt_ids: list[int]
+    sampling_params: SamplingParams
+    seq_id: int | None = None
+    status: str = "waiting"  # waiting | prefilling | decoding | finished | aborted
+    cached_prompt_tokens: int = 0
+    prefill_offset: int = 0
+    generated_ids: list[int] = _field(default_factory=list)
+    next_input_token: int | None = None
+    finish_reason: str | None = None
+    created_at: float = 0.0
+    first_token_at: float | None = None
+    finished_at: float | None = None
+    generator: torch.Generator | None = None
+
+
+@_dataclass
+class StepOutput:
+    """Incremental output emitted for a request during one ContinuousBatchingEngine.step()."""
+    request_id: str
+    token_id: int | None
+    finished: bool
+    finish_reason: str | None = None
+    generated_tokens: int = 0
+    cached_prompt_tokens: int = 0
+    prompt_tokens: int = 0
+
+
+@_dataclass
+class GenerationOutput:
+    """Completed output returned by ContinuousBatchingEngine.generate_batch()."""
+    request_id: str
+    prompt_ids: list[int]
+    generated_ids: list[int]
+    text: str | None
+    finish_reason: str
+    prompt_tokens: int
+    cached_prompt_tokens: int
+    generated_tokens: int
+    ttft_s: float
+    total_time_s: float
+
+
+@_dataclass
+class EngineStats:
+    """Live telemetry snapshot for ContinuousBatchingEngine."""
+    active_requests: int
+    waiting_requests: int
+    finished_requests: int
+    aborted_requests: int
+    kv_blocks_used: int
+    kv_blocks_cached: int
+    kv_blocks_free: int
+    kv_blocks_total: int
+    prefix_cache_hits: int
+    prefix_cache_misses: int
+    prefix_cache_evictions: int
+    prefix_cache_hit_rate: float
+    total_prompt_tokens: int
+    total_cached_prompt_tokens: int
+    total_generated_tokens: int
+    kv_cache_dtype: str
+    active_vram_bytes: int
+
+
+class ContinuousBatchingEngine:
+    """Iteration-level continuous batching engine powered by PagedKVCache + Triton PagedAttention.
+
+    Features:
+      - Automatic block-level Copy-on-Write prefix caching (with LRU eviction)
+      - Chunked prefill (configurable prefill_chunk_size)
+      - Dynamic B-wide batched decode across mixed-length active sequences
+      - Immediate KV block release on request completion or abort_request()
+      - Full support for fp16, bf16, int8, and int4 paged KV caches
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        tokenizer=None,
+        *,
+        max_batch_size: int = 16,
+        max_num_blocks: int | None = None,
+        block_size: int = 16,
+        kv_cache_dtype: str = "fp16",
+        kv_quant_mode: str = "asymmetric",
+        kv_group_size: int | None = None,
+        enable_prefix_caching: bool = True,
+        prefill_chunk_size: int = 256,
+        eos_token_id: int | Sequence[int] | None = None,
+        device: torch.device | str | None = None,
+    ):
+        if max_batch_size <= 0:
+            raise ValueError(f"max_batch_size must be positive, got {max_batch_size}")
+        if prefill_chunk_size < 0:
+            raise ValueError(f"prefill_chunk_size must be >= 0, got {prefill_chunk_size}")
+
+        self.model = model
+        self.tokenizer = tokenizer
+        self.max_batch_size = int(max_batch_size)
+        self.block_size = int(block_size)
+        self.kv_cache_dtype = str(kv_cache_dtype).lower()
+        self.enable_prefix_caching = bool(enable_prefix_caching)
+        self.prefill_chunk_size = int(prefill_chunk_size)
+
+        if device is None:
+            try:
+                self.device = next(model.parameters()).device
+            except StopIteration:
+                self.device = torch.device("cpu")
+        else:
+            self.device = torch.device(device)
+
+        cfg = getattr(model, "config", None)
+        num_layers = None
+        if cfg is not None:
+            text_cfg = cfg.get_text_config(decoder=True) if hasattr(cfg, "get_text_config") else cfg
+            num_layers = getattr(text_cfg, "num_hidden_layers", None)
+        if num_layers is None:
+            num_layers = 1
+
+        if max_num_blocks is None:
+            max_num_blocks = max(256, self.max_batch_size * 128)
+
+        self.paged_cache = PagedKVCache(
+            config=cfg,
+            num_blocks=int(max_num_blocks),
+            block_size=self.block_size,
+            num_hidden_layers=int(num_layers),
+            native_paged_decode=True,
+            kv_cache_dtype=self.kv_cache_dtype,
+            kv_quant_mode=kv_quant_mode,
+            kv_group_size=kv_group_size,
+            enable_prefix_caching=self.enable_prefix_caching,
+        )
+        self.paged_cache.attach_to_model(self.model)
+
+        # Resolve EOS token IDs
+        eos_ids: list[int] = []
+        if eos_token_id is not None:
+            eos_ids.extend(_normalize_eos_token_ids(eos_token_id))
+        else:
+            for cand in (
+                getattr(tokenizer, "eos_token_id", None) if tokenizer is not None else None,
+                getattr(getattr(model, "generation_config", None), "eos_token_id", None),
+                getattr(cfg, "eos_token_id", None),
+            ):
+                for cid in _normalize_eos_token_ids(cand):
+                    if cid not in eos_ids:
+                        eos_ids.append(cid)
+        self.eos_token_ids: tuple[int, ...] = tuple(eos_ids)
+
+        self._waiting: list[RequestState] = []
+        self._running: list[RequestState] = []
+        self._requests: dict[str, RequestState] = {}
+        self._finished_outputs: dict[str, GenerationOutput] = {}
+        self._next_seq_id: int = 0
+        self._next_req_num: int = 0
+
+        self._finished_count: int = 0
+        self._aborted_count: int = 0
+        self._total_prompt_tokens: int = 0
+        self._total_cached_prompt_tokens: int = 0
+        self._total_generated_tokens: int = 0
+        self._closed: bool = False
+        try:
+            _sig_params = inspect.signature(self.model.forward).parameters
+            self._cache_kwarg = "cache" if ("cache" in _sig_params and "past_key_values" not in _sig_params) else "past_key_values"
+        except Exception:
+            self._cache_kwarg = "past_key_values"
+
+    def add_request(
+        self,
+        prompt_ids: Sequence[int],
+        sampling_params: SamplingParams | None = None,
+        request_id: str | None = None,
+    ) -> str:
+        """Enqueue a new generation request and return its request_id."""
+        import time as _time
+
+        pids = [int(t) for t in prompt_ids]
+        if not pids:
+            raise ValueError("prompt_ids must be non-empty")
+        params = sampling_params if sampling_params is not None else SamplingParams()
+        if params.max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {params.max_new_tokens}")
+        if request_id is None:
+            request_id = f"req-{self._next_req_num}"
+            self._next_req_num += 1
+        if request_id in self._requests and self._requests[request_id].status in ("waiting", "prefilling", "decoding"):
+            raise ValueError(f"Request {request_id!r} is already active")
+
+        gen = make_sampling_generator(params.seed, self.device) if params.seed is not None else None
+        req = RequestState(
+            request_id=request_id,
+            prompt_ids=pids,
+            sampling_params=params,
+            status="waiting",
+            created_at=_time.perf_counter(),
+            generator=gen,
+        )
+        self._requests[request_id] = req
+        self._waiting.append(req)
+        self._total_prompt_tokens += len(pids)
+        return request_id
+
+    def abort_request(self, request_id: str) -> bool:
+        """Abort a waiting or active request, immediately releasing its KV blocks."""
+        import time as _time
+
+        req = self._requests.get(request_id)
+        if req is None or req.status in ("finished", "aborted"):
+            return False
+        if req.status == "waiting":
+            self._waiting = [r for r in self._waiting if r.request_id != request_id]
+        else:
+            self._running = [r for r in self._running if r.request_id != request_id]
+            if req.seq_id is not None:
+                self.paged_cache.free_seq(req.seq_id)
+                req.seq_id = None
+        req.status = "aborted"
+        req.finish_reason = "abort"
+        req.finished_at = _time.perf_counter()
+        self._aborted_count += 1
+        return True
+
+    def has_unfinished_requests(self) -> bool:
+        return bool(self._waiting or self._running)
+
+    def _blocks_needed_for_tokens(self, cur_len: int, add_tokens: int) -> int:
+        if add_tokens <= 0:
+            return 0
+        bs = self.block_size
+        cur_blks = (cur_len + bs - 1) // bs if cur_len > 0 else 0
+        new_blks = (cur_len + add_tokens + bs - 1) // bs
+        return max(0, new_blks - cur_blks)
+
+    def _estimate_prefix_cached_blocks(self, prompt_ids: Sequence[int]) -> int:
+        if not self.enable_prefix_caching or len(prompt_ids) <= 1:
+            return 0
+        bs = self.block_size
+        max_full = (len(prompt_ids) - 1) // bs
+        prev_h = 0
+        matched = 0
+        for i in range(max_full):
+            h = hash_prefix_block(prev_h, prompt_ids[i * bs : (i + 1) * bs])
+            if h not in self.paged_cache._prefix_hash_to_block:
+                break
+            matched += 1
+            prev_h = h
+        return matched
+
+    def _sample_for_request(self, req: RequestState, logits_1d: torch.Tensor) -> int:
+        p = req.sampling_params
+        l = logits_1d.unsqueeze(0) if logits_1d.ndim == 1 else logits_1d
+        if p.repetition_penalty != 1.0:
+            seen = req.prompt_ids + req.generated_ids
+            l = apply_repetition_penalty(l, seen, p.repetition_penalty)
+        if p.presence_penalty != 0.0 or p.frequency_penalty != 0.0:
+            l = apply_presence_frequency_penalty(
+                l, req.generated_ids, presence_penalty=p.presence_penalty, frequency_penalty=p.frequency_penalty
+            )
+        tok = sample_next_token(
+            l,
+            temperature=p.temperature,
+            top_k=p.top_k,
+            top_p=p.top_p,
+            generator=req.generator,
+        )
+        return int(tok.item())
+
+    def _is_stop_token(self, req: RequestState, tok: int) -> bool:
+        p = req.sampling_params
+        if not p.ignore_eos and tok in self.eos_token_ids:
+            return True
+        if p.stop_token_ids and tok in p.stop_token_ids:
+            return True
+        return False
+
+    def _retire_request(self, req: RequestState, reason: str) -> None:
+        import time as _time
+
+        req.status = "finished"
+        req.finish_reason = reason
+        req.finished_at = _time.perf_counter()
+        if req.seq_id is not None:
+            self.paged_cache.free_seq(req.seq_id)
+            req.seq_id = None
+        self._running = [r for r in self._running if r.request_id != req.request_id]
+        self._finished_count += 1
+        text = None
+        if self.tokenizer is not None and hasattr(self.tokenizer, "decode"):
+            try:
+                text = self.tokenizer.decode(req.generated_ids, skip_special_tokens=True)
+            except Exception:
+                text = None
+        ttft = (req.first_token_at - req.created_at) if req.first_token_at is not None else 0.0
+        total_t = max(0.0, req.finished_at - req.created_at)
+        self._finished_outputs[req.request_id] = GenerationOutput(
+            request_id=req.request_id,
+            prompt_ids=list(req.prompt_ids),
+            generated_ids=list(req.generated_ids),
+            text=text,
+            finish_reason=reason,
+            prompt_tokens=len(req.prompt_ids),
+            cached_prompt_tokens=req.cached_prompt_tokens,
+            generated_tokens=len(req.generated_ids),
+            ttft_s=ttft,
+            total_time_s=total_t,
+        )
+
+    def _admit_waiting(self) -> None:
+        while len(self._running) < self.max_batch_size and self._waiting:
+            req = self._waiting[0]
+            if req.sampling_params.max_new_tokens == 0:
+                self._waiting.pop(0)
+                self._retire_request(req, "length")
+                continue
+
+            cached_blks = self._estimate_prefix_cached_blocks(req.prompt_ids)
+            uncached_toks = len(req.prompt_ids) - cached_blks * self.block_size
+            first_chunk = uncached_toks if self.prefill_chunk_size <= 0 else min(uncached_toks, self.prefill_chunk_size)
+            needed_blks = self._blocks_needed_for_tokens(cached_blks * self.block_size, first_chunk)
+            # Reserve at least 1 extra block when other requests are running so decode can progress cleanly
+            min_required = needed_blks + (1 if self._running else 0)
+            if self.paged_cache.num_available_blocks() < min_required:
+                if not self._running:
+                    raise RuntimeError(
+                        f"Request {req.request_id!r} requires at least {needed_blks} KV blocks, "
+                        f"but only {self.paged_cache.num_available_blocks()} are available "
+                        f"(max_num_blocks={self.paged_cache.num_blocks})."
+                    )
+                break
+
+            self._waiting.pop(0)
+            seq_id = self._next_seq_id
+            self._next_seq_id += 1
+            req.seq_id = seq_id
+            self.paged_cache.allocate_seq(seq_id, 0)
+            req.status = "prefilling"
+            self._running.append(req)
+
+    def step(self) -> list[StepOutput]:
+        """Run one scheduler iteration: admit waiting requests, run chunked prefill, run batched decode."""
+        import time as _time
+
+        if self._closed:
+            raise RuntimeError("ContinuousBatchingEngine is closed")
+
+        # Snapshot pre-existing decoding requests before admission so newly prefilled requests
+        # don't produce two tokens in a single step.
+        pre_decoding = [r for r in self._running if r.status == "decoding"]
+        self._admit_waiting()
+
+        outputs: list[StepOutput] = []
+
+        # 1. Chunked prefill for active prefilling requests
+        prefilling = [r for r in self._running if r.status == "prefilling"]
+        with torch.inference_mode():
+            for req in prefilling:
+                if self.enable_prefix_caching and req.prefill_offset == 0 and req.seq_id is not None:
+                    matched = self.paged_cache.match_prefix(req.seq_id, req.prompt_ids)
+                    req.cached_prompt_tokens = matched
+                    req.prefill_offset = matched
+                    self._total_cached_prompt_tokens += matched
+                remaining = len(req.prompt_ids) - req.prefill_offset
+                if remaining <= 0:
+                    continue
+                chunk_len = remaining if self.prefill_chunk_size <= 0 else min(remaining, self.prefill_chunk_size)
+                needed = self._blocks_needed_for_tokens(req.prefill_offset, chunk_len)
+                if self.paged_cache.num_available_blocks() < needed:
+                    # Defer this chunk to a later step after active decode requests finish and free blocks
+                    continue
+
+                prev_len = req.prefill_offset
+                chunk_ids = req.prompt_ids[prev_len : prev_len + chunk_len]
+                self.paged_cache.set_active_seqs([req.seq_id])
+                input_ids = torch.tensor([chunk_ids], dtype=torch.long, device=self.device)
+                position_ids = torch.arange(prev_len, prev_len + chunk_len, dtype=torch.long, device=self.device).unsqueeze(0)
+                cache_position = torch.arange(prev_len, prev_len + chunk_len, dtype=torch.long, device=self.device)
+
+                out = self.model(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_position=cache_position,
+                    use_cache=True,
+                    **{self._cache_kwarg: self.paged_cache},
+                )
+                req.prefill_offset = prev_len + chunk_len
+                if self.enable_prefix_caching:
+                    self.paged_cache.register_prefix_blocks(req.seq_id, req.prompt_ids[: req.prefill_offset])
+
+                if req.prefill_offset >= len(req.prompt_ids):
+                    logits_last = out.logits[0, -1, :]
+                    tok = self._sample_for_request(req, logits_last)
+                    req.first_token_at = _time.perf_counter()
+                    req.generated_ids.append(tok)
+                    self._total_generated_tokens += 1
+
+                    stopped = self._is_stop_token(req, tok)
+                    hit_len = len(req.generated_ids) >= req.sampling_params.max_new_tokens
+                    if stopped or hit_len:
+                        reason = "stop" if stopped else "length"
+                        self._retire_request(req, reason)
+                        outputs.append(
+                            StepOutput(
+                                request_id=req.request_id,
+                                token_id=tok,
+                                finished=True,
+                                finish_reason=reason,
+                                generated_tokens=len(req.generated_ids),
+                                cached_prompt_tokens=req.cached_prompt_tokens,
+                                prompt_tokens=len(req.prompt_ids),
+                            )
+                        )
+                    else:
+                        req.next_input_token = tok
+                        req.status = "decoding"
+                        outputs.append(
+                            StepOutput(
+                                request_id=req.request_id,
+                                token_id=tok,
+                                finished=False,
+                                finish_reason=None,
+                                generated_tokens=len(req.generated_ids),
+                                cached_prompt_tokens=req.cached_prompt_tokens,
+                                prompt_tokens=len(req.prompt_ids),
+                            )
+                        )
+
+            # 2. Single batched B-wide decode pass across all pre-existing decoding requests
+            decode_batch: list[RequestState] = []
+            avail_blks = self.paged_cache.num_available_blocks()
+            for req in pre_decoding:
+                if req.status != "decoding" or req.seq_id is None:
+                    continue
+                cur_len = self.paged_cache._seq_lens[req.seq_id]
+                need = 1 if (cur_len % self.block_size == 0) else 0
+                if need <= avail_blks:
+                    decode_batch.append(req)
+                    avail_blks -= need
+
+            if decode_batch:
+                seq_ids = [r.seq_id for r in decode_batch]
+                prev_lens = [self.paged_cache._seq_lens[sid] for sid in seq_ids]
+                self.paged_cache.set_active_seqs(seq_ids)
+                input_ids = torch.tensor(
+                    [[r.next_input_token] for r in decode_batch], dtype=torch.long, device=self.device
+                )
+                position_ids = torch.tensor([[pl] for pl in prev_lens], dtype=torch.long, device=self.device)
+                cache_position = torch.tensor([max(prev_lens)], dtype=torch.long, device=self.device)
+
+                out = self.model(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_position=cache_position,
+                    use_cache=True,
+                    **{self._cache_kwarg: self.paged_cache},
+                )
+                logits = out.logits
+                for b_idx, req in enumerate(decode_batch):
+                    tok = self._sample_for_request(req, logits[b_idx, -1, :])
+                    req.generated_ids.append(tok)
+                    self._total_generated_tokens += 1
+
+                    stopped = self._is_stop_token(req, tok)
+                    hit_len = len(req.generated_ids) >= req.sampling_params.max_new_tokens
+                    if stopped or hit_len:
+                        reason = "stop" if stopped else "length"
+                        self._retire_request(req, reason)
+                        outputs.append(
+                            StepOutput(
+                                request_id=req.request_id,
+                                token_id=tok,
+                                finished=True,
+                                finish_reason=reason,
+                                generated_tokens=len(req.generated_ids),
+                                cached_prompt_tokens=req.cached_prompt_tokens,
+                                prompt_tokens=len(req.prompt_ids),
+                            )
+                        )
+                    else:
+                        req.next_input_token = tok
+                        outputs.append(
+                            StepOutput(
+                                request_id=req.request_id,
+                                token_id=tok,
+                                finished=False,
+                                finish_reason=None,
+                                generated_tokens=len(req.generated_ids),
+                                cached_prompt_tokens=req.cached_prompt_tokens,
+                                prompt_tokens=len(req.prompt_ids),
+                            )
+                        )
+
+        return outputs
+
+    def generate_batch(
+        self,
+        prompts_ids: Sequence[Sequence[int]],
+        sampling_params: SamplingParams | Sequence[SamplingParams] | None = None,
+    ) -> list[GenerationOutput]:
+        """Synchronously schedule and complete a batch of requests, returning outputs in input order."""
+        if not prompts_ids:
+            return []
+        if isinstance(sampling_params, SamplingParams) or sampling_params is None:
+            params_list = [sampling_params or SamplingParams() for _ in prompts_ids]
+        else:
+            params_list = list(sampling_params)
+            if len(params_list) != len(prompts_ids):
+                raise ValueError(
+                    f"sampling_params length ({len(params_list)}) != prompts_ids length ({len(prompts_ids)})"
+                )
+
+        req_ids = [
+            self.add_request(pids, sampling_params=sp)
+            for pids, sp in zip(prompts_ids, params_list)
+        ]
+        while self.has_unfinished_requests():
+            self.step()
+        return [self._finished_outputs[rid] for rid in req_ids]
+
+    def stats(self) -> EngineStats:
+        u = self.paged_cache.utilization()
+        ps = self.paged_cache.prefix_cache_stats()
+        return EngineStats(
+            active_requests=len(self._running),
+            waiting_requests=len(self._waiting),
+            finished_requests=self._finished_count,
+            aborted_requests=self._aborted_count,
+            kv_blocks_used=int(u["used_blocks"]),
+            kv_blocks_cached=int(u["cached_blocks"]),
+            kv_blocks_free=int(u["free_blocks"]),
+            kv_blocks_total=int(u["num_blocks"]),
+            prefix_cache_hits=int(ps["hits"]),
+            prefix_cache_misses=int(ps["misses"]),
+            prefix_cache_evictions=int(ps["evictions"]),
+            prefix_cache_hit_rate=float(ps["hit_rate"]),
+            total_prompt_tokens=self._total_prompt_tokens,
+            total_cached_prompt_tokens=self._total_cached_prompt_tokens,
+            total_generated_tokens=self._total_generated_tokens,
+            kv_cache_dtype=self.kv_cache_dtype,
+            active_vram_bytes=self.paged_cache.active_vram_bytes(),
+        )
+
+    def reset(self) -> None:
+        self._waiting.clear()
+        self._running.clear()
+        self._requests.clear()
+        self._finished_outputs.clear()
+        self.paged_cache.reset()
+        self._finished_count = 0
+        self._aborted_count = 0
+        self._total_prompt_tokens = 0
+        self._total_cached_prompt_tokens = 0
+        self._total_generated_tokens = 0
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self.paged_cache.detach_from_model(self.model)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
 __all__ = [
     "__version__",
     "GROUP_SIZE",
@@ -11713,4 +12461,11 @@ __all__ = [
     "CUDAGraphDecoder",
     "NgramPromptProposer",
     "SpeculativeDecoder",
+    "hash_prefix_block",
+    "SamplingParams",
+    "RequestState",
+    "StepOutput",
+    "GenerationOutput",
+    "EngineStats",
+    "ContinuousBatchingEngine",
 ]

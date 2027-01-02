@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "2.5.0"
+    assert w4.__version__ == "2.6.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "2.5.0"
+    assert w4.__version__ == "2.6.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3873,7 +3873,7 @@ def test_v210_int8_flash_decode_validation_and_bench_cli():
 
 
 def test_v220_version_and_exports():
-    assert w4.__version__ == "2.5.0"
+    assert w4.__version__ == "2.6.0"
     assert hasattr(w4, "Int4StaticLayer")
     assert hasattr(w4, "Int4StaticCache")
     assert hasattr(w4, "Int4StaticKVCache")
@@ -4185,7 +4185,7 @@ def test_v230_paged_decode_validation_and_bench_cli():
     assert "Triton Paged (us)" in md and "14.01x" in md
     rep = w4a16_bench.build_json_report({"gpu": "test"}, [], paged_decode_rows=sample)
     assert "paged_decode_results" in rep and len(rep["paged_decode_results"]) == 1
-    assert w4.__version__ == "2.5.0"
+    assert w4.__version__ == "2.6.0"
 
 
 # ---------------------------------------------------------------------------
@@ -4589,4 +4589,344 @@ def test_serve_and_bench_v250_speculative_cli_and_report():
     assert "code_refactor" in md and "2.07x" in md and "128/128" in md
     rep = wb.build_json_report({"version": w4.__version__}, [], speculative_rows=rows)
     assert "speculative_results" in rep and len(rep["speculative_results"]) == 1
-    assert w4.__version__ == "2.5.0"
+    assert w4.__version__ == "2.6.0"
+
+
+# ---------------------------------------------------------------------------
+# v2.6.0: Automatic Block-Level Prefix Caching + ContinuousBatchingEngine
+# ---------------------------------------------------------------------------
+
+class _TinyPagedMockModel(torch.nn.Module):
+    """Lightweight deterministic CPU CausalLM supporting PagedKVCache for unit tests."""
+
+    def __init__(self, vocab_size: int = 64, num_layers: int = 2, num_kv_heads: int = 2, head_dim: int = 16):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.num_layers = num_layers
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.embed = torch.nn.Embedding(vocab_size, num_kv_heads * head_dim)
+        self.proj = torch.nn.Linear(num_kv_heads * head_dim, vocab_size, bias=False)
+        torch.manual_seed(42)
+        with torch.no_grad():
+            self.embed.weight.normal_(0, 0.25)
+            self.proj.weight.normal_(0, 0.25)
+
+        class _Cfg:
+            num_hidden_layers = num_layers
+            eos_token_id = 2
+
+        self.config = _Cfg()
+
+    def forward(self, input_ids, position_ids=None, cache_position=None, past_key_values=None, cache=None, use_cache=True):
+        kv = cache if cache is not None else past_key_values
+        B, T = input_ids.shape
+        x = self.embed(input_ids).to(torch.float16)  # [B, T, H*D]
+        if position_ids is not None:
+            pos_scale = (1.0 + 0.01 * position_ids.to(torch.float16)).unsqueeze(-1)
+            x = x * pos_scale
+        h = x.view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2).contiguous()  # [B, H, T, D]
+        out_h = h
+        if kv is not None:
+            for layer in kv.layers:
+                k_all, v_all = layer.update(h, h)
+                # Simple deterministic causal mean over valid sequence tokens
+                if hasattr(kv, "_gpu_seq_lens") and kv._gpu_seq_lens is not None:
+                    seq_lens = kv._gpu_seq_lens.tolist()
+                else:
+                    seq_lens = [k_all.shape[2]] * B
+                ctx_list = []
+                for b in range(B):
+                    sl = int(seq_lens[b])
+                    # Attend over 0..sl-1 for each query token
+                    if T == 1:
+                        ctx_b = v_all[b : b + 1, :, :sl, :].mean(dim=2, keepdim=True)
+                    else:
+                        prev_l = sl - T
+                        qs = []
+                        for t_i in range(T):
+                            qs.append(v_all[b : b + 1, :, : prev_l + t_i + 1, :].mean(dim=2, keepdim=True))
+                        ctx_b = torch.cat(qs, dim=2)
+                    ctx_list.append(ctx_b)
+                out_h = torch.cat(ctx_list, dim=0)
+        flat = out_h.transpose(1, 2).contiguous().view(B, T, -1).to(torch.float32)
+        logits = self.proj(flat)
+
+        class _Out:
+            pass
+
+        o = _Out()
+        o.logits = logits
+        return o
+
+
+@pytest.mark.parametrize("kv_dtype", ["fp16", "bf16", "int8", "int4"])
+def test_v260_paged_kv_cache_prefix_caching_and_lru_eviction(kv_dtype):
+    """Verify deterministic rolling block hashing, CoW prefix hit/miss, LRU eviction, and zero leaks."""
+    h1 = w4.hash_prefix_block(0, list(range(16)))
+    h2 = w4.hash_prefix_block(0, list(range(16)))
+    h3 = w4.hash_prefix_block(h1, list(range(16, 32)))
+    assert h1 == h2 and h1 != h3
+
+    cache = w4.PagedKVCache(
+        num_hidden_layers=2,
+        num_blocks=6,
+        block_size=16,
+        kv_cache_dtype=kv_dtype,
+        enable_prefix_caching=True,
+    )
+    dtype = torch.bfloat16 if kv_dtype == "bf16" else torch.float16
+    for layer in cache.layers:
+        layer.allocate_pool(num_kv_heads=2, head_dim=32, dtype=dtype, device="cpu")
+
+    # Sequence 0 populates 3 full blocks (48 tokens)
+    toks_a = list(range(100, 148))
+    cache.allocate_seq(0, 48)
+    reg = cache.register_prefix_blocks(0, toks_a)
+    assert reg == 3
+    cache.free_seq(0)
+
+    # All 3 blocks move to evictable prefix cache (0 active, 3 cached, 3 free => 6 total)
+    u = cache.utilization()
+    assert u["used_blocks"] == 0
+    assert u["cached_blocks"] == 3
+    assert u["free_blocks"] == 3
+    assert u["available_blocks"] == 6
+
+    # Sequence 1 has EXACTLY 48 matching tokens -> must leave at least 1 token uncached (matches 2 blocks = 32 tokens)
+    cache.allocate_seq(1, 0)
+    matched = cache.match_prefix(1, toks_a)
+    assert matched == 32
+    assert cache.utilization()["used_blocks"] == 2
+    assert cache.utilization()["cached_blocks"] == 1
+    cache.free_seq(1)
+    assert cache.utilization()["used_blocks"] == 0
+    assert cache.utilization()["cached_blocks"] == 3
+
+    # Sequence 2 has 48 matching tokens + 5 unique suffix tokens -> matches all 3 full blocks (48 tokens)!
+    toks_b = toks_a + [500, 501, 502, 503, 504]
+    cache.allocate_seq(2, 0)
+    matched_b = cache.match_prefix(2, toks_b)
+    assert matched_b == 48
+    cache.free_seq(2)
+
+    # Tight pressure: allocate 5 fresh blocks (3 free + 2 LRU evictions from the 3 cached blocks!)
+    cache.allocate_seq(3, 5 * 16)
+    st = cache.prefix_cache_stats()
+    assert st["evictions"] == 2
+    assert st["cached_blocks"] == 1
+    assert cache.utilization()["used_blocks"] == 5
+    cache.free_seq(3)
+    evicted = cache.clear_prefix_cache()
+    assert evicted == 1
+    assert cache.utilization()["used_blocks"] == 0
+    assert cache.utilization()["cached_blocks"] == 0
+    assert cache.utilization()["free_blocks"] == 6
+
+
+def test_v260_continuous_batching_engine_mixed_lengths_prefix_and_chunked_prefill():
+    """Verify ContinuousBatchingEngine exact greedy match, chunked prefill, dynamic refill, and zero block leaks."""
+    model = _TinyPagedMockModel(vocab_size=64, num_layers=2, num_kv_heads=2, head_dim=16)
+    prefix = list(range(10, 46))  # 36 shared prefix tokens (2 full 16-token blocks)
+    prompts = [
+        prefix + [50, 51, 52],
+        prefix + [53, 54, 55, 56, 57],
+        prefix + [58, 59],
+        prefix + [60, 61, 62, 63],
+        [3, 4, 5, 6, 7, 8, 9],  # totally different short prompt
+    ]
+    max_news = [6, 12, 4, 10, 5]
+
+    # Single-request reference (no prefix caching, no chunking)
+    ref_ids = []
+    with w4.ContinuousBatchingEngine(
+        model, max_batch_size=1, max_num_blocks=64, block_size=16,
+        kv_cache_dtype="fp16", enable_prefix_caching=False, prefill_chunk_size=0,
+    ) as ref_eng:
+        for p, m in zip(prompts, max_news):
+            o = ref_eng.generate_batch([p], w4.SamplingParams(max_new_tokens=m, temperature=0.0, ignore_eos=True))[0]
+            ref_ids.append(o.generated_ids)
+        assert ref_eng.stats().kv_blocks_used == 0
+
+    # ContinuousBatchingEngine with max_batch_size=3 (forces waiting->admit refill!), chunk=16, prefix_caching=True
+    with w4.ContinuousBatchingEngine(
+        model, max_batch_size=3, max_num_blocks=64, block_size=16,
+        kv_cache_dtype="fp16", enable_prefix_caching=True, prefill_chunk_size=16,
+    ) as cb_eng:
+        params = [w4.SamplingParams(max_new_tokens=m, temperature=0.0, ignore_eos=True) for m in max_news]
+        outs = cb_eng.generate_batch(prompts, params)
+        st = cb_eng.stats()
+
+    assert len(outs) == len(prompts)
+    for idx, (r, o) in enumerate(zip(ref_ids, outs)):
+        assert o.generated_ids == r, f"Mismatch on request {idx}: {o.generated_ids} != {r}"
+    assert st.active_requests == 0
+    assert st.waiting_requests == 0
+    assert st.finished_requests == len(prompts)
+    assert st.kv_blocks_used == 0
+    assert st.total_cached_prompt_tokens >= 64  # concurrent chunked prefill hits shared prefix blocks
+    assert st.prefix_cache_hit_rate > 0.0
+
+
+def test_v260_continuous_batching_engine_abort_and_sampling():
+    """Verify abort_request frees KV blocks immediately and SamplingParams works cleanly."""
+    model = _TinyPagedMockModel(vocab_size=64, num_layers=2, num_kv_heads=2, head_dim=16)
+    with w4.ContinuousBatchingEngine(
+        model, max_batch_size=2, max_num_blocks=32, block_size=16,
+        kv_cache_dtype="fp16", enable_prefix_caching=True, prefill_chunk_size=32,
+    ) as eng:
+        r0 = eng.add_request(list(range(5, 25)), w4.SamplingParams(max_new_tokens=20, temperature=0.8, top_k=10, top_p=0.9, seed=123, ignore_eos=True))
+        r1 = eng.add_request(list(range(5, 28)), w4.SamplingParams(max_new_tokens=20, temperature=0.0, ignore_eos=True))
+        r2 = eng.add_request(list(range(30, 42)), w4.SamplingParams(max_new_tokens=5, temperature=0.0, ignore_eos=True))
+
+        # Run 2 steps so r0 & r1 are actively decoding while r2 is waiting
+        eng.step()
+        eng.step()
+        assert eng.stats().active_requests == 2
+        assert eng.stats().waiting_requests == 1
+
+        # Abort active r0 and waiting r2
+        assert eng.abort_request(r0) is True
+        assert eng.abort_request(r2) is True
+        assert eng.abort_request("nonexistent") is False
+
+        # Finish remaining r1
+        while eng.has_unfinished_requests():
+            eng.step()
+        st = eng.stats()
+        assert st.active_requests == 0
+        assert st.waiting_requests == 0
+        assert st.finished_requests == 1
+        assert st.aborted_requests == 2
+        assert st.kv_blocks_used == 0
+
+
+def test_v260_serve_and_bench_cli_and_live_paged_cb_http():
+    """Verify w4a16-serve --continuous-batching, /health, /v1/metrics, concurrent HTTP, and w4a16-bench CLI."""
+    import json
+    import threading
+    import urllib.request
+    import w4a16_serve as ws
+    import w4a16_bench as wb
+
+    # CLI flags
+    s_args = ws.build_arg_parser().parse_args([
+        "--model", "demo", "--continuous-batching", "--max-batch-size", "8",
+        "--prefix-caching", "--prefill-chunk-size", "128", "--max-num-blocks", "512",
+    ])
+    assert s_args.continuous_batching is True
+    assert s_args.max_batch_size == 8
+    assert s_args.prefix_caching is True
+    assert s_args.prefill_chunk_size == 128
+    assert s_args.max_num_blocks == 512
+
+    s_args_no = ws.build_arg_parser().parse_args(["--model", "demo", "--no-prefix-caching"])
+    assert s_args_no.prefix_caching is False
+
+    b_args = wb.build_arg_parser().parse_args([
+        "--continuous-batching", "--model", "demo", "--cb-requests", "4,8",
+        "--cb-kv-dtypes", "fp16,int8", "--cb-prefill-chunk", "128",
+    ])
+    assert b_args.continuous_batching is True
+    assert b_args.cb_requests == "4,8"
+    assert b_args.cb_kv_dtypes == "fp16,int8"
+    assert b_args.cb_prefill_chunk == 128
+
+    sample_rows = [{
+        "kv_cache_dtype": "fp16", "num_requests": 8, "seq_tok_s": 30.0, "cb_tok_s": 120.0,
+        "speedup": 4.0, "seq_ttft_ms": 25.0, "cb_ttft_ms": 12.0, "prefix_cache_hit_rate": 0.75,
+        "peak_kv_mib": 1.25, "exact_match": "96/96", "leaked_blocks": 0,
+    }]
+    md = wb.format_continuous_batching_markdown_table(sample_rows)
+    assert "4.00x" in md and "75.0%" in md and "96/96" in md
+    rep = wb.build_json_report({"version": w4.__version__}, [], continuous_batching_rows=sample_rows)
+    assert "continuous_batching_results" in rep and len(rep["continuous_batching_results"]) == 1
+
+    # Live HTTP smoke test with tiny CPU mock model + W4A16ServerEngine(paged_continuous_batching=True)
+    model = _TinyPagedMockModel(vocab_size=64, num_layers=2, num_kv_heads=2, head_dim=16)
+
+    class _DummyTok:
+        eos_token_id = 2
+        def __call__(self, text, return_tensors="pt"):
+            ids = [3 + (ord(c) % 50) for c in text][:36] or [5]
+            return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+        def decode(self, ids, skip_special_tokens=True):
+            return " ".join(f"t{int(i)}" for i in ids)
+
+    class _DummyDecoder:
+        def __init__(self, m):
+            self.model = m
+            self.max_cache_len = 256
+            self.kv_cache_dtype = "fp16"
+            self.kv_quant_mode = "asymmetric"
+            self.kv_group_size = None
+            self.prefill_chunk_size = 32
+        def close(self):
+            pass
+
+    eng = ws.W4A16ServerEngine(
+        decoder=_DummyDecoder(model),
+        tokenizer=_DummyTok(),
+        model_name="tiny-mock",
+        max_batch_size=4,
+        prefix_cache=True,
+        paged_continuous_batching=True,
+        max_num_blocks=64,
+        cb_prefill_chunk_size=16,
+    )
+    server = ws.create_server(eng, host="127.0.0.1", port=0, quiet=True)
+    port = server.server_address[1]
+    t_srv = threading.Thread(target=server.serve_forever, daemon=True)
+    t_srv.start()
+    try:
+        # Check /health and /v1/metrics
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as r:
+            h = json.loads(r.read().decode())
+        assert h["status"] == "ok" and h["paged_continuous_batching"] is True
+        assert "kv_blocks_total" in h and h["kv_blocks_total"] == 64
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/metrics") as r:
+            m0 = json.loads(r.read().decode())
+        assert m0["paged_continuous_batching"] is True
+
+        # Concurrent non-streaming + streaming requests
+        results = {}
+        def _call(idx, stream):
+            body = json.dumps({
+                "model": "tiny-mock",
+                "messages": [{"role": "user", "content": "Shared system prefix text " + f"query {idx}"}],
+                "max_tokens": 6,
+                "temperature": 0.0,
+                "stream": stream,
+            }).encode()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode()
+            results[idx] = (stream, raw)
+
+        threads = [threading.Thread(target=_call, args=(i, i % 2 == 1)) for i in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+
+        assert len(results) == 4
+        for idx, (is_stream, raw) in results.items():
+            if is_stream:
+                assert "data: [DONE]" in raw
+            else:
+                obj = json.loads(raw)
+                assert obj["choices"][0]["message"]["content"]
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as r:
+            h_after = json.loads(r.read().decode())
+        assert h_after["kv_blocks_used"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        eng.close()

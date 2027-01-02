@@ -4,6 +4,20 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v2.6.0 (Iteration-Level Continuous Batching + Automatic CoW Prefix Caching + Chunked Prefill)
+
+- **Iteration-Level Continuous Batching Engine (`ContinuousBatchingEngine`)**: Schedules dynamic mixed-length concurrent requests (`add_request`, `abort_request`, `step`, `generate_batch`, `stats`) with **chunked prefill** (`prefill_chunk_size`) and a single `B`-wide zero-copy Triton PagedAttention decode pass across `fp16`, `bf16`, `int8`, and `int4` paged KV caches, immediately releasing KV blocks on completion or abort.
+- **Automatic Block-Level CoW Prefix Caching in `PagedKVCache`**: Deterministic rolling `blake2b` hashing per 16-token KV block (`match_prefix`, `register_prefix_blocks`) with reference-counted Copy-on-Write sharing and LRU eviction for unreferenced blocks (`0.000000` bit-exact across `fp16`/`int8`/`int4`, **0 leaked blocks**).
+- **Verified on RTX 4060 (`Qwen/Qwen2.5-0.5B-Instruct`, `fuse_all=True`, `w4a16-bench --continuous-batching`, shared system prefix + mixed output lengths `[32, 64, 48, 80]`)**:
+  - `fp16` (`N=4/8/16`): **57.75 tok/s (2.36x)** / **90.01 tok/s (3.66x)** / **141.63 tok/s (5.76x)** vs sequential (`24.6 tok/s`), `75.0%` prefix hit rate, `12.75 MiB` peak KV, **96/96** exact match, **0** leaked blocks.
+  - `int8` (`N=4/8/16`): **57.50 tok/s (2.36x)** / **94.91 tok/s (3.95x)** / **141.90 tok/s (5.87x)**, `6.77 MiB` peak KV (**-46.9%** vs fp16), **96/96** exact match, **0** leaked blocks.
+  - `int4` (`N=4/8/16`): **57.56 tok/s (2.39x)** / **94.54 tok/s (3.91x)** / **141.78 tok/s (5.89x)**, `3.59 MiB` peak KV (**-71.8%** vs fp16), **96/96** exact match, **0** leaked blocks.
+
+```bash
+w4a16-serve --model Qwen/Qwen2.5-0.5B-Instruct --fuse-all --continuous-batching --max-batch-size 16 --kv-cache-dtype int8
+w4a16-bench --continuous-batching --model Qwen/Qwen2.5-0.5B-Instruct --cb-requests 4,8,16 --cb-kv-dtypes fp16,int8,int4
+```
+
 ## What's new in v2.5.0 (Lossless Speculative Decoding + `PagedKVCache.truncate_seq`)
 
 - **Lossless Speculative Decoding (`SpeculativeDecoder`, `NgramPromptProposer`)**: Supports both zero-VRAM **N-gram / Prompt-Lookup self-speculation** (`draft_model=None`) and **Draft-Model speculation** (`draft_model=<nn.Module>`), verifying `[last_token, d_0, ..., d_{m-1}]` in a single W4A16 target forward pass with mathematically lossless greedy & Leviathan rejection sampling, dual `T=1`/`T=K+1` CUDA-Graph acceleration on `StaticCache`, and CoW-safe `PagedKVCache.truncate_seq` rollback across `fp16`/`bf16`/`int8`/`int4` pools.

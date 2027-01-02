@@ -2,6 +2,24 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.6.0 (2027-01-02)
+
+- **Automatic Block-Level CoW Prefix Caching in `PagedKVCache` (`hash_prefix_block`, `match_prefix`, `register_prefix_blocks`, `clear_prefix_cache`, `prefix_cache_stats`)**:
+  - Deterministic 64-bit rolling `blake2b` hashing across `block_size`-aligned (16-token) KV blocks (`enable_prefix_caching=True`), with Copy-on-Write reference counting and an LRU eviction pool for unreferenced cached blocks (`ref_count == 0`) so free blocks are allocated first and oldest cached prefix blocks are cleanly evicted under memory pressure with **0 physical block leaks**.
+  - Always leaves at least 1 prompt token uncached so logits for the final prompt token are always computed; works identically across `fp16`, `bf16`, `int8`, and `int4` paged KV pools (`0.000000` bit-exact KV gather).
+- **Iteration-Level Continuous Batching Engine (`ContinuousBatchingEngine`, `SamplingParams`, `RequestState`, `StepOutput`, `GenerationOutput`, `EngineStats`)**:
+  - Dynamic iteration-level scheduler (`add_request`, `abort_request`, `step`, `generate_batch`, `stats`) combining automatic block-level prefix caching (including lazy same-batch prefix sharing), **chunked prefill** (`prefill_chunk_size`), and a **single batched `B`-wide decode forward pass** across mixed-length active sequences via Triton PagedAttention (`fp16`/`bf16`/`int8`/`int4`).
+  - Immediately retires finished or aborted requests and releases their physical KV blocks so waiting requests enter on the very next step.
+- **CLI, Serving & Benchmark Integration**:
+  - `w4a16-serve` adds `--continuous-batching`, `--prefix-caching` / `--no-prefix-caching`, and `--max-num-blocks`, running a dedicated background worker thread driving `ContinuousBatchingEngine.step()` with per-request streaming/non-streaming queues, plus live KV block & prefix-cache telemetry on `GET /health` and `GET /v1/metrics`.
+  - `w4a16-bench` adds `--continuous-batching`, `--cb-requests`, `--cb-kv-dtypes`, and `--cb-prefill-chunk` with `format_continuous_batching_markdown_table` and JSON field `continuous_batching_results`.
+- **Verified on RTX 4060 (`Qwen/Qwen2.5-0.5B-Instruct`, `fuse_all=True`, shared system prefix + mixed output lengths `[32, 64, 48, 80]`)**:
+  - `fp16` paged KV: `N=4` **24.48 -> 57.75 tok/s (2.36x)**, `N=8` **24.63 -> 90.01 tok/s (3.66x)**, `N=16` **24.60 -> 141.63 tok/s (5.76x)** (`75.0%` prefix hit rate, `12.75 MiB` peak KV, **96/96** exact match, **0** leaked blocks).
+  - `int8` paged KV: `N=4` **24.31 -> 57.50 tok/s (2.36x)**, `N=8` **24.03 -> 94.91 tok/s (3.95x)**, `N=16` **24.16 -> 141.90 tok/s (5.87x)** (`75.0%` prefix hit rate, `6.77 MiB` peak KV / **-46.9%**, **96/96** exact match, **0** leaked blocks).
+  - `int4` paged KV: `N=4` **24.12 -> 57.56 tok/s (2.39x)**, `N=8` **24.17 -> 94.54 tok/s (3.91x)**, `N=16` **24.06 -> 141.78 tok/s (5.89x)** (`75.0%` prefix hit rate, `3.59 MiB` peak KV / **-71.8%**, **96/96** exact match, **0** leaked blocks).
+  - **Live `w4a16-serve --continuous-batching` GPU smoke test**: 4 concurrent requests (2 JSON + 2 SSE streaming, `int8` KV) completed cleanly in `2.34s` with `50%` prefix cache hit rate and **0** leaked blocks.
+  - **Validation**: `156/156` CPU unit tests (`pytest tests/test_cpu.py`), `check_fused.py` (`64/64`), and `test_checkpoint.py` (`ALL_OK True`).
+
 ## v2.5.0 (2027-01-02)
 
 - **Lossless Speculative Decoding (`SpeculativeDecoder`, `NgramPromptProposer`)**:
