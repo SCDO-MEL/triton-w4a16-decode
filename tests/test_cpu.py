@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "2.7.0"
+    assert w4.__version__ == "2.8.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "2.7.0"
+    assert w4.__version__ == "2.8.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3873,7 +3873,7 @@ def test_v210_int8_flash_decode_validation_and_bench_cli():
 
 
 def test_v220_version_and_exports():
-    assert w4.__version__ == "2.7.0"
+    assert w4.__version__ == "2.8.0"
     assert hasattr(w4, "Int4StaticLayer")
     assert hasattr(w4, "Int4StaticCache")
     assert hasattr(w4, "Int4StaticKVCache")
@@ -4185,7 +4185,7 @@ def test_v230_paged_decode_validation_and_bench_cli():
     assert "Triton Paged (us)" in md and "14.01x" in md
     rep = w4a16_bench.build_json_report({"gpu": "test"}, [], paged_decode_rows=sample)
     assert "paged_decode_results" in rep and len(rep["paged_decode_results"]) == 1
-    assert w4.__version__ == "2.7.0"
+    assert w4.__version__ == "2.8.0"
 
 
 # ---------------------------------------------------------------------------
@@ -4589,7 +4589,7 @@ def test_serve_and_bench_v250_speculative_cli_and_report():
     assert "code_refactor" in md and "2.07x" in md and "128/128" in md
     rep = wb.build_json_report({"version": w4.__version__}, [], speculative_rows=rows)
     assert "speculative_results" in rep and len(rep["speculative_results"]) == 1
-    assert w4.__version__ == "2.7.0"
+    assert w4.__version__ == "2.8.0"
 
 
 # ---------------------------------------------------------------------------
@@ -5067,3 +5067,441 @@ def test_paged_cuda_graph_pool_cpu_fallback_and_stats():
     }]
     md = wb.format_continuous_batching_markdown_table(cg_rows)
     assert "CB CG (tok/s)" in md and "420.00" in md and "16.80x" in md and "3.00x" in md and "896/896" in md
+
+
+# ===========================================================================
+# v2.8.0: Structured Outputs (json_object / json_schema) + CB Throughput Tests
+# ===========================================================================
+
+class _JsonDummyTokenizer:
+    """Minimal byte-free ASCII tokenizer with exact JSON grammar & word pieces."""
+
+    def __init__(self, extra_tokens=()):
+        base = [
+            "<eos>",
+            "{", "}", "[", "]", ":", ",", '"', " ", "\n",
+            "true", "false", "null",
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "-", ".", "e",
+            "a", "b", "c", "d", "f", "g", "h", "i", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+            "name", "age", "active", "role", "admin", "user", "tags", "meta", "score", "note",
+            '{"', '":', '",', '"}', r'\"', r'\\', r'\n',
+        ]
+        for tok in extra_tokens:
+            if tok not in base:
+                base.append(tok)
+        self._id_to_str = base
+        self._str_to_id = {s: i for i, s in enumerate(base)}
+        self.eos_token_id = 0
+        self.all_special_ids = [0]
+
+    def get_vocab(self):
+        return dict(self._str_to_id)
+
+    def convert_tokens_to_string(self, tokens):
+        return "".join(tokens)
+
+    def decode(self, ids, skip_special_tokens=False):
+        out = []
+        for tid in ids:
+            tid = int(tid)
+            if skip_special_tokens and tid == self.eos_token_id:
+                continue
+            if 0 <= tid < len(self._id_to_str):
+                out.append(self._id_to_str[tid])
+        return "".join(out)
+
+    def encode(self, text, add_special_tokens=False):
+        ids = [self._str_to_id.get(ch, 1) for ch in text[:8]]
+        return ids or [1]
+
+    def __call__(self, text, return_tensors=None, add_special_tokens=True):
+        ids = self.encode(text, add_special_tokens=add_special_tokens)
+        if return_tensors == "pt":
+            return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+        return {"input_ids": ids}
+
+
+def _run_constrained_loop(proc, tok, preferred_tokens: list[str], max_steps: int = 80) -> tuple[list[int], str]:
+    """Greedily decode using preferred_tokens bias while strictly obeying proc's mask."""
+    V = len(tok._id_to_str)
+    gen: list[int] = []
+    for step in range(max_steps):
+        logits = torch.zeros(V, dtype=torch.float32)
+        # Mild descending bias across vocab so argmax is deterministic
+        logits -= torch.arange(V, dtype=torch.float32) * 1e-4
+        if step < len(preferred_tokens) and preferred_tokens[step] in tok._str_to_id:
+            logits[tok._str_to_id[preferred_tokens[step]]] = 10.0
+        masked = proc(gen, logits)
+        tid = int(masked.argmax(dim=-1).item())
+        gen.append(tid)
+        if tid == tok.eos_token_id:
+            break
+    return gen, tok.decode(gen, skip_special_tokens=True)
+
+
+def test_v280_validate_json_schema():
+    schema = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "age": {"type": "integer"},
+            "score": {"type": "number"},
+            "active": {"type": "boolean"},
+            "role": {"type": "string", "enum": ["admin", "user"]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "note": {"type": "null"},
+            "meta": {
+                "type": "object",
+                "properties": {"v": {"type": "integer"}},
+                "required": ["v"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["name", "age", "active", "role", "meta"],
+        "additionalProperties": False,
+    }
+    good = {
+        "name": "alice",
+        "age": 30,
+        "score": 9.5,
+        "active": True,
+        "role": "admin",
+        "tags": ["a", "b"],
+        "note": None,
+        "meta": {"v": 2},
+    }
+    ok, err = w4.validate_json_schema(good, schema)
+    assert ok and err == ""
+
+    # Bool must not pass integer
+    bad_bool = dict(good, age=True)
+    ok, err = w4.validate_json_schema(bad_bool, schema)
+    assert not ok and "integer" in err
+
+    # Enum violation
+    bad_enum = dict(good, role="guest")
+    ok, err = w4.validate_json_schema(bad_enum, schema)
+    assert not ok and "enum" in err
+
+    # Missing required
+    bad_req = {k: v for k, v in good.items() if k != "name"}
+    ok, err = w4.validate_json_schema(bad_req, schema)
+    assert not ok and "missing required" in err
+
+    # Additional property disallowed
+    bad_addl = dict(good, extra=1)
+    ok, err = w4.validate_json_schema(bad_addl, schema)
+    assert not ok and "additional property" in err
+
+    # Array item type mismatch
+    bad_arr = dict(good, tags=["ok", 123])
+    ok, err = w4.validate_json_schema(bad_arr, schema)
+    assert not ok and "tags[1]" in err
+
+
+def test_v280_json_object_logits_processor():
+    tok = _JsonDummyTokenizer()
+    proc = w4.JsonObjectLogitsProcessor(tok, eos_token_ids=[tok.eos_token_id])
+    # First step must allow '{' (or whitespace) and forbid EOS and plain letters
+    logits0 = torch.zeros(len(tok._id_to_str))
+    m0 = proc([], logits0)
+    assert torch.isfinite(m0[tok._str_to_id["{"]])
+    assert torch.isinf(m0[tok.eos_token_id])
+    assert torch.isinf(m0[tok._str_to_id["name"]])
+
+    # Drive a nested JSON object with array, bool, null, number, escaped string
+    pref = [
+        "{", '"', "name", '"', ":", '"', "a", r'\"', "b", '"', ",",
+        '"', "age", '"', ":", "4", "2", ",",
+        '"', "active", '"', ":", "true", ",",
+        '"', "note", '"', ":", "null", ",",
+        '"', "tags", '"', ":", "[", '"', "x", '"', ",", "1", ".", "5", "]",
+        "}",
+    ]
+    gen, txt = _run_constrained_loop(proc, tok, pref, max_steps=60)
+    assert gen[-1] == tok.eos_token_id
+    parsed = json.loads(txt)
+    assert parsed == {"name": 'a"b', "age": 42, "active": True, "note": None, "tags": ["x", 1.5]}
+
+
+def test_v280_json_schema_logits_processor_strict():
+    tok = _JsonDummyTokenizer()
+    schema = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "age": {"type": "integer"},
+            "active": {"type": "boolean"},
+            "role": {"type": "string", "enum": ["admin", "user"]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "meta": {
+                "type": "object",
+                "properties": {"score": {"type": "number"}},
+                "required": ["score"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["name", "age", "active", "role", "tags", "meta"],
+        "additionalProperties": False,
+    }
+    proc = w4.JsonSchemaLogitsProcessor(schema, tok, eos_token_ids=[tok.eos_token_id])
+
+    # Even if logits strongly try to close '}' early before required keys, proc must forbid '}'!
+    gen_partial = [tok._str_to_id["{"]]
+    m_after_open = proc(gen_partial, torch.zeros(len(tok._id_to_str)))
+    assert torch.isinf(m_after_open[tok._str_to_id["}"]]), "Must forbid closing before required keys"
+
+    # Drive full schema-valid object (also test that '.' is forbidden for integer 'age')
+    pref = [
+        "{",
+        '"', "name", '"', ":", '"', "a", '"', ",",
+        '"', "age", '"', ":", "2", "5", ",",
+        '"', "active", '"', ":", "false", ",",
+        '"', "role", '"', ":", '"', "admin", '"', ",",
+        '"', "tags", '"', ":", "[", '"', "t", '"', "]", ",",
+        '"', "meta", '"', ":", "{", '"', "score", '"', ":", "3", ".", "5", "}",
+        "}",
+    ]
+    proc.reset()
+    gen, txt = _run_constrained_loop(proc, tok, pref, max_steps=80)
+    assert gen[-1] == tok.eos_token_id
+    parsed = json.loads(txt)
+    ok, err = w4.validate_json_schema(parsed, schema)
+    assert ok, f"Schema validation failed: {err} for {txt!r}"
+    assert parsed["age"] == 25 and isinstance(parsed["age"], int)
+    assert parsed["role"] == "admin"
+    assert parsed["meta"]["score"] == 3.5
+
+
+def test_v280_build_logits_processor_from_response_format():
+    tok = _JsonDummyTokenizer()
+    assert w4.build_logits_processor_from_response_format(None, tok) is None
+    assert w4.build_logits_processor_from_response_format({"type": "text"}, tok) is None
+    p_obj = w4.build_logits_processor_from_response_format({"type": "json_object"}, tok)
+    assert isinstance(p_obj, w4.JsonObjectLogitsProcessor)
+    p_sch = w4.build_logits_processor_from_response_format(
+        {"type": "json_schema", "json_schema": {"name": "t", "schema": {"type": "object"}}},
+        tok,
+    )
+    assert isinstance(p_sch, w4.JsonSchemaLogitsProcessor)
+    with pytest.raises(ValueError):
+        w4.build_logits_processor_from_response_format({"type": "xml"}, tok)
+    with pytest.raises(ValueError):
+        w4.build_logits_processor_from_response_format({"type": "json_schema"}, tok)
+
+
+def test_v280_cb_engine_structured_outputs_and_batched_prefill():
+    """Verify ContinuousBatchingEngine with response_format, repetition_penalty, and same-shape batched prefill."""
+    tok = _JsonDummyTokenizer()
+    V = len(tok._id_to_str)
+    # Build a tiny CPU dummy model matching ContinuousBatchingEngine's PagedKVCache interface
+    model = _TinyPagedMockModel(vocab_size=V)
+    model.eval()
+    # Mildly penalize whitespace logits on random-weight mock model so it closes '}' instead of looping on spaces
+    with torch.no_grad():
+        if hasattr(model, "proj") and hasattr(model.proj, "weight"):
+            for ws_tok in (" ", "\n"):
+                if ws_tok in tok._str_to_id:
+                    model.proj.weight[tok._str_to_id[ws_tok]].zero_()
+            model.proj.weight[tok._str_to_id["}"]].fill_(0.5)
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "active": {"type": "boolean"},
+            "role": {"type": "string", "enum": ["admin", "user"]},
+        },
+        "required": ["active", "role"],
+        "additionalProperties": False,
+    }
+    eng = w4.ContinuousBatchingEngine(
+        model,
+        tok,
+        max_batch_size=8,
+        max_num_blocks=64,
+        block_size=8,
+        kv_cache_dtype="fp16",
+        enable_prefix_caching=True,
+        enable_cuda_graph=False,
+        eos_token_id=tok.eos_token_id,
+    )
+    prompts = [
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        [1, 2, 3, 4, 5, 6, 7, 8, 11, 12],
+        [1, 2, 3, 4, 5, 6, 7, 8, 13, 14],
+        [1, 2, 3, 4, 5, 6, 7, 8, 15, 16],
+    ]
+    params = [
+        w4.SamplingParams(max_new_tokens=32, temperature=0.0, response_format={"type": "json_object"}),
+        w4.SamplingParams(
+            max_new_tokens=96,
+            temperature=0.0,
+            repetition_penalty=1.5,
+            response_format={"type": "json_schema", "json_schema": {"name": "s", "schema": schema, "strict": True}},
+        ),
+        w4.SamplingParams(max_new_tokens=16, temperature=0.0, repetition_penalty=1.2),
+        w4.SamplingParams(max_new_tokens=16, temperature=0.0),
+    ]
+    outs = eng.generate_batch(prompts, sampling_params=params)
+    assert len(outs) == 4
+    # Request 0: constrained by json_object (starts with '{' and every generated token was valid JSON prefix)
+    t0 = outs[0].text.strip()
+    assert t0.startswith("{")
+    if outs[0].finish_reason == "stop":
+        assert isinstance(json.loads(t0), dict)
+    # Request 1: valid json_schema
+    o1 = json.loads(outs[1].text.strip())
+    ok1, err1 = w4.validate_json_schema(o1, schema)
+    assert ok1, f"CB json_schema invalid: {err1} ({outs[1].text!r})"
+    # Zero leaked blocks
+    assert eng.stats().kv_blocks_used == 0
+
+
+def test_v280_serve_response_format_and_bench_cli():
+    import w4a16_serve as ws
+    import w4a16_bench as wb
+
+    # Chat completions parsing preserves raw_response_format
+    req_chat = ws.parse_chat_completion_request(
+        {
+            "model": "demo",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "x", "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}},
+            },
+        },
+        default_model="demo",
+    )
+    assert req_chat["response_format"] == "json_schema"
+    assert req_chat["raw_response_format"]["type"] == "json_schema"
+
+    # /v1/completions also supports response_format and rejects malformed ones with ValueError (HTTP 400)
+    req_comp = ws.parse_completion_request(
+        {"model": "demo", "prompt": "hi", "response_format": {"type": "json_object"}},
+        default_model="demo",
+    )
+    assert req_comp["response_format"] == "json_object"
+    assert req_comp["raw_response_format"] == {"type": "json_object"}
+
+    with pytest.raises(ValueError):
+        ws.parse_completion_request(
+            {"model": "demo", "prompt": "hi", "response_format": {"type": "bad_type"}},
+            default_model="demo",
+        )
+
+    # w4a16-bench --structured-json CLI + report formatting
+    b_args = wb.build_arg_parser().parse_args(["--structured-json", "--model", "demo"])
+    assert b_args.structured_json is True
+    sj_rows = [{
+        "mode": "mixed json_object + json_schema",
+        "requests": 8,
+        "valid_json": "8/8",
+        "schema_pass": "4/4",
+        "tok_s": 312.5,
+        "leaked_blocks": 0,
+    }]
+    md = wb.format_structured_json_markdown_table(sj_rows)
+    assert "8/8" in md and "4/4" in md and "312.50" in md
+    rep = wb.build_json_report({"version": w4.__version__}, [], structured_json_rows=sj_rows)
+    assert "structured_json_results" in rep and len(rep["structured_json_results"]) == 1
+    assert w4.__version__ == "2.8.0"
+
+
+def test_v280_serve_http_response_format_200_and_400():
+    """Verify w4a16-serve HTTP /v1/chat/completions with response_format (200 valid JSON + 400 malformed)."""
+    import urllib.request
+    import urllib.error
+    import threading
+    import w4a16_serve as ws
+
+    tok = _JsonDummyTokenizer()
+    V = len(tok._id_to_str)
+    model = _TinyPagedMockModel(vocab_size=V)
+    model.eval()
+    # Mildly penalize whitespace logits on random-weight mock model so it closes '}' instead of looping on spaces
+    with torch.no_grad():
+        if hasattr(model, "proj") and hasattr(model.proj, "weight"):
+            for ws_tok in (" ", "\n"):
+                if ws_tok in tok._str_to_id:
+                    model.proj.weight[tok._str_to_id[ws_tok]].zero_()
+            model.proj.weight[tok._str_to_id["}"]].fill_(0.5)
+
+    import types as _types
+    dec_stub = _types.SimpleNamespace(
+        model=model,
+        max_cache_len=256,
+        kv_cache_dtype="fp16",
+        kv_quant_mode="asymmetric",
+        kv_group_size=None,
+    )
+    eng = ws.W4A16ServerEngine(
+        decoder=dec_stub,
+        tokenizer=tok,
+        model_name="tiny-v280",
+        max_batch_size=4,
+        paged_continuous_batching=True,
+        max_num_blocks=64,
+        cb_cuda_graph=False,
+    )
+    server = ws.create_server(eng, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        schema = {
+            "type": "object",
+            "properties": {
+                "active": {"type": "boolean"},
+                "role": {"type": "string", "enum": ["admin", "user"]},
+            },
+            "required": ["active", "role"],
+            "additionalProperties": False,
+        }
+        # 1. Valid json_schema request -> HTTP 200 & schema-valid JSON
+        body = json.dumps({
+            "model": "tiny-v280",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 96,
+            "temperature": 0.0,
+            "repetition_penalty": 1.5,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "cfg", "schema": schema, "strict": True},
+            },
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+        content = data["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        ok, err = w4.validate_json_schema(parsed, schema)
+        assert ok, f"HTTP json_schema invalid: {err} ({content!r})"
+
+        # 2. Malformed response_format -> HTTP 400
+        bad_body = json.dumps({
+            "model": "tiny-v280",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "missing_schema"}},
+        }).encode("utf-8")
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=bad_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_req, timeout=10)
+            assert False, "Expected HTTP 400 for malformed response_format"
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        eng.close()

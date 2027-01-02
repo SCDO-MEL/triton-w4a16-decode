@@ -2,6 +2,24 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.8.0 (2027-01-02)
+
+- **Continuous Batching Throughput Overhaul (`ContinuousBatchingEngine` + `PagedCUDAGraphPool`)**:
+  - **Vectorized GPU Sampling (`_sample_batch`)**: eliminates per-request sequential `.item()` host syncs and redundant float32 casts on greedy batches (`36.76 ms/step -> 2.33 ms/step` on RTX 4060 `B=16`, **15.8×** sampling speedup), while still batching greedy rows into a single GPU `argmax` even in mixed/constrained batches.
+  - **Pinned CPU Staging & Compact Async H2D Copies in `PagedCUDAGraphPool`**: allocates `pin_memory()` staging buffers, writes active block tables via zero-allocation `.numpy()` views, and transfers only active rows/columns (`[:copy_rows, :copy_cols]`) with `non_blocking=True` and lazy padded-row reset.
+  - **Exact Same-Shape Batched Prefill**: after populating cold shared prefix blocks on the first request, groups remaining prefill chunks with identical `(prev_len, chunk_len)` into zero-padding batched `model(...)` passes with exact causal attention and bit-exact parity.
+- **Zero-Dependency Native OpenAI Structured Outputs (`response_format`: `json_object` & `json_schema`)**:
+  - Added `JsonObjectLogitsProcessor`, `JsonSchemaLogitsProcessor`, `validate_json_schema`, and `build_logits_processor_from_response_format` (exported in `__all__`) with cached per-tokenizer decoded vocabulary buckets (`_VocabIndex`) and per-state GPU allowed-token tensor caches.
+  - Enforces RFC 8259 JSON objects (`json_object`) and practical JSON Schema (`type`: `object`, `array`, `string`, `integer`, `number`, `boolean`, `null`, `properties`, `required`, `additionalProperties: false`, `items`, `enum`), forbidding premature EOS and forcing EOS upon completion.
+  - Extended `SamplingParams` with `response_format` and `logits_processors`, wired into `ContinuousBatchingEngine`, `CUDAGraphDecoder.stream_generate`, `w4a16-serve` (both `/v1/chat/completions` and `/v1/completions`, JSON & SSE streaming, HTTP 400 validation), and `w4a16-bench --structured-json`.
+- **Verified on RTX 4060 (`Qwen/Qwen2.5-0.5B-Instruct`, `fuse_all=True`, shared system prefix + mixed lengths `[32, 64, 48, 80]`)**:
+  - `fp16` (`N=4/8/16`): **222.79** (`8.82×` vs seq) / **358.09** (`14.04×`) / **627.76 tok/s** (**24.57×** vs seq, **2.81×** vs `v2.7.0` `223.57 tok/s`), `12.75 MiB` peak KV, **896/896** exact match, `0` leaked blocks.
+  - `int8` (`N=4/8/16`): **201.76** (`7.93×`) / **336.85** (`13.20×`) / **614.96 tok/s** (**24.08×** vs seq, **2.78×** vs `v2.7.0` `221.59 tok/s`), `6.77 MiB` peak KV (`-46.9%`), **896/896** exact match, `0` leaked blocks.
+  - `int4` (`N=4/8/16`): **207.52** (`8.16×`) / **338.35** (`13.27×`) / **613.40 tok/s** (**24.12×** vs seq, **2.80×** vs `v2.7.0` `219.02 tok/s`), `3.59 MiB` peak KV (`-71.8%`), **896/896** exact match, `0` leaked blocks.
+  - **Structured Outputs GPU Verification (`w4a16-bench --structured-json`, `N=8` mixed `json_object` + nested `json_schema`)**: **8/8 (100%) valid JSON**, **4/4 (100%) schema pass**, `41.16 tok/s` (incl. cold 151k-vocab index build), `0` leaked blocks.
+  - **Live `w4a16-serve --continuous-batching` GPU Smoke (4 concurrent `json_schema` requests: 2 JSON + 2 SSE)**: **4/4 HTTP 200 & schema valid** in `4.99s`, `129` CUDA-Graph decode steps, `0` eager fallback steps, `0` leaked blocks.
+  - Full test suite: **168/168** CPU tests + `check_fused.py` (`64/64`) + `test_checkpoint.py` (`ALL_OK True`).
+
 ## v2.7.0 (2027-01-02)
 
 - **Multi-Bucket Shared-Pool CUDA-Graph Continuous Batching (`PagedCUDAGraphPool`, `default_cuda_graph_buckets`, `select_cuda_graph_bucket`)**:

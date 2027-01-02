@@ -4,6 +4,18 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v2.8.0 (Continuous Batching Overhaul — 627 tok/s on RTX 4060 + Native OpenAI Structured Outputs)
+
+- **2.8× Higher Multi-Request Throughput (`ContinuousBatchingEngine` + `PagedCUDAGraphPool`)**:
+  - Vectorized GPU batch sampling (`_sample_batch`), pinned CPU staging with zero-allocation `.numpy()` writes and compact async H2D copies in `PagedCUDAGraphPool`, and exact same-shape batched prefill after shared-prefix population.
+  - Verified on RTX 4060 (`Qwen/Qwen2.5-0.5B-Instruct`, `fuse_all=True`, `N=16` concurrent requests, shared system prefix + mixed lengths `[32, 64, 48, 80]`):
+    - `fp16`: **627.76 tok/s** (**24.57×** vs sequential, **2.81×** vs `v2.7.0` `223.57 tok/s`), `896/896` exact match, `0` leaked blocks.
+    - `int8`: **614.96 tok/s** (**24.08×** vs sequential, **2.78×** vs `v2.7.0`), `6.77 MiB` peak KV (`-46.9%`), `896/896` exact match, `0` leaked blocks.
+    - `int4`: **613.40 tok/s** (**24.12×** vs sequential, **2.80×** vs `v2.7.0`), `3.59 MiB` peak KV (`-71.8%`), `896/896` exact match, `0` leaked blocks.
+- **Zero-Dependency Native OpenAI Structured Outputs (`response_format`: `json_object` & `json_schema`)**:
+  - `JsonObjectLogitsProcessor`, `JsonSchemaLogitsProcessor`, `validate_json_schema`, and `build_logits_processor_from_response_format` enforce RFC 8259 JSON objects and JSON Schema (`object`, `array`, `string`, `integer`, `number`, `boolean`, `null`, `properties`, `required`, `additionalProperties: false`, `items`, `enum`) with cached vocabulary buckets and per-state GPU allowed-token masks.
+  - Wired into `SamplingParams`, `ContinuousBatchingEngine`, `CUDAGraphDecoder.stream_generate`, `w4a16-serve` (`/v1/chat/completions` & `/v1/completions`, JSON & SSE streaming, HTTP 400 validation), and `w4a16-bench --structured-json` (**8/8 valid JSON**, **4/4 schema pass**, `0` leaked blocks on RTX 4060).
+
 ## What's new in v2.7.0 (Multi-Bucket Shared-Pool CUDA-Graph Continuous Batching)
 
 - **Multi-Bucket Paged CUDA-Graph Pool (`PagedCUDAGraphPool`)**: Eliminates Python and kernel-launch overhead inside `ContinuousBatchingEngine` by capturing power-of-two batch buckets (e.g., `1, 2, 4, 8, 16`) into a single shared `torch.cuda.graphs.graph_pool_handle()` across `fp16`, `bf16`, `int8`, and `int4` `PagedKVCache`, with `slot_mapping = -1` zero-corruption padding for non-power-of-two active batches and seamless eager chunked prefill interoperability.

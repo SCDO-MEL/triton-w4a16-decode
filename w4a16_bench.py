@@ -623,6 +623,28 @@ def format_continuous_batching_markdown_table(rows: Sequence[dict]) -> str:
     return "\n".join(lines)
 
 
+def format_structured_json_markdown_table(rows: Sequence[dict]) -> str:
+    """Format structured JSON constrained-decoding benchmark rows as a Markdown table."""
+    headers = [
+        "Mode",
+        "Requests",
+        "Valid JSON",
+        "Schema Pass",
+        "Tok/s",
+        "Leaked Blks",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r['mode']} | {r['requests']} | {r['valid_json']} | "
+            f"{r['schema_pass']} | {r['tok_s']:.2f} | {r['leaked_blocks']} |"
+        )
+    return "\n".join(lines)
+
+
 def build_json_report(
     meta: dict,
     rows: Sequence[dict],
@@ -639,6 +661,7 @@ def build_json_report(
     int4_paged_decode_rows: Sequence[dict] | None = None,
     speculative_rows: Sequence[dict] | None = None,
     continuous_batching_rows: Sequence[dict] | None = None,
+    structured_json_rows: Sequence[dict] | None = None,
 ) -> dict:
     """Build structured JSON report payload."""
     payload = {
@@ -671,6 +694,8 @@ def build_json_report(
         payload["speculative_results"] = [dict(r) for r in speculative_rows]
     if continuous_batching_rows is not None:
         payload["continuous_batching_results"] = [dict(r) for r in continuous_batching_rows]
+    if structured_json_rows is not None:
+        payload["structured_json_results"] = [dict(r) for r in structured_json_rows]
     return payload
 
 
@@ -1428,7 +1453,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         tok = AutoTokenizer.from_pretrained(args.model)
         mdl = AutoModelForCausalLM.from_pretrained(
             args.model, dtype=(torch.bfloat16 if str(args.dtype).lower() in ('bf16', 'bfloat16') else torch.float16), device_map=None
-        ).to(device).eval()
+        ).to("cuda").eval()
         w4.quantize_model_w4a16(mdl, group_size=int(args.group_size), fuse_all=True)
         spec_prompts = [
             (
@@ -1514,6 +1539,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         speculative_rows = spec_rows
 
     continuous_batching_rows: list[dict] | None = None
+    structured_json_rows: list[dict] | None = None
     if getattr(args, "continuous_batching", False):
         if not getattr(args, "model", None):
             raise ValueError("--continuous-batching requires --model <hf_id_or_local_path>")
@@ -1713,6 +1739,110 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         del cb_model
         torch.cuda.empty_cache()
 
+    if getattr(args, "structured_json", False):
+        structured_json_rows = []
+        if not args.model:
+            raise ValueError("--structured-json requires --model <hf-id-or-local-path>")
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        sj_tok = AutoTokenizer.from_pretrained(args.model, local_files_only=os.path.isdir(args.model))
+        sj_model = AutoModelForCausalLM.from_pretrained(
+            args.model,
+            dtype=torch.float16,
+            local_files_only=os.path.isdir(args.model),
+        ).to("cuda").eval()
+        w4.quantize_model_w4a16(sj_model, group_size=int(args.group_size), fuse_all=True)
+
+        sj_schema = {
+            "type": "object",
+            "properties": {
+                "service": {"type": "string"},
+                "priority": {"type": "string", "enum": ["low", "medium", "high"]},
+                "retries": {"type": "integer"},
+                "enabled": {"type": "boolean"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "meta": {
+                    "type": "object",
+                    "properties": {"owner": {"type": "string"}, "version": {"type": "integer"}},
+                    "required": ["owner", "version"],
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["service", "priority", "retries", "enabled", "tags", "meta"],
+            "additionalProperties": False,
+        }
+
+        sj_eng = w4.ContinuousBatchingEngine(
+            sj_model,
+            sj_tok,
+            max_batch_size=8,
+            max_num_blocks=256,
+            block_size=16,
+            kv_cache_dtype="fp16",
+            enable_prefix_caching=True,
+            enable_cuda_graph=not bool(getattr(args, "cb_no_cuda_graph", False)),
+            cuda_graph_capture_mode="eager",
+        )
+        prompts_sj = [
+            sj_tok.encode(
+                f"Return ONLY a JSON object describing service #{i} with priority, retries, enabled, tags, and meta(owner, version).",
+                add_special_tokens=False,
+            )
+            for i in range(8)
+        ]
+        params_sj = [
+            w4.SamplingParams(
+                max_new_tokens=96,
+                temperature=0.0,
+                response_format=(
+                    {"type": "json_object"}
+                    if i % 2 == 0
+                    else {"type": "json_schema", "json_schema": {"name": "service_cfg", "schema": sj_schema, "strict": True}}
+                ),
+            )
+            for i in range(8)
+        ]
+        torch.cuda.synchronize()
+        t_sj0 = time.perf_counter()
+        sj_outs = sj_eng.generate_batch(prompts_sj, sampling_params=params_sj)
+        torch.cuda.synchronize()
+        t_sj = time.perf_counter() - t_sj0
+        st_sj = sj_eng.stats()
+
+        valid_json_cnt = 0
+        schema_pass_cnt = 0
+        schema_total_cnt = 0
+        tot_sj_toks = 0
+        for i, o in enumerate(sj_outs):
+            tot_sj_toks += o.generated_tokens
+            txt = (o.text or "").strip()
+            try:
+                parsed = json.loads(txt)
+                if isinstance(parsed, dict):
+                    valid_json_cnt += 1
+                    if i % 2 == 1:
+                        schema_total_cnt += 1
+                        ok, _ = w4.validate_json_schema(parsed, sj_schema)
+                        if ok:
+                            schema_pass_cnt += 1
+                elif i % 2 == 1:
+                    schema_total_cnt += 1
+            except Exception:
+                if i % 2 == 1:
+                    schema_total_cnt += 1
+
+        structured_json_rows.append({
+            "mode": "mixed json_object + json_schema",
+            "requests": len(sj_outs),
+            "valid_json": f"{valid_json_cnt}/{len(sj_outs)}",
+            "schema_pass": f"{schema_pass_cnt}/{schema_total_cnt}",
+            "tok_s": round(tot_sj_toks / max(t_sj, 1e-9), 2),
+            "leaked_blocks": st_sj.kv_blocks_used,
+        })
+        print("\n## Native OpenAI Structured Outputs (ContinuousBatchingEngine)\n")
+        print(format_structured_json_markdown_table(structured_json_rows))
+        del sj_model
+        torch.cuda.empty_cache()
+
     report = build_json_report(
         meta,
         rows,
@@ -1729,6 +1859,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         int4_paged_decode_rows=int4_paged_decode_rows,
         speculative_rows=speculative_rows,
         continuous_batching_rows=continuous_batching_rows,
+        structured_json_rows=structured_json_rows,
     )
     print(format_markdown_table(rows, include_compile=bool(args.compare_compile)))
     if swiglu_rows:
@@ -1941,6 +2072,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cb-no-cuda-graph",
         action="store_true",
         help="Skip multi-bucket CUDA-Graph benchmark in --continuous-batching mode",
+    )
+    p.add_argument(
+        "--structured-json",
+        action="store_true",
+        help="Benchmark & verify zero-dependency OpenAI Structured Outputs (json_object + json_schema)",
     )
     p.add_argument(
         "--json",

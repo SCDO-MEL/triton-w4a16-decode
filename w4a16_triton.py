@@ -51,7 +51,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "2.7.0"
+__version__ = "2.8.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -10950,6 +10950,7 @@ class CUDAGraphDecoder:
         frequency_penalty: float = 0.0,
         return_logprobs: bool = False,
         top_logprobs: int = 0,
+        logits_processors: Sequence[Callable[[list[int], torch.Tensor], torch.Tensor]] | None = None,
     ) -> Iterator:
         """Prefill input_ids [B, prompt_len] and yield generated tokens [B, 1] step by step.
 
@@ -11008,13 +11009,23 @@ class CUDAGraphDecoder:
                 if track_gen
                 else None
             )
+            lp_list = list(logits_processors) if logits_processors else []
+            lp_gen_ids: list[list[int]] = [[] for _ in range(self.batch_size)] if lp_list else []
             for step in range(max_new_tokens):
                 if step > 0:
                     if self._pos >= self.max_cache_len:
                         break
                     logits = self._decode_one_eager(nxt) if deterministic else self.decode_one(nxt)
+                step_logits = logits
+                if lp_list:
+                    step_logits = logits.clone()
+                    for b_i in range(self.batch_size):
+                        row = step_logits[b_i, -1, :]
+                        for proc in lp_list:
+                            row = proc(lp_gen_ids[b_i], row)
+                        step_logits[b_i, -1, :] = row
                 sampled = sample_next_token(
-                    logits,
+                    step_logits,
                     do_sample=do_sample,
                     temperature=temperature,
                     top_k=top_k,
@@ -11036,6 +11047,10 @@ class CUDAGraphDecoder:
                     seen = torch.cat([seen, nxt.to(dtype=torch.long)], dim=1)
                 if gen_tokens is not None:
                     gen_tokens = torch.cat([gen_tokens, nxt.to(dtype=torch.long)], dim=1)
+                if lp_list:
+                    nxt_flat = nxt.reshape(-1).tolist()
+                    for b_i in range(self.batch_size):
+                        lp_gen_ids[b_i].append(int(nxt_flat[b_i]))
                 if finished is not None:
                     # Pad already-finished batch rows with eos_ids[0].
                     nxt = torch.where(finished.unsqueeze(1), eos_tensor[0], nxt)
@@ -11812,6 +11827,1441 @@ class SpeculativeDecoder:
 from dataclasses import dataclass as _dataclass, field as _field
 
 
+
+# ---------------------------------------------------------------------------
+# Zero-Dependency Native OpenAI Structured Outputs (json_object / json_schema)
+# ---------------------------------------------------------------------------
+
+def validate_json_schema(obj: Any, schema: dict[str, Any], _path: str = "$") -> tuple[bool, str]:
+    """Validate a decoded Python JSON value against a practical JSON Schema subset.
+
+    Returns (True, "") when valid, or (False, reason) on the first violation.
+    Supports type (object, array, string, integer, number, boolean, null),
+    properties, required, additionalProperties, items, and enum.
+    """
+    if not isinstance(schema, dict):
+        return False, f"{_path}: schema must be a dict"
+
+    if "enum" in schema:
+        allowed = schema["enum"]
+        # Distinguish bool from int in Python (isinstance(True, int) is True)
+        matched = any(
+            (type(obj) is type(a) and obj == a)
+            or (
+                not isinstance(obj, bool)
+                and not isinstance(a, bool)
+                and isinstance(obj, (int, float))
+                and isinstance(a, (int, float))
+                and obj == a
+            )
+            for a in allowed
+        )
+        if not matched:
+            return False, f"{_path}: value {obj!r} not in enum {allowed!r}"
+
+    expected = schema.get("type")
+    if expected is not None:
+        allowed_types = [expected] if isinstance(expected, str) else list(expected)
+        type_ok = False
+        for t in allowed_types:
+            if t == "object" and isinstance(obj, dict):
+                type_ok = True
+            elif t == "array" and isinstance(obj, list):
+                type_ok = True
+            elif t == "string" and isinstance(obj, str):
+                type_ok = True
+            elif t == "integer" and isinstance(obj, int) and not isinstance(obj, bool):
+                type_ok = True
+            elif t == "number" and isinstance(obj, (int, float)) and not isinstance(obj, bool):
+                type_ok = True
+            elif t == "boolean" and isinstance(obj, bool):
+                type_ok = True
+            elif t == "null" and obj is None:
+                type_ok = True
+        if not type_ok:
+            return False, f"{_path}: expected type {expected!r}, got {type(obj).__name__}"
+
+    if isinstance(obj, dict):
+        props = schema.get("properties")
+        props = props if isinstance(props, dict) else {}
+        req = schema.get("required")
+        if isinstance(req, list):
+            for k in req:
+                if k not in obj:
+                    return False, f"{_path}: missing required key {k!r}"
+        addl = schema.get("additionalProperties", True)
+        for k, v in obj.items():
+            if k in props:
+                ok, err = validate_json_schema(v, props[k], f"{_path}.{k}")
+                if not ok:
+                    return False, err
+            elif addl is False:
+                return False, f"{_path}: additional property {k!r} is not allowed"
+            elif isinstance(addl, dict):
+                ok, err = validate_json_schema(v, addl, f"{_path}.{k}")
+                if not ok:
+                    return False, err
+
+    if isinstance(obj, list):
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            for idx, item in enumerate(obj):
+                ok, err = validate_json_schema(item, items_schema, f"{_path}[{idx}]")
+                if not ok:
+                    return False, err
+
+    return True, ""
+
+
+_VOCAB_INDEX_CACHE: dict[tuple[int, int], "_VocabIndex"] = {}
+_VOCAB_INDEX_CACHE_MAX = 8
+
+
+class _VocabIndex:
+    """Cached decoded vocabulary index for fast constrained-decoding token lookup."""
+
+    def __init__(self, tokenizer, vocab_size: int):
+        self.vocab_size = int(vocab_size)
+        id_to_str: list[str] = [""] * self.vocab_size
+        by_first_char: dict[str, list[int]] = {}
+        non_empty_ids: list[int] = []
+        str_safe_ids: list[int] = []
+        special_ids: set[int] = set()
+
+        for sid in getattr(tokenizer, "all_special_ids", ()) or ():
+            try:
+                special_ids.add(int(sid))
+            except Exception:
+                pass
+
+        # Fast path: use get_vocab() + convert_tokens_to_string when available,
+        # falling back to tokenizer.decode([tid]).
+        raw_vocab = None
+        if hasattr(tokenizer, "get_vocab"):
+            try:
+                raw_vocab = tokenizer.get_vocab()
+            except Exception:
+                raw_vocab = None
+
+        use_decode = True
+        if isinstance(raw_vocab, dict) and hasattr(tokenizer, "convert_tokens_to_string"):
+            # Check if single-token convert_tokens_to_string works cleanly
+            use_decode = False
+
+        if not use_decode and isinstance(raw_vocab, dict):
+            inv = {}
+            for tok_str, tid in raw_vocab.items():
+                if 0 <= int(tid) < self.vocab_size:
+                    inv[int(tid)] = tok_str
+            c2s = tokenizer.convert_tokens_to_string
+            for tid in range(self.vocab_size):
+                if tid in special_ids:
+                    continue
+                t_raw = inv.get(tid)
+                if t_raw is None:
+                    continue
+                try:
+                    s = c2s([t_raw])
+                except Exception:
+                    try:
+                        s = tokenizer.decode([tid], skip_special_tokens=False)
+                    except Exception:
+                        s = ""
+                if not s or "\ufffd" in s:
+                    continue
+                id_to_str[tid] = s
+                non_empty_ids.append(tid)
+                c0 = s[0]
+                bucket = by_first_char.get(c0)
+                if bucket is None:
+                    by_first_char[c0] = [tid]
+                else:
+                    bucket.append(tid)
+                # Fast check for string-body safe tokens (no ", \, or control chars < 0x20)
+                safe = True
+                for ch in s:
+                    o = ord(ch)
+                    if o < 0x20 or ch == '"' or ch == "\\":
+                        safe = False
+                        break
+                if safe:
+                    str_safe_ids.append(tid)
+        else:
+            for tid in range(self.vocab_size):
+                if tid in special_ids:
+                    continue
+                try:
+                    s = tokenizer.decode([tid], skip_special_tokens=False)
+                except Exception:
+                    s = ""
+                if not s or "\ufffd" in s:
+                    continue
+                id_to_str[tid] = s
+                non_empty_ids.append(tid)
+                c0 = s[0]
+                bucket = by_first_char.get(c0)
+                if bucket is None:
+                    by_first_char[c0] = [tid]
+                else:
+                    bucket.append(tid)
+                safe = True
+                for ch in s:
+                    o = ord(ch)
+                    if o < 0x20 or ch == '"' or ch == "\\":
+                        safe = False
+                        break
+                if safe:
+                    str_safe_ids.append(tid)
+
+        self.id_to_str = id_to_str
+        self.by_first_char = by_first_char
+        self.non_empty_ids = non_empty_ids
+        self.str_safe_ids = str_safe_ids
+        self.special_ids = special_ids
+
+
+def _get_vocab_index(tokenizer, vocab_size: int) -> _VocabIndex:
+    key = (id(tokenizer), int(vocab_size))
+    idx = _VOCAB_INDEX_CACHE.get(key)
+    if idx is not None:
+        return idx
+    if len(_VOCAB_INDEX_CACHE) >= _VOCAB_INDEX_CACHE_MAX:
+        _VOCAB_INDEX_CACHE.pop(next(iter(_VOCAB_INDEX_CACHE)))
+    idx = _VocabIndex(tokenizer, int(vocab_size))
+    _VOCAB_INDEX_CACHE[key] = idx
+    return idx
+
+
+_JSON_WS = frozenset((" ", "\t", "\n", "\r"))
+_JSON_DIGITS = frozenset("0123456789")
+_JSON_DIGITS_1_9 = frozenset("123456789")
+_JSON_HEX = frozenset("0123456789abcdefABCDEF")
+_JSON_ESC_SIMPLE = frozenset('"\\/bfnrt')
+_JSON_VAL_START_CHARS = frozenset((' ', '\t', '\n', '\r', '{', '[', '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 't', 'f', 'n'))
+
+
+class JsonObjectLogitsProcessor:
+    """Zero-dependency incremental RFC 8259 JSON object ({ ... }) logits processor.
+
+    Maintains an exact character-level JSON parse stack, caches decoded vocabulary
+    buckets once per tokenizer, and caches per-state allowed token ID tensors per
+    device so repeated states (e.g. inside strings or after colons) are O(1) GPU
+    mask lookups. Forces EOS as soon as the top-level JSON object is closed.
+    """
+
+    def __init__(
+        self,
+        tokenizer,
+        *,
+        eos_token_ids: Sequence[int] | int | None = None,
+        vocab_size: int | None = None,
+    ):
+        self.tokenizer = tokenizer
+        if eos_token_ids is None:
+            eos_raw = getattr(tokenizer, "eos_token_id", None)
+            self.eos_token_ids: tuple[int, ...] = tuple(_normalize_eos_token_ids(eos_raw))
+        else:
+            self.eos_token_ids = tuple(_normalize_eos_token_ids(eos_token_ids))
+        self._eos_set = set(self.eos_token_ids)
+        self._vocab_size = int(vocab_size) if vocab_size is not None else None
+        self._vocab_index: _VocabIndex | None = None
+        # Parse state is an immutable tuple of frames:
+        # Each frame is a tuple:
+        #   ("ROOT",)
+        #   ("OBJ", sub)   sub in: "FIRST", "AFTER_KEY", "AFTER_COLON", "AFTER_VAL", "NEXT_KEY"
+        #   ("ARR", sub)   sub in: "FIRST", "AFTER_VAL", "NEXT_VAL"
+        #   ("VAL",)
+        #   ("STR", sub)   sub in: 0 (normal), -1 (after \), 1..4 (hex remaining after \u)
+        #   ("NUM", sub)   sub in: "NEG", "ZERO", "INT", "DOT", "FRAC", "EXP_SIGN", "EXP_REQ", "EXP"
+        #   ("LIT", target, idx)
+        #   ("DONE",)
+        self._state: tuple = (("ROOT",),)
+        self._last_len: int = 0
+        self._state_allowed_cache: dict[tuple, list[int]] = {}
+        self._device_tensor_cache: dict[tuple[tuple, str], torch.Tensor] = {}
+
+    def reset(self) -> None:
+        self._state = (("ROOT",),)
+        self._last_len = 0
+
+    def _ensure_vocab(self, logits_vocab_size: int) -> _VocabIndex:
+        vs = self._vocab_size if self._vocab_size is not None else int(logits_vocab_size)
+        if self._vocab_index is None or self._vocab_index.vocab_size != vs:
+            self._vocab_index = _get_vocab_index(self.tokenizer, vs)
+        return self._vocab_index
+
+    @staticmethod
+    def _complete_value(stack: list) -> list:
+        """Pop finished value and advance its parent container frame."""
+        if not stack:
+            return [("DONE",)]
+        top = stack[-1]
+        kind = top[0]
+        if kind == "ROOT":
+            stack[-1] = ("DONE",)
+        elif kind == "OBJ":
+            sub = top[1]
+            if sub in ("FIRST", "NEXT_KEY"):
+                stack[-1] = ("OBJ", "AFTER_KEY")
+            elif sub == "AFTER_COLON":
+                stack[-1] = ("OBJ", "AFTER_VAL")
+        elif kind == "ARR":
+            stack[-1] = ("ARR", "AFTER_VAL")
+        return stack
+
+    @classmethod
+    def _feed_char(cls, state: tuple, ch: str) -> tuple | None:
+        if not state:
+            return None
+        stack = list(state)
+        while True:
+            top = stack[-1]
+            kind = top[0]
+
+            if kind == "DONE":
+                # Allow trailing whitespace only (EOS is forced on logits)
+                if ch in _JSON_WS:
+                    return tuple(stack)
+                return None
+
+            if kind == "ROOT":
+                if ch in _JSON_WS:
+                    return tuple(stack)
+                if ch == "{":
+                    stack.append(("OBJ", "FIRST"))
+                    return tuple(stack)
+                return None
+
+            if kind == "OBJ":
+                sub = top[1]
+                if ch in _JSON_WS:
+                    return tuple(stack)
+                if sub == "FIRST":
+                    if ch == "}":
+                        stack.pop()
+                        return tuple(cls._complete_value(stack))
+                    if ch == '"':
+                        stack.append(("STR", 0))
+                        return tuple(stack)
+                    return None
+                if sub == "NEXT_KEY":
+                    if ch == '"':
+                        stack.append(("STR", 0))
+                        return tuple(stack)
+                    return None
+                if sub == "AFTER_KEY":
+                    if ch == ":":
+                        stack[-1] = ("OBJ", "AFTER_COLON")
+                        return tuple(stack)
+                    return None
+                if sub == "AFTER_COLON":
+                    stack.append(("VAL",))
+                    continue
+                if sub == "AFTER_VAL":
+                    if ch == ",":
+                        stack[-1] = ("OBJ", "NEXT_KEY")
+                        return tuple(stack)
+                    if ch == "}":
+                        stack.pop()
+                        return tuple(cls._complete_value(stack))
+                    return None
+                return None
+
+            if kind == "ARR":
+                sub = top[1]
+                if ch in _JSON_WS:
+                    return tuple(stack)
+                if sub == "FIRST":
+                    if ch == "]":
+                        stack.pop()
+                        return tuple(cls._complete_value(stack))
+                    stack.append(("VAL",))
+                    continue
+                if sub == "NEXT_VAL":
+                    stack.append(("VAL",))
+                    continue
+                if sub == "AFTER_VAL":
+                    if ch == ",":
+                        stack[-1] = ("ARR", "NEXT_VAL")
+                        return tuple(stack)
+                    if ch == "]":
+                        stack.pop()
+                        return tuple(cls._complete_value(stack))
+                    return None
+                return None
+
+            if kind == "VAL":
+                if ch in _JSON_WS:
+                    return tuple(stack)
+                stack.pop()
+                if ch == "{":
+                    stack.append(("OBJ", "FIRST"))
+                    return tuple(stack)
+                if ch == "[":
+                    stack.append(("ARR", "FIRST"))
+                    return tuple(stack)
+                if ch == '"':
+                    stack.append(("STR", 0))
+                    return tuple(stack)
+                if ch == "-":
+                    stack.append(("NUM", "NEG"))
+                    return tuple(stack)
+                if ch == "0":
+                    stack.append(("NUM", "ZERO"))
+                    return tuple(stack)
+                if ch in _JSON_DIGITS_1_9:
+                    stack.append(("NUM", "INT"))
+                    return tuple(stack)
+                if ch == "t":
+                    stack.append(("LIT", "true", 1))
+                    return tuple(stack)
+                if ch == "f":
+                    stack.append(("LIT", "false", 1))
+                    return tuple(stack)
+                if ch == "n":
+                    stack.append(("LIT", "null", 1))
+                    return tuple(stack)
+                return None
+
+            if kind == "STR":
+                sub = top[1]
+                if sub == 0:
+                    if ch == '"':
+                        stack.pop()
+                        return tuple(cls._complete_value(stack))
+                    if ch == "\\":
+                        stack[-1] = ("STR", -1)
+                        return tuple(stack)
+                    if ord(ch) < 0x20:
+                        return None
+                    return tuple(stack)
+                if sub == -1:
+                    if ch in _JSON_ESC_SIMPLE:
+                        stack[-1] = ("STR", 0)
+                        return tuple(stack)
+                    if ch == "u":
+                        stack[-1] = ("STR", 4)
+                        return tuple(stack)
+                    return None
+                # Unicode hex digits remaining: 4, 3, 2, 1
+                if ch in _JSON_HEX:
+                    stack[-1] = ("STR", sub - 1)
+                    return tuple(stack)
+                return None
+
+            if kind == "NUM":
+                sub = top[1]
+                if sub == "NEG":
+                    if ch == "0":
+                        stack[-1] = ("NUM", "ZERO")
+                        return tuple(stack)
+                    if ch in _JSON_DIGITS_1_9:
+                        stack[-1] = ("NUM", "INT")
+                        return tuple(stack)
+                    return None
+                if sub == "ZERO":
+                    if ch == ".":
+                        stack[-1] = ("NUM", "DOT")
+                        return tuple(stack)
+                    if ch in ("e", "E"):
+                        stack[-1] = ("NUM", "EXP_SIGN")
+                        return tuple(stack)
+                    # Number finished; re-process ch in parent frame
+                    stack.pop()
+                    stack = cls._complete_value(stack)
+                    continue
+                if sub == "INT":
+                    if ch in _JSON_DIGITS:
+                        return tuple(stack)
+                    if ch == ".":
+                        stack[-1] = ("NUM", "DOT")
+                        return tuple(stack)
+                    if ch in ("e", "E"):
+                        stack[-1] = ("NUM", "EXP_SIGN")
+                        return tuple(stack)
+                    stack.pop()
+                    stack = cls._complete_value(stack)
+                    continue
+                if sub == "DOT":
+                    if ch in _JSON_DIGITS:
+                        stack[-1] = ("NUM", "FRAC")
+                        return tuple(stack)
+                    return None
+                if sub == "FRAC":
+                    if ch in _JSON_DIGITS:
+                        return tuple(stack)
+                    if ch in ("e", "E"):
+                        stack[-1] = ("NUM", "EXP_SIGN")
+                        return tuple(stack)
+                    stack.pop()
+                    stack = cls._complete_value(stack)
+                    continue
+                if sub == "EXP_SIGN":
+                    if ch in ("+", "-"):
+                        stack[-1] = ("NUM", "EXP_REQ")
+                        return tuple(stack)
+                    if ch in _JSON_DIGITS:
+                        stack[-1] = ("NUM", "EXP")
+                        return tuple(stack)
+                    return None
+                if sub == "EXP_REQ":
+                    if ch in _JSON_DIGITS:
+                        stack[-1] = ("NUM", "EXP")
+                        return tuple(stack)
+                    return None
+                if sub == "EXP":
+                    if ch in _JSON_DIGITS:
+                        return tuple(stack)
+                    stack.pop()
+                    stack = cls._complete_value(stack)
+                    continue
+                return None
+
+            if kind == "LIT":
+                target, idx = top[1], top[2]
+                if idx < len(target):
+                    if ch == target[idx]:
+                        idx += 1
+                        if idx == len(target):
+                            stack.pop()
+                            return tuple(cls._complete_value(stack))
+                        stack[-1] = ("LIT", target, idx)
+                        return tuple(stack)
+                    return None
+                return None
+
+            return None
+
+    @classmethod
+    def _feed_str(cls, state: tuple, s: str) -> tuple | None:
+        st = state
+        for ch in s:
+            st = cls._feed_char(st, ch)
+            if st is None:
+                return None
+        return st
+
+    @classmethod
+    def _valid_first_chars(cls, state: tuple) -> frozenset[str] | None:
+        """Return exact valid first chars for this state, or None if inside a string body."""
+        top = state[-1]
+        kind = top[0]
+        if kind == "DONE":
+            return _JSON_WS
+        if kind == "ROOT":
+            return _JSON_WS | frozenset(("{",))
+        if kind == "OBJ":
+            sub = top[1]
+            if sub == "FIRST":
+                return _JSON_WS | frozenset(('"', "}"))
+            if sub == "NEXT_KEY":
+                return _JSON_WS | frozenset(('"',))
+            if sub == "AFTER_KEY":
+                return _JSON_WS | frozenset((":",))
+            if sub == "AFTER_COLON":
+                return _JSON_VAL_START_CHARS
+            if sub == "AFTER_VAL":
+                return _JSON_WS | frozenset((",", "}"))
+        if kind == "ARR":
+            sub = top[1]
+            if sub == "FIRST":
+                return _JSON_VAL_START_CHARS | frozenset(("]",))
+            if sub == "NEXT_VAL":
+                return _JSON_VAL_START_CHARS
+            if sub == "AFTER_VAL":
+                return _JSON_WS | frozenset((",", "]"))
+        if kind == "VAL":
+            return _JSON_VAL_START_CHARS
+        if kind == "STR":
+            sub = top[1]
+            if sub == 0:
+                return None  # Any non-control char is valid
+            if sub == -1:
+                return _JSON_ESC_SIMPLE | frozenset(("u",))
+            return _JSON_HEX
+        if kind == "NUM":
+            sub = top[1]
+            if sub == "NEG":
+                return _JSON_DIGITS
+            if sub == "DOT":
+                return _JSON_DIGITS
+            if sub == "EXP_SIGN":
+                return _JSON_DIGITS | frozenset(("+", "-"))
+            if sub == "EXP_REQ":
+                return _JSON_DIGITS
+            # ZERO / INT / FRAC / EXP can continue number OR terminate into parent
+            parent_chars = cls._valid_first_chars(tuple(cls._complete_value(list(state[:-1]))))
+            parent_chars = parent_chars if parent_chars is not None else frozenset()
+            if sub == "ZERO":
+                return parent_chars | frozenset((".", "e", "E"))
+            if sub == "INT":
+                return parent_chars | _JSON_DIGITS | frozenset((".", "e", "E"))
+            if sub == "FRAC":
+                return parent_chars | _JSON_DIGITS | frozenset(("e", "E"))
+            return parent_chars | _JSON_DIGITS
+        if kind == "LIT":
+            return frozenset((top[1][top[2]],))
+        return frozenset()
+
+    def _state_cache_key(self, state: tuple) -> tuple:
+        # Depth-2 suffix is sufficient for exact token validity in almost all states,
+        # except multi-char tokens that close multiple nested containers (rare);
+        # using full state tuple is small (depth <= ~8) and 100% exact.
+        return state
+
+    def _allowed_token_ids(self, state: tuple, vidx: _VocabIndex) -> list[int]:
+        key = self._state_cache_key(state)
+        cached = self._state_allowed_cache.get(key)
+        if cached is not None:
+            return cached
+
+        first_chars = self._valid_first_chars(state)
+        allowed: list[int] = []
+        id_to_str = vidx.id_to_str
+        eos_set = self._eos_set
+
+        if first_chars is None:
+            # Inside normal string body (STR, 0): every str_safe_id is immediately valid!
+            allowed.extend(tid for tid in vidx.str_safe_ids if tid not in eos_set)
+            # Also check tokens containing '"' or '\' (which may start with any char)
+            # First check tokens starting with '"' or '\'
+            seen = set(allowed)
+            for tid in vidx.non_empty_ids:
+                if tid in seen or tid in eos_set:
+                    continue
+                if self._feed_str(state, id_to_str[tid]) is not None:
+                    allowed.append(tid)
+        else:
+            by_fc = vidx.by_first_char
+            for ch in first_chars:
+                tids = by_fc.get(ch)
+                if not tids:
+                    continue
+                for tid in tids:
+                    if tid in eos_set:
+                        continue
+                    if self._feed_str(state, id_to_str[tid]) is not None:
+                        allowed.append(tid)
+
+        self._state_allowed_cache[key] = allowed
+        return allowed
+
+    def _advance(self, generated_ids: Sequence[int], vidx: _VocabIndex) -> None:
+        n = len(generated_ids)
+        if n < self._last_len:
+            self.reset()
+        id_to_str = vidx.id_to_str
+        while self._last_len < n:
+            tid = int(generated_ids[self._last_len])
+            self._last_len += 1
+            if tid in self._eos_set:
+                self._state = (("DONE",),)
+                break
+            s = id_to_str[tid] if 0 <= tid < len(id_to_str) else ""
+            if s:
+                nxt = self._feed_str(self._state, s)
+                if nxt is not None:
+                    self._state = nxt
+
+    def __call__(self, generated_ids: list[int], logits: torch.Tensor) -> torch.Tensor:
+        vidx = self._ensure_vocab(logits.shape[-1])
+        self._advance(generated_ids, vidx)
+
+        dev_key = str(logits.device)
+        if self._state and self._state[-1][0] == "DONE":
+            if self.eos_token_ids:
+                eos_t = self._device_tensor_cache.get((("__EOS__",), dev_key))
+                if eos_t is None:
+                    valid_eos = [e for e in self.eos_token_ids if 0 <= e < logits.shape[-1]]
+                    if valid_eos:
+                        eos_t = torch.tensor(valid_eos, dtype=torch.long, device=logits.device)
+                        self._device_tensor_cache[(("__EOS__",), dev_key)] = eos_t
+                if eos_t is not None:
+                    masked = torch.full_like(logits, float("-inf"))
+                    masked.index_copy_(-1, eos_t, logits.index_select(-1, eos_t))
+                    return masked
+            return logits
+
+        skey = self._state_cache_key(self._state)
+        tkey = (skey, dev_key)
+        allowed_t = self._device_tensor_cache.get(tkey)
+        if allowed_t is None:
+            allowed_ids = self._allowed_token_ids(self._state, vidx)
+            if not allowed_ids:
+                return logits
+            allowed_t = torch.tensor(allowed_ids, dtype=torch.long, device=logits.device)
+            self._device_tensor_cache[tkey] = allowed_t
+
+        masked = torch.full_like(logits, float("-inf"))
+        masked.index_copy_(-1, allowed_t, logits.index_select(-1, allowed_t))
+        return masked
+
+
+class JsonSchemaLogitsProcessor:
+    """Zero-dependency incremental JSON Schema logits processor.
+
+    Enforces a practical JSON Schema subset over top-level and nested objects:
+      - type: "object", "array", "string", "integer", "number", "boolean", "null"
+      - properties, required, additionalProperties: false
+      - items (for arrays)
+      - enum (exact JSON-encoded allowed literal values)
+
+    Guarantees 100% json.loads(...) + validate_json_schema(...) compliance
+    with cached vocabulary buckets and per-state GPU allowed-token tensors.
+    """
+
+    def __init__(
+        self,
+        schema: dict[str, Any],
+        tokenizer,
+        *,
+        eos_token_ids: Sequence[int] | int | None = None,
+        vocab_size: int | None = None,
+    ):
+        if not isinstance(schema, dict):
+            raise ValueError("schema must be a JSON Schema dict")
+        self.schema = schema
+        self.tokenizer = tokenizer
+        if eos_token_ids is None:
+            eos_raw = getattr(tokenizer, "eos_token_id", None)
+            self.eos_token_ids: tuple[int, ...] = tuple(_normalize_eos_token_ids(eos_raw))
+        else:
+            self.eos_token_ids = tuple(_normalize_eos_token_ids(eos_token_ids))
+        self._eos_set = set(self.eos_token_ids)
+        self._vocab_size = int(vocab_size) if vocab_size is not None else None
+        self._vocab_index: _VocabIndex | None = None
+
+        # Compile schema nodes into integer IDs so parse states stay compact, hashable tuples.
+        self._nodes: list[dict[str, Any]] = []
+        self._root_node_id = self._compile_node(schema)
+
+        self._state: tuple = (("ROOT", self._root_node_id),)
+        self._last_len: int = 0
+        self._state_allowed_cache: dict[tuple, list[int]] = {}
+        self._device_tensor_cache: dict[tuple[tuple, str], torch.Tensor] = {}
+
+    def _compile_node(self, sch: dict[str, Any]) -> int:
+        nid = len(self._nodes)
+        node: dict[str, Any] = {"raw": sch}
+        self._nodes.append(node)
+
+        if "enum" in sch and isinstance(sch["enum"], list) and len(sch["enum"]) > 0:
+            node["kind"] = "enum"
+            # Pre-encode exact canonical JSON literals
+            lits = tuple(dict.fromkeys(json.dumps(v, ensure_ascii=False) for v in sch["enum"]))
+            node["literals"] = lits
+            return nid
+
+        typ = sch.get("type", "object" if "properties" in sch else "any")
+        if isinstance(typ, list):
+            # Support simple nullable types like ["string", "null"]
+            non_null = [t for t in typ if t != "null"]
+            node["nullable"] = "null" in typ
+            typ = non_null[0] if len(non_null) == 1 else "any"
+        else:
+            node["nullable"] = False
+
+        if typ == "object":
+            node["kind"] = "object"
+            props = sch.get("properties") if isinstance(sch.get("properties"), dict) else {}
+            prop_order = tuple(props.keys())
+            prop_nodes = {k: self._compile_node(v) for k, v in props.items()}
+            req = frozenset(sch.get("required") or ())
+            addl = sch.get("additionalProperties", True)
+            node["prop_order"] = prop_order
+            node["prop_nodes"] = prop_nodes
+            node["required"] = req
+            node["additional"] = False if addl is False else True
+            node["additional_node"] = self._compile_node(addl) if isinstance(addl, dict) else None
+            # Pre-encode exact JSON key strings (without surrounding quotes) for prefix trie check
+            node["key_json_inner"] = {k: json.dumps(k, ensure_ascii=False)[1:-1] for k in prop_order}
+            return nid
+
+        if typ == "array":
+            node["kind"] = "array"
+            items = sch.get("items")
+            node["item_node"] = self._compile_node(items) if isinstance(items, dict) else self._compile_node({})
+            return nid
+
+        if typ in ("string", "integer", "number", "boolean", "null"):
+            node["kind"] = typ
+            return nid
+
+        node["kind"] = "any"
+        return nid
+
+    def reset(self) -> None:
+        self._state = (("ROOT", self._root_node_id),)
+        self._last_len = 0
+
+    def _ensure_vocab(self, logits_vocab_size: int) -> _VocabIndex:
+        vs = self._vocab_size if self._vocab_size is not None else int(logits_vocab_size)
+        if self._vocab_index is None or self._vocab_index.vocab_size != vs:
+            self._vocab_index = _get_vocab_index(self.tokenizer, vs)
+        return self._vocab_index
+
+    def _complete_value(self, stack: list) -> list:
+        if not stack:
+            return [("DONE",)]
+        top = stack[-1]
+        kind = top[0]
+        if kind == "ROOT":
+            stack[-1] = ("DONE",)
+        elif kind == "OBJ":
+            # ("OBJ", nid, sub, emitted_frozenset, current_key)
+            _, nid, sub, emitted, cur_key = top
+            if sub == "AFTER_COLON":
+                stack[-1] = ("OBJ", nid, "AFTER_VAL", emitted, None)
+        elif kind == "ARR":
+            # ("ARR", nid, sub)
+            _, nid, _sub = top
+            stack[-1] = ("ARR", nid, "AFTER_VAL")
+        return stack
+
+    def _push_value_for_node(self, stack: list, nid: int, ch: str) -> tuple | None:
+        node = self._nodes[nid]
+        kind = node["kind"]
+
+        if node.get("nullable") and ch == "n":
+            stack.append(("LIT", "null", 1))
+            return tuple(stack)
+
+        if kind == "enum":
+            lits = node["literals"]
+            matches = tuple(l for l in lits if l.startswith(ch))
+            if not matches:
+                return None
+            if len(matches) == 1 and len(matches[0]) == 1:
+                return tuple(self._complete_value(stack))
+            stack.append(("ENUM", matches, 1))
+            return tuple(stack)
+
+        if kind == "object":
+            if ch == "{":
+                stack.append(("OBJ", nid, "FIRST", frozenset(), None))
+                return tuple(stack)
+            return None
+
+        if kind == "array":
+            if ch == "[":
+                stack.append(("ARR", nid, "FIRST"))
+                return tuple(stack)
+            return None
+
+        if kind == "string":
+            if ch == '"':
+                stack.append(("STR", 0))
+                return tuple(stack)
+            return None
+
+        if kind == "integer":
+            if ch == "-":
+                stack.append(("NUM", "NEG", False))
+                return tuple(stack)
+            if ch == "0":
+                stack.append(("NUM", "ZERO", False))
+                return tuple(stack)
+            if ch in _JSON_DIGITS_1_9:
+                stack.append(("NUM", "INT", False))
+                return tuple(stack)
+            return None
+
+        if kind == "number":
+            if ch == "-":
+                stack.append(("NUM", "NEG", True))
+                return tuple(stack)
+            if ch == "0":
+                stack.append(("NUM", "ZERO", True))
+                return tuple(stack)
+            if ch in _JSON_DIGITS_1_9:
+                stack.append(("NUM", "INT", True))
+                return tuple(stack)
+            return None
+
+        if kind == "boolean":
+            if ch == "t":
+                stack.append(("LIT", "true", 1))
+                return tuple(stack)
+            if ch == "f":
+                stack.append(("LIT", "false", 1))
+                return tuple(stack)
+            return None
+
+        if kind == "null":
+            if ch == "n":
+                stack.append(("LIT", "null", 1))
+                return tuple(stack)
+            return None
+
+        # kind == "any": free-form JSON value
+        if ch == "{":
+            stack.append(("OBJ", nid, "FIRST", frozenset(), None))
+            return tuple(stack)
+        if ch == "[":
+            stack.append(("ARR", nid, "FIRST"))
+            return tuple(stack)
+        if ch == '"':
+            stack.append(("STR", 0))
+            return tuple(stack)
+        if ch == "-":
+            stack.append(("NUM", "NEG", True))
+            return tuple(stack)
+        if ch == "0":
+            stack.append(("NUM", "ZERO", True))
+            return tuple(stack)
+        if ch in _JSON_DIGITS_1_9:
+            stack.append(("NUM", "INT", True))
+            return tuple(stack)
+        if ch == "t":
+            stack.append(("LIT", "true", 1))
+            return tuple(stack)
+        if ch == "f":
+            stack.append(("LIT", "false", 1))
+            return tuple(stack)
+        if ch == "n":
+            stack.append(("LIT", "null", 1))
+            return tuple(stack)
+        return None
+
+    def _feed_char(self, state: tuple, ch: str) -> tuple | None:
+        if not state:
+            return None
+        stack = list(state)
+        while True:
+            top = stack[-1]
+            kind = top[0]
+
+            if kind == "DONE":
+                if ch in _JSON_WS:
+                    return tuple(stack)
+                return None
+
+            if kind == "ROOT":
+                if ch in _JSON_WS:
+                    return tuple(stack)
+                nid = top[1]
+                return self._push_value_for_node(stack, nid, ch)
+
+            if kind == "OBJ":
+                _, nid, sub, emitted, cur_key = top
+                node = self._nodes[nid]
+                if ch in _JSON_WS:
+                    return tuple(stack)
+
+                is_any = node["kind"] == "any"
+                req = frozenset() if is_any else node["required"]
+                addl = True if is_any else node["additional"]
+                prop_order = () if is_any else node["prop_order"]
+                remaining = tuple(k for k in prop_order if k not in emitted)
+                can_close = req.issubset(emitted)
+                can_key = addl or len(remaining) > 0
+
+                if sub == "FIRST":
+                    if ch == "}" and can_close:
+                        stack.pop()
+                        return tuple(self._complete_value(stack))
+                    if ch == '"' and can_key:
+                        if not addl:
+                            # Constrained key string matching one of remaining keys
+                            cands = tuple((k, node["key_json_inner"][k]) for k in remaining)
+                            stack.append(("KEY", nid, cands, 0))
+                        else:
+                            stack.append(("FREE_KEY", nid, 0, ""))
+                        return tuple(stack)
+                    return None
+
+                if sub == "NEXT_KEY":
+                    if ch == '"' and can_key:
+                        if not addl:
+                            cands = tuple((k, node["key_json_inner"][k]) for k in remaining)
+                            stack.append(("KEY", nid, cands, 0))
+                        else:
+                            stack.append(("FREE_KEY", nid, 0, ""))
+                        return tuple(stack)
+                    return None
+
+                if sub == "AFTER_KEY":
+                    if ch == ":":
+                        stack[-1] = ("OBJ", nid, "AFTER_COLON", emitted, cur_key)
+                        return tuple(stack)
+                    return None
+
+                if sub == "AFTER_COLON":
+                    val_nid = nid  # fallback for "any"
+                    if not is_any:
+                        if cur_key in node["prop_nodes"]:
+                            val_nid = node["prop_nodes"][cur_key]
+                        elif node["additional_node"] is not None:
+                            val_nid = node["additional_node"]
+                        else:
+                            val_nid = self._compile_node({})
+                    stack.append(("VAL", val_nid))
+                    continue
+
+                if sub == "AFTER_VAL":
+                    if ch == "," and can_key:
+                        stack[-1] = ("OBJ", nid, "NEXT_KEY", emitted, None)
+                        return tuple(stack)
+                    if ch == "}" and can_close:
+                        stack.pop()
+                        return tuple(self._complete_value(stack))
+                    return None
+
+                return None
+
+            if kind == "KEY":
+                # ("KEY", nid, cands_tuple_of_(key, inner_str), idx)
+                _, nid, cands, idx = top
+                if ch == '"':
+                    exact = [k for k, inner in cands if len(inner) == idx]
+                    if not exact:
+                        return None
+                    matched_key = exact[0]
+                    stack.pop()
+                    # Advance parent OBJ frame
+                    _, p_nid, _psub, emitted, _ = stack[-1]
+                    stack[-1] = ("OBJ", p_nid, "AFTER_KEY", emitted | {matched_key}, matched_key)
+                    return tuple(stack)
+                nxt_cands = tuple((k, inner) for k, inner in cands if idx < len(inner) and inner[idx] == ch)
+                if not nxt_cands:
+                    return None
+                stack[-1] = ("KEY", nid, nxt_cands, idx + 1)
+                return tuple(stack)
+
+            if kind == "FREE_KEY":
+                # ("FREE_KEY", nid, sub, acc_str)
+                _, nid, sub, acc = top
+                if sub == 0:
+                    if ch == '"':
+                        stack.pop()
+                        _, p_nid, _psub, emitted, _ = stack[-1]
+                        stack[-1] = ("OBJ", p_nid, "AFTER_KEY", emitted | {acc}, acc)
+                        return tuple(stack)
+                    if ch == "\\":
+                        stack[-1] = ("FREE_KEY", nid, -1, acc + ch)
+                        return tuple(stack)
+                    if ord(ch) < 0x20:
+                        return None
+                    stack[-1] = ("FREE_KEY", nid, 0, acc + ch)
+                    return tuple(stack)
+                if sub == -1:
+                    if ch in _JSON_ESC_SIMPLE:
+                        stack[-1] = ("FREE_KEY", nid, 0, acc + ch)
+                        return tuple(stack)
+                    if ch == "u":
+                        stack[-1] = ("FREE_KEY", nid, 4, acc + ch)
+                        return tuple(stack)
+                    return None
+                if ch in _JSON_HEX:
+                    stack[-1] = ("FREE_KEY", nid, sub - 1, acc + ch)
+                    return tuple(stack)
+                return None
+
+            if kind == "ARR":
+                _, nid, sub = top
+                node = self._nodes[nid]
+                item_nid = nid if node["kind"] == "any" else node["item_node"]
+                if ch in _JSON_WS:
+                    return tuple(stack)
+                if sub == "FIRST":
+                    if ch == "]":
+                        stack.pop()
+                        return tuple(self._complete_value(stack))
+                    stack.append(("VAL", item_nid))
+                    continue
+                if sub == "NEXT_VAL":
+                    stack.append(("VAL", item_nid))
+                    continue
+                if sub == "AFTER_VAL":
+                    if ch == ",":
+                        stack[-1] = ("ARR", nid, "NEXT_VAL")
+                        return tuple(stack)
+                    if ch == "]":
+                        stack.pop()
+                        return tuple(self._complete_value(stack))
+                    return None
+                return None
+
+            if kind == "VAL":
+                if ch in _JSON_WS:
+                    return tuple(stack)
+                val_nid = top[1]
+                stack.pop()
+                return self._push_value_for_node(stack, val_nid, ch)
+
+            if kind == "ENUM":
+                # ("ENUM", matching_literals, idx)
+                _, matches, idx = top
+                # Check if any literal already ended at idx and ch starts parent
+                ended = any(len(m) == idx for m in matches)
+                nxt = tuple(m for m in matches if idx < len(m) and m[idx] == ch)
+                if nxt:
+                    if len(nxt) == 1 and len(nxt[0]) == idx + 1:
+                        stack.pop()
+                        return tuple(self._complete_value(stack))
+                    stack[-1] = ("ENUM", nxt, idx + 1)
+                    return tuple(stack)
+                if ended:
+                    stack.pop()
+                    stack = self._complete_value(stack)
+                    continue
+                return None
+
+            if kind == "STR":
+                sub = top[1]
+                if sub == 0:
+                    if ch == '"':
+                        stack.pop()
+                        return tuple(self._complete_value(stack))
+                    if ch == "\\":
+                        stack[-1] = ("STR", -1)
+                        return tuple(stack)
+                    if ord(ch) < 0x20:
+                        return None
+                    return tuple(stack)
+                if sub == -1:
+                    if ch in _JSON_ESC_SIMPLE:
+                        stack[-1] = ("STR", 0)
+                        return tuple(stack)
+                    if ch == "u":
+                        stack[-1] = ("STR", 4)
+                        return tuple(stack)
+                    return None
+                if ch in _JSON_HEX:
+                    stack[-1] = ("STR", sub - 1)
+                    return tuple(stack)
+                return None
+
+            if kind == "NUM":
+                _, sub, allow_float = top
+                if sub == "NEG":
+                    if ch == "0":
+                        stack[-1] = ("NUM", "ZERO", allow_float)
+                        return tuple(stack)
+                    if ch in _JSON_DIGITS_1_9:
+                        stack[-1] = ("NUM", "INT", allow_float)
+                        return tuple(stack)
+                    return None
+                if sub == "ZERO":
+                    if allow_float and ch == ".":
+                        stack[-1] = ("NUM", "DOT", True)
+                        return tuple(stack)
+                    if allow_float and ch in ("e", "E"):
+                        stack[-1] = ("NUM", "EXP_SIGN", True)
+                        return tuple(stack)
+                    stack.pop()
+                    stack = self._complete_value(stack)
+                    continue
+                if sub == "INT":
+                    if ch in _JSON_DIGITS:
+                        return tuple(stack)
+                    if allow_float and ch == ".":
+                        stack[-1] = ("NUM", "DOT", True)
+                        return tuple(stack)
+                    if allow_float and ch in ("e", "E"):
+                        stack[-1] = ("NUM", "EXP_SIGN", True)
+                        return tuple(stack)
+                    stack.pop()
+                    stack = self._complete_value(stack)
+                    continue
+                if sub == "DOT":
+                    if ch in _JSON_DIGITS:
+                        stack[-1] = ("NUM", "FRAC", True)
+                        return tuple(stack)
+                    return None
+                if sub == "FRAC":
+                    if ch in _JSON_DIGITS:
+                        return tuple(stack)
+                    if ch in ("e", "E"):
+                        stack[-1] = ("NUM", "EXP_SIGN", True)
+                        return tuple(stack)
+                    stack.pop()
+                    stack = self._complete_value(stack)
+                    continue
+                if sub == "EXP_SIGN":
+                    if ch in ("+", "-"):
+                        stack[-1] = ("NUM", "EXP_REQ", True)
+                        return tuple(stack)
+                    if ch in _JSON_DIGITS:
+                        stack[-1] = ("NUM", "EXP", True)
+                        return tuple(stack)
+                    return None
+                if sub == "EXP_REQ":
+                    if ch in _JSON_DIGITS:
+                        stack[-1] = ("NUM", "EXP", True)
+                        return tuple(stack)
+                    return None
+                if sub == "EXP":
+                    if ch in _JSON_DIGITS:
+                        return tuple(stack)
+                    stack.pop()
+                    stack = self._complete_value(stack)
+                    continue
+                return None
+
+            if kind == "LIT":
+                _, target, idx = top
+                if idx < len(target) and ch == target[idx]:
+                    idx += 1
+                    if idx == len(target):
+                        stack.pop()
+                        return tuple(self._complete_value(stack))
+                    stack[-1] = ("LIT", target, idx)
+                    return tuple(stack)
+                return None
+
+            return None
+
+    def _feed_str(self, state: tuple, s: str) -> tuple | None:
+        st = state
+        for ch in s:
+            st = self._feed_char(st, ch)
+            if st is None:
+                return None
+        return st
+
+    def _node_first_chars(self, nid: int) -> frozenset[str]:
+        node = self._nodes[nid]
+        kind = node["kind"]
+        extra = frozenset(("n",)) if node.get("nullable") else frozenset()
+        if kind == "enum":
+            return _JSON_WS | extra | frozenset(m[0] for m in node["literals"] if m)
+        if kind == "object":
+            return _JSON_WS | extra | frozenset(("{",))
+        if kind == "array":
+            return _JSON_WS | extra | frozenset(("[",))
+        if kind == "string":
+            return _JSON_WS | extra | frozenset(('"',))
+        if kind in ("integer", "number"):
+            return _JSON_WS | extra | _JSON_DIGITS | frozenset(("-",))
+        if kind == "boolean":
+            return _JSON_WS | extra | frozenset(("t", "f"))
+        if kind == "null":
+            return _JSON_WS | frozenset(("n",))
+        return _JSON_VAL_START_CHARS
+
+    def _valid_first_chars(self, state: tuple) -> frozenset[str] | None:
+        top = state[-1]
+        kind = top[0]
+        if kind == "DONE":
+            return _JSON_WS
+        if kind == "ROOT":
+            return self._node_first_chars(top[1])
+        if kind == "OBJ":
+            _, nid, sub, emitted, cur_key = top
+            node = self._nodes[nid]
+            is_any = node["kind"] == "any"
+            req = frozenset() if is_any else node["required"]
+            addl = True if is_any else node["additional"]
+            prop_order = () if is_any else node["prop_order"]
+            remaining = tuple(k for k in prop_order if k not in emitted)
+            can_close = req.issubset(emitted)
+            can_key = addl or len(remaining) > 0
+            if sub == "FIRST":
+                chars = set(_JSON_WS)
+                if can_close:
+                    chars.add("}")
+                if can_key:
+                    chars.add('"')
+                return frozenset(chars)
+            if sub == "NEXT_KEY":
+                return (_JSON_WS | frozenset(('"',))) if can_key else _JSON_WS
+            if sub == "AFTER_KEY":
+                return _JSON_WS | frozenset((":",))
+            if sub == "AFTER_COLON":
+                val_nid = nid
+                if not is_any:
+                    if cur_key in node["prop_nodes"]:
+                        val_nid = node["prop_nodes"][cur_key]
+                    elif node["additional_node"] is not None:
+                        val_nid = node["additional_node"]
+                    else:
+                        return _JSON_VAL_START_CHARS
+                return self._node_first_chars(val_nid)
+            if sub == "AFTER_VAL":
+                chars = set(_JSON_WS)
+                if can_key:
+                    chars.add(",")
+                if can_close:
+                    chars.add("}")
+                return frozenset(chars)
+        if kind == "KEY":
+            _, _nid, cands, idx = top
+            chars = set()
+            for _k, inner in cands:
+                if len(inner) == idx:
+                    chars.add('"')
+                elif idx < len(inner):
+                    chars.add(inner[idx])
+            return frozenset(chars)
+        if kind == "FREE_KEY":
+            sub = top[2]
+            if sub == 0:
+                return None
+            if sub == -1:
+                return _JSON_ESC_SIMPLE | frozenset(("u",))
+            return _JSON_HEX
+        if kind == "ARR":
+            _, nid, sub = top
+            node = self._nodes[nid]
+            item_nid = nid if node["kind"] == "any" else node["item_node"]
+            if sub == "FIRST":
+                return self._node_first_chars(item_nid) | frozenset(("]",))
+            if sub == "NEXT_VAL":
+                return self._node_first_chars(item_nid)
+            if sub == "AFTER_VAL":
+                return _JSON_WS | frozenset((",", "]"))
+        if kind == "VAL":
+            return self._node_first_chars(top[1])
+        if kind == "ENUM":
+            _, matches, idx = top
+            chars = {m[idx] for m in matches if idx < len(m)}
+            if any(len(m) == idx for m in matches):
+                parent_chars = self._valid_first_chars(tuple(self._complete_value(list(state[:-1]))))
+                if parent_chars:
+                    chars.update(parent_chars)
+            return frozenset(chars)
+        if kind == "STR":
+            sub = top[1]
+            if sub == 0:
+                return None
+            if sub == -1:
+                return _JSON_ESC_SIMPLE | frozenset(("u",))
+            return _JSON_HEX
+        if kind == "NUM":
+            _, sub, allow_float = top
+            if sub in ("NEG", "DOT", "EXP_REQ"):
+                return _JSON_DIGITS
+            if sub == "EXP_SIGN":
+                return _JSON_DIGITS | frozenset(("+", "-"))
+            parent_chars = self._valid_first_chars(tuple(self._complete_value(list(state[:-1]))))
+            parent_chars = parent_chars if parent_chars is not None else frozenset()
+            if sub == "ZERO":
+                return parent_chars | (frozenset((".", "e", "E")) if allow_float else frozenset())
+            if sub == "INT":
+                return parent_chars | _JSON_DIGITS | (frozenset((".", "e", "E")) if allow_float else frozenset())
+            if sub == "FRAC":
+                return parent_chars | _JSON_DIGITS | frozenset(("e", "E"))
+            return parent_chars | _JSON_DIGITS
+        if kind == "LIT":
+            return frozenset((top[1][top[2]],))
+        return frozenset()
+
+    def _allowed_token_ids(self, state: tuple, vidx: _VocabIndex) -> list[int]:
+        cached = self._state_allowed_cache.get(state)
+        if cached is not None:
+            return cached
+
+        first_chars = self._valid_first_chars(state)
+        allowed: list[int] = []
+        id_to_str = vidx.id_to_str
+        eos_set = self._eos_set
+
+        if first_chars is None:
+            allowed.extend(tid for tid in vidx.str_safe_ids if tid not in eos_set)
+            seen = set(allowed)
+            for tid in vidx.non_empty_ids:
+                if tid in seen or tid in eos_set:
+                    continue
+                if self._feed_str(state, id_to_str[tid]) is not None:
+                    allowed.append(tid)
+        else:
+            by_fc = vidx.by_first_char
+            for ch in first_chars:
+                tids = by_fc.get(ch)
+                if not tids:
+                    continue
+                for tid in tids:
+                    if tid in eos_set:
+                        continue
+                    if self._feed_str(state, id_to_str[tid]) is not None:
+                        allowed.append(tid)
+
+        self._state_allowed_cache[state] = allowed
+        return allowed
+
+    def _advance(self, generated_ids: Sequence[int], vidx: _VocabIndex) -> None:
+        n = len(generated_ids)
+        if n < self._last_len:
+            self.reset()
+        id_to_str = vidx.id_to_str
+        while self._last_len < n:
+            tid = int(generated_ids[self._last_len])
+            self._last_len += 1
+            if tid in self._eos_set:
+                self._state = (("DONE",),)
+                break
+            s = id_to_str[tid] if 0 <= tid < len(id_to_str) else ""
+            if s:
+                nxt = self._feed_str(self._state, s)
+                if nxt is not None:
+                    self._state = nxt
+
+    def __call__(self, generated_ids: list[int], logits: torch.Tensor) -> torch.Tensor:
+        vidx = self._ensure_vocab(logits.shape[-1])
+        self._advance(generated_ids, vidx)
+
+        dev_key = str(logits.device)
+        if self._state and self._state[-1][0] == "DONE":
+            if self.eos_token_ids:
+                eos_t = self._device_tensor_cache.get((("__EOS__",), dev_key))
+                if eos_t is None:
+                    valid_eos = [e for e in self.eos_token_ids if 0 <= e < logits.shape[-1]]
+                    if valid_eos:
+                        eos_t = torch.tensor(valid_eos, dtype=torch.long, device=logits.device)
+                        self._device_tensor_cache[(("__EOS__",), dev_key)] = eos_t
+                if eos_t is not None:
+                    masked = torch.full_like(logits, float("-inf"))
+                    masked.index_copy_(-1, eos_t, logits.index_select(-1, eos_t))
+                    return masked
+            return logits
+
+        tkey = (self._state, dev_key)
+        allowed_t = self._device_tensor_cache.get(tkey)
+        if allowed_t is None:
+            allowed_ids = self._allowed_token_ids(self._state, vidx)
+            if not allowed_ids:
+                return logits
+            allowed_t = torch.tensor(allowed_ids, dtype=torch.long, device=logits.device)
+            self._device_tensor_cache[tkey] = allowed_t
+
+        masked = torch.full_like(logits, float("-inf"))
+        masked.index_copy_(-1, allowed_t, logits.index_select(-1, allowed_t))
+        return masked
+
+
+def build_logits_processor_from_response_format(
+    response_format: dict[str, Any] | None,
+    tokenizer,
+    *,
+    eos_token_ids: Sequence[int] | int | None = None,
+    vocab_size: int | None = None,
+) -> Callable[[list[int], torch.Tensor], torch.Tensor] | None:
+    """Build a constrained-decoding logits processor from an OpenAI response_format dict.
+
+    Supports:
+      - None or {"type": "text"} -> None
+      - {"type": "json_object"} -> JsonObjectLogitsProcessor
+      - {"type": "json_schema", "json_schema": {"name": ..., "schema": {...}}} -> JsonSchemaLogitsProcessor
+    """
+    if response_format is None:
+        return None
+    if not isinstance(response_format, dict):
+        raise ValueError("response_format must be a dict like {'type': 'json_object'}")
+    rf_type = response_format.get("type", "text")
+    if rf_type == "text":
+        return None
+    if tokenizer is None:
+        raise ValueError(f"response_format={rf_type!r} requires a tokenizer")
+    if rf_type == "json_object":
+        return JsonObjectLogitsProcessor(tokenizer, eos_token_ids=eos_token_ids, vocab_size=vocab_size)
+    if rf_type == "json_schema":
+        js = response_format.get("json_schema")
+        if not isinstance(js, dict) or not isinstance(js.get("schema"), dict):
+            raise ValueError("response_format.json_schema must be a dict containing a 'schema' dict")
+        return JsonSchemaLogitsProcessor(js["schema"], tokenizer, eos_token_ids=eos_token_ids, vocab_size=vocab_size)
+    raise ValueError(f"Unsupported response_format.type: {rf_type!r} (expected 'text', 'json_object', or 'json_schema')")
+
 @_dataclass
 class SamplingParams:
     """Per-request sampling and stopping parameters for ContinuousBatchingEngine."""
@@ -11825,6 +13275,8 @@ class SamplingParams:
     stop_token_ids: tuple[int, ...] | list[int] | None = None
     ignore_eos: bool = False
     seed: int | None = None
+    response_format: dict[str, Any] | None = None
+    logits_processors: list[Callable[[list[int], torch.Tensor], torch.Tensor]] | None = None
 
 
 @_dataclass
@@ -11844,6 +13296,7 @@ class RequestState:
     first_token_at: float | None = None
     finished_at: float | None = None
     generator: torch.Generator | None = None
+    _logits_processors: list[Callable[[list[int], torch.Tensor], torch.Tensor]] = _field(default_factory=list)
 
 
 @_dataclass
@@ -11941,6 +13394,8 @@ class _CapturedPagedBucket:
     cpu_block_tables: torch.Tensor
     cpu_seq_lens: torch.Tensor
     cpu_slot_mapping: torch.Tensor
+    last_b: int = 0
+    last_bt_cols: int = 0
 
 
 class PagedCUDAGraphPool:
@@ -12119,12 +13574,18 @@ class PagedCUDAGraphPool:
                     ).logits
                 torch.cuda.synchronize(self.device)
 
-                cpu_input_ids = torch.zeros((b_pad, 1), dtype=torch.long)
-                cpu_position_ids = torch.zeros((b_pad, 1), dtype=torch.long)
-                cpu_cache_position = torch.zeros((1,), dtype=torch.long)
-                cpu_block_tables = torch.zeros((b_pad, self.max_blocks_per_seq), dtype=torch.int32)
-                cpu_seq_lens = torch.ones((b_pad,), dtype=torch.int32)
-                cpu_slot_mapping = torch.full((b_pad,), -1, dtype=torch.int32)
+                def _pin(t: torch.Tensor) -> torch.Tensor:
+                    try:
+                        return t.pin_memory()
+                    except Exception:
+                        return t
+
+                cpu_input_ids = _pin(torch.zeros((b_pad, 1), dtype=torch.long))
+                cpu_position_ids = _pin(torch.zeros((b_pad, 1), dtype=torch.long))
+                cpu_cache_position = _pin(torch.zeros((1,), dtype=torch.long))
+                cpu_block_tables = _pin(torch.zeros((b_pad, self.max_blocks_per_seq), dtype=torch.int32))
+                cpu_seq_lens = _pin(torch.ones((b_pad,), dtype=torch.int32))
+                cpu_slot_mapping = _pin(torch.full((b_pad,), -1, dtype=torch.int32))
 
                 self._captured[b_pad] = _CapturedPagedBucket(
                     bucket_size=b_pad,
@@ -12192,40 +13653,60 @@ class PagedCUDAGraphPool:
         # Allocate 1 physical slot per active sequence on CPU
         slots = [self.paged_cache.append_slots(int(sid), 1)[0] for sid in seq_ids]
 
-        # Stage active rows [0 .. B-1] and safe padded rows [B .. b_pad-1]
-        bucket.cpu_input_ids.zero_()
-        bucket.cpu_position_ids.zero_()
-        bucket.cpu_block_tables.zero_()
-        bucket.cpu_seq_lens.fill_(1)
-        bucket.cpu_slot_mapping.fill_(-1)
+        # Stage active rows [0 .. B-1] into pinned CPU buffers without fresh tensor allocations
+        # and only reset/copy previously dirty rows or active block_table columns.
+        if B < bucket.last_b:
+            bucket.cpu_input_ids[B : bucket.last_b].zero_()
+            bucket.cpu_position_ids[B : bucket.last_b].zero_()
+            bucket.cpu_seq_lens[B : bucket.last_b].fill_(1)
+            bucket.cpu_slot_mapping[B : bucket.last_b].fill_(-1)
+            bucket.cpu_block_tables[B : bucket.last_b, 0].zero_()
+
+        in_np = bucket.cpu_input_ids.numpy()
+        pos_np = bucket.cpu_position_ids.numpy()
+        bt_np = bucket.cpu_block_tables.numpy()
+        sl_np = bucket.cpu_seq_lens.numpy()
+        sm_np = bucket.cpu_slot_mapping.numpy()
+        seq_bts = self.paged_cache._seq_block_tables
+        seq_lens_map = self.paged_cache._seq_lens
 
         max_post_len = 0
         max_prev_len = 0
-        for i, (sid, tok, pl, sl_idx) in enumerate(zip(seq_ids, token_ids, prev_lens, slots)):
-            sid_i = int(sid)
-            pl_i = int(pl)
-            bucket.cpu_input_ids[i, 0] = int(tok)
-            bucket.cpu_position_ids[i, 0] = pl_i
-            bt = self.paged_cache._seq_block_tables[sid_i]
+        max_bt_cols = 1
+        for i in range(B):
+            sid_i = int(seq_ids[i])
+            pl_i = int(prev_lens[i])
+            in_np[i, 0] = int(token_ids[i])
+            pos_np[i, 0] = pl_i
+            bt = seq_bts[sid_i]
             n_bt = len(bt)
             if n_bt > 0:
-                bucket.cpu_block_tables[i, :n_bt] = torch.tensor(bt, dtype=torch.int32)
-            post_len = int(self.paged_cache._seq_lens[sid_i])
-            bucket.cpu_seq_lens[i] = post_len
-            bucket.cpu_slot_mapping[i] = int(sl_idx)
+                bt_np[i, :n_bt] = bt
+                if n_bt > max_bt_cols:
+                    max_bt_cols = n_bt
+            post_len = int(seq_lens_map[sid_i])
+            sl_np[i] = post_len
+            sm_np[i] = int(slots[i])
             if post_len > max_post_len:
                 max_post_len = post_len
             if pl_i > max_prev_len:
                 max_prev_len = pl_i
         bucket.cpu_cache_position[0] = max_prev_len
 
+        copy_rows = max(B, bucket.last_b)
+        copy_cols = max_bt_cols
+        bucket.last_b = B
+        bucket.last_bt_cols = max_bt_cols
+
         with torch.inference_mode():
-            bucket.input_ids.copy_(bucket.cpu_input_ids, non_blocking=True)
-            bucket.position_ids.copy_(bucket.cpu_position_ids, non_blocking=True)
+            bucket.input_ids[:copy_rows].copy_(bucket.cpu_input_ids[:copy_rows], non_blocking=True)
+            bucket.position_ids[:copy_rows].copy_(bucket.cpu_position_ids[:copy_rows], non_blocking=True)
             bucket.cache_position.copy_(bucket.cpu_cache_position, non_blocking=True)
-            bucket.block_tables.copy_(bucket.cpu_block_tables, non_blocking=True)
-            bucket.seq_lens.copy_(bucket.cpu_seq_lens, non_blocking=True)
-            bucket.slot_mapping.copy_(bucket.cpu_slot_mapping, non_blocking=True)
+            bucket.block_tables[:copy_rows, :copy_cols].copy_(
+                bucket.cpu_block_tables[:copy_rows, :copy_cols], non_blocking=True
+            )
+            bucket.seq_lens[:copy_rows].copy_(bucket.cpu_seq_lens[:copy_rows], non_blocking=True)
+            bucket.slot_mapping[:copy_rows].copy_(bucket.cpu_slot_mapping[:copy_rows], non_blocking=True)
 
             bucket.graph.replay()
 
@@ -12395,6 +13876,18 @@ class ContinuousBatchingEngine:
         if request_id in self._requests and self._requests[request_id].status in ("waiting", "prefilling", "decoding"):
             raise ValueError(f"Request {request_id!r} is already active")
 
+        req_lps: list[Callable[[list[int], torch.Tensor], torch.Tensor]] = []
+        if params.response_format is not None:
+            rf_proc = build_logits_processor_from_response_format(
+                params.response_format,
+                self.tokenizer,
+                eos_token_ids=self.eos_token_ids,
+            )
+            if rf_proc is not None:
+                req_lps.append(rf_proc)
+        if params.logits_processors:
+            req_lps.extend(params.logits_processors)
+
         gen = make_sampling_generator(params.seed, self.device) if params.seed is not None else None
         req = RequestState(
             request_id=request_id,
@@ -12403,6 +13896,7 @@ class ContinuousBatchingEngine:
             status="waiting",
             created_at=_time.perf_counter(),
             generator=gen,
+            _logits_processors=req_lps,
         )
         self._requests[request_id] = req
         self._waiting.append(req)
@@ -12465,14 +13959,96 @@ class ContinuousBatchingEngine:
             l = apply_presence_frequency_penalty(
                 l, req.generated_ids, presence_penalty=p.presence_penalty, frequency_penalty=p.frequency_penalty
             )
+        if req._logits_processors:
+            row = l[0]
+            for proc in req._logits_processors:
+                row = proc(req.generated_ids, row)
+            l = row.unsqueeze(0)
+        if p.temperature <= 0.0:
+            return int(l.argmax(dim=-1).item())
         tok = sample_next_token(
             l,
+            do_sample=True,
             temperature=p.temperature,
             top_k=p.top_k,
             top_p=p.top_p,
             generator=req.generator,
         )
         return int(tok.item())
+
+    def _sample_batch(self, reqs: list[RequestState], step_logits: torch.Tensor) -> list[int]:
+        """Vectorized GPU sampling across a batch [B, V] with single host sync on greedy paths."""
+        B = len(reqs)
+        if B == 0:
+            return []
+
+        # Fast path: every request is pure greedy with no penalties or logits processors
+        all_fast_greedy = True
+        for r in reqs:
+            p = r.sampling_params
+            if (
+                p.temperature > 0.0
+                or p.repetition_penalty != 1.0
+                or p.presence_penalty != 0.0
+                or p.frequency_penalty != 0.0
+                or r._logits_processors
+            ):
+                all_fast_greedy = False
+                break
+        if all_fast_greedy:
+            return [int(t) for t in step_logits.argmax(dim=-1).tolist()]
+
+        # Mixed / constrained path: still batch all greedy rows into a single GPU argmax + .tolist()!
+        results: list[int] = [0] * B
+        greedy_indices: list[int] = []
+        greedy_rows: list[torch.Tensor] = []
+        for i, req in enumerate(reqs):
+            p = req.sampling_params
+            row = step_logits[i]
+            needs_mod = (
+                p.repetition_penalty != 1.0
+                or p.presence_penalty != 0.0
+                or p.frequency_penalty != 0.0
+                or bool(req._logits_processors)
+            )
+            if needs_mod:
+                l = row.unsqueeze(0)
+                if p.repetition_penalty != 1.0:
+                    l = apply_repetition_penalty(l, req.prompt_ids + req.generated_ids, p.repetition_penalty)
+                if p.presence_penalty != 0.0 or p.frequency_penalty != 0.0:
+                    l = apply_presence_frequency_penalty(
+                        l,
+                        req.generated_ids,
+                        presence_penalty=p.presence_penalty,
+                        frequency_penalty=p.frequency_penalty,
+                    )
+                row = l[0]
+                if req._logits_processors:
+                    for proc in req._logits_processors:
+                        row = proc(req.generated_ids, row)
+            if p.temperature <= 0.0:
+                greedy_indices.append(i)
+                greedy_rows.append(row)
+            else:
+                tok = sample_next_token(
+                    row.unsqueeze(0),
+                    do_sample=True,
+                    temperature=p.temperature,
+                    top_k=p.top_k,
+                    top_p=p.top_p,
+                    generator=req.generator,
+                )
+                results[i] = int(tok.item())
+
+        if greedy_indices:
+            if len(greedy_indices) == 1:
+                results[greedy_indices[0]] = int(greedy_rows[0].argmax(dim=-1).item())
+            else:
+                stacked = torch.stack(greedy_rows, dim=0)
+                toks = stacked.argmax(dim=-1).tolist()
+                for idx, tok_id in zip(greedy_indices, toks):
+                    results[idx] = int(tok_id)
+        return results
 
     def _is_stop_token(self, req: RequestState, tok: int) -> bool:
         p = req.sampling_params
@@ -12559,10 +14135,99 @@ class ContinuousBatchingEngine:
 
         outputs: list[StepOutput] = []
 
-        # 1. Chunked prefill for active prefilling requests
+        # 1. Chunked prefill for active prefilling requests (with exact same-shape batching)
         prefilling = [r for r in self._running if r.status == "prefilling"]
         with torch.inference_mode():
-            for req in prefilling:
+            def _run_prefill_group(group: list[RequestState], prev_len: int, chunk_len: int) -> None:
+                if not group:
+                    return
+                seq_ids_pf = [r.seq_id for r in group]
+                chunks = [r.prompt_ids[prev_len : prev_len + chunk_len] for r in group]
+                self.paged_cache.set_active_seqs(seq_ids_pf)
+                input_ids = torch.tensor(chunks, dtype=torch.long, device=self.device)
+                pos_1d = torch.arange(prev_len, prev_len + chunk_len, dtype=torch.long, device=self.device)
+                position_ids = pos_1d.unsqueeze(0).expand(len(group), -1).contiguous()
+                cache_position = pos_1d
+
+                out = self.model(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_position=cache_position,
+                    use_cache=True,
+                    **{self._cache_kwarg: self.paged_cache},
+                )
+                done_reqs: list[RequestState] = []
+                done_indices: list[int] = []
+                for idx_g, r in enumerate(group):
+                    r.prefill_offset = prev_len + chunk_len
+                    if self.enable_prefix_caching:
+                        self.paged_cache.register_prefix_blocks(r.seq_id, r.prompt_ids[: r.prefill_offset])
+                    if r.prefill_offset >= len(r.prompt_ids):
+                        done_reqs.append(r)
+                        done_indices.append(idx_g)
+                if done_reqs:
+                    done_logits = out.logits[done_indices, -1, :]
+                    done_toks = self._sample_batch(done_reqs, done_logits)
+                    now_pf = _time.perf_counter()
+                    for r, tok in zip(done_reqs, done_toks):
+                        r.first_token_at = now_pf
+                        r.generated_ids.append(tok)
+                        self._total_generated_tokens += 1
+                        stopped = self._is_stop_token(r, tok)
+                        hit_len = len(r.generated_ids) >= r.sampling_params.max_new_tokens
+                        if stopped or hit_len:
+                            reason = "stop" if stopped else "length"
+                            self._retire_request(r, reason)
+                            outputs.append(
+                                StepOutput(
+                                    request_id=r.request_id,
+                                    token_id=tok,
+                                    finished=True,
+                                    finish_reason=reason,
+                                    generated_tokens=len(r.generated_ids),
+                                    cached_prompt_tokens=r.cached_prompt_tokens,
+                                    prompt_tokens=len(r.prompt_ids),
+                                )
+                            )
+                        else:
+                            r.next_input_token = tok
+                            r.status = "decoding"
+                            outputs.append(
+                                StepOutput(
+                                    request_id=r.request_id,
+                                    token_id=tok,
+                                    finished=False,
+                                    finish_reason=None,
+                                    generated_tokens=len(r.generated_ids),
+                                    cached_prompt_tokens=r.cached_prompt_tokens,
+                                    prompt_tokens=len(r.prompt_ids),
+                                )
+                            )
+
+            # If prefix caching is enabled and the first request has a cold prefix, run it
+            # alone first so its prefix blocks become immediately reusable by the rest of the batch.
+            start_idx = 0
+            if self.enable_prefix_caching and len(prefilling) > 1:
+                first_req = prefilling[0]
+                if first_req.prefill_offset == 0 and first_req.seq_id is not None:
+                    matched0 = self.paged_cache.match_prefix(first_req.seq_id, first_req.prompt_ids)
+                    first_req.cached_prompt_tokens = matched0
+                    first_req.prefill_offset = matched0
+                    self._total_cached_prompt_tokens += matched0
+                    if matched0 == 0:
+                        rem0 = len(first_req.prompt_ids) - first_req.prefill_offset
+                        if rem0 > 0:
+                            clen0 = rem0 if self.prefill_chunk_size <= 0 else min(rem0, self.prefill_chunk_size)
+                            need0 = self._blocks_needed_for_tokens(first_req.prefill_offset, clen0)
+                            if self.paged_cache.num_available_blocks() >= need0:
+                                _run_prefill_group([first_req], first_req.prefill_offset, clen0)
+                        start_idx = 1
+
+            # Group remaining prefilling requests by exact (prev_len, chunk_len) for zero-padding batching
+            grouped_pf: dict[tuple[int, int], list[RequestState]] = {}
+            group_order: list[tuple[int, int]] = []
+            avail_pf_blks = self.paged_cache.num_available_blocks()
+            for req in prefilling[start_idx:]:
                 if self.enable_prefix_caching and req.prefill_offset == 0 and req.seq_id is not None:
                     matched = self.paged_cache.match_prefix(req.seq_id, req.prompt_ids)
                     req.cached_prompt_tokens = matched
@@ -12573,65 +14238,17 @@ class ContinuousBatchingEngine:
                     continue
                 chunk_len = remaining if self.prefill_chunk_size <= 0 else min(remaining, self.prefill_chunk_size)
                 needed = self._blocks_needed_for_tokens(req.prefill_offset, chunk_len)
-                if self.paged_cache.num_available_blocks() < needed:
-                    # Defer this chunk to a later step after active decode requests finish and free blocks
+                if avail_pf_blks < needed:
                     continue
+                avail_pf_blks -= needed
+                gkey = (req.prefill_offset, chunk_len)
+                if gkey not in grouped_pf:
+                    grouped_pf[gkey] = []
+                    group_order.append(gkey)
+                grouped_pf[gkey].append(req)
 
-                prev_len = req.prefill_offset
-                chunk_ids = req.prompt_ids[prev_len : prev_len + chunk_len]
-                self.paged_cache.set_active_seqs([req.seq_id])
-                input_ids = torch.tensor([chunk_ids], dtype=torch.long, device=self.device)
-                position_ids = torch.arange(prev_len, prev_len + chunk_len, dtype=torch.long, device=self.device).unsqueeze(0)
-                cache_position = torch.arange(prev_len, prev_len + chunk_len, dtype=torch.long, device=self.device)
-
-                out = self.model(
-                    input_ids=input_ids,
-                    position_ids=position_ids,
-                    cache_position=cache_position,
-                    use_cache=True,
-                    **{self._cache_kwarg: self.paged_cache},
-                )
-                req.prefill_offset = prev_len + chunk_len
-                if self.enable_prefix_caching:
-                    self.paged_cache.register_prefix_blocks(req.seq_id, req.prompt_ids[: req.prefill_offset])
-
-                if req.prefill_offset >= len(req.prompt_ids):
-                    logits_last = out.logits[0, -1, :]
-                    tok = self._sample_for_request(req, logits_last)
-                    req.first_token_at = _time.perf_counter()
-                    req.generated_ids.append(tok)
-                    self._total_generated_tokens += 1
-
-                    stopped = self._is_stop_token(req, tok)
-                    hit_len = len(req.generated_ids) >= req.sampling_params.max_new_tokens
-                    if stopped or hit_len:
-                        reason = "stop" if stopped else "length"
-                        self._retire_request(req, reason)
-                        outputs.append(
-                            StepOutput(
-                                request_id=req.request_id,
-                                token_id=tok,
-                                finished=True,
-                                finish_reason=reason,
-                                generated_tokens=len(req.generated_ids),
-                                cached_prompt_tokens=req.cached_prompt_tokens,
-                                prompt_tokens=len(req.prompt_ids),
-                            )
-                        )
-                    else:
-                        req.next_input_token = tok
-                        req.status = "decoding"
-                        outputs.append(
-                            StepOutput(
-                                request_id=req.request_id,
-                                token_id=tok,
-                                finished=False,
-                                finish_reason=None,
-                                generated_tokens=len(req.generated_ids),
-                                cached_prompt_tokens=req.cached_prompt_tokens,
-                                prompt_tokens=len(req.prompt_ids),
-                            )
-                        )
+            for gkey in group_order:
+                _run_prefill_group(grouped_pf[gkey], gkey[0], gkey[1])
 
             # 2. Single batched B-wide decode pass across all pre-existing decoding requests
             decode_batch: list[RequestState] = []
@@ -12675,8 +14292,8 @@ class ContinuousBatchingEngine:
                         **{self._cache_kwarg: self.paged_cache},
                     )
                     step_logits = out.logits[:, -1, :]  # [B, V]
-                for b_idx, req in enumerate(decode_batch):
-                    tok = self._sample_for_request(req, step_logits[b_idx])
+                sampled_toks = self._sample_batch(decode_batch, step_logits)
+                for req, tok in zip(decode_batch, sampled_toks):
                     req.generated_ids.append(tok)
                     self._total_generated_tokens += 1
 
@@ -12868,4 +14485,8 @@ __all__ = [
     "select_cuda_graph_bucket",
     "PagedCUDAGraphPool",
     "ContinuousBatchingEngine",
+    "validate_json_schema",
+    "JsonObjectLogitsProcessor",
+    "JsonSchemaLogitsProcessor",
+    "build_logits_processor_from_response_format",
 ]

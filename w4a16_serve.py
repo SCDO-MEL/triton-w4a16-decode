@@ -704,6 +704,7 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
         "tools": tools,
         "tool_choice": tool_choice,
         "response_format": response_format,
+        "raw_response_format": raw_rf if isinstance(raw_rf, dict) else ({"type": response_format} if response_format != "text" else None),
         "json_schema": json_schema,
         "n": n,
         "max_tokens": max_tokens,
@@ -1573,10 +1574,24 @@ class W4A16ServerEngine:
                 sg_kwargs["return_logprobs"] = True
                 sg_kwargs["top_logprobs"] = top_logprobs
 
+            raw_rf = req.get("raw_response_format")
+            rf_lps = None
+            if raw_rf is not None and raw_rf.get("type", "text") != "text":
+                import w4a16_triton as _w4_rf
+                _rf_proc = _w4_rf.build_logits_processor_from_response_format(
+                    raw_rf,
+                    self.tokenizer,
+                    eos_token_ids=self.eos_token_ids or None,
+                )
+                if _rf_proc is not None:
+                    rf_lps = [_rf_proc]
+                    sg_kwargs["logits_processors"] = rf_lps
+
             use_spec = (
                 self.speculative_ngram
                 and self.max_batch_size == 1
                 and not want_logprobs
+                and not rf_lps
                 and repetition_penalty == 1.0
                 and presence_penalty == 0.0
                 and frequency_penalty == 0.0
@@ -2413,6 +2428,7 @@ class W4A16ServerEngine:
                         presence_penalty=float(req.get("presence_penalty", 0.0)),
                         frequency_penalty=float(req.get("frequency_penalty", 0.0)),
                         seed=req.get("seed"),
+                        response_format=req.get("raw_response_format"),
                     )
                     rid = self._cb_engine.add_request(it.input_ids, sampling_params=sp)
                     self._cb_active_items[rid] = {
