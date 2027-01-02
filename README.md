@@ -4,6 +4,18 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v2.10.0 (True Token-by-Token OpenAI SSE Streaming)
+
+- **Token-by-token `ContinuousBatchingEngine` streaming (`generate_stream`, `submit_streaming`, `StreamToken`)**: each decoded token ID and UTF-8-safe text delta is yielded immediately after the decode step that produced it. Streaming works with base models, Multi-LoRA (`lora_id`), CoW prefix caching, `PagedCUDAGraphPool` decode, and `fp16`/`int4` KV caches. Early cancellation frees 100% of the request's KV blocks. Stream events report `ttft_ms`, `prompt_tokens`, `completion_tokens`, and `tok_per_sec`.
+- **OpenAI SSE (`stream: true`)**: `w4a16-serve` returns `text/event-stream` with `X-Accel-Buffering: no`, emits `chat.completion.chunk` role / delta / finish events, optional `stream_options.include_usage` usage chunks, and `data: [DONE]`. LoRA can be selected with `model: "<base>:<lora_id>"` or an explicit `lora_id` field. Client disconnect mid-stream aborts generation and releases KV blocks.
+
+```bash
+# Stream tokens as they are decoded
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Qwen/Qwen2.5-0.5B-Instruct","messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true}}'
+```
+
 ## What's new in v2.9.0 (Multi-LoRA Concurrent Serving on W4A16 + Adapter-Isolated CoW Prefix Caching)
 
 - **Multi-Tenant Multi-LoRA on Fused W4A16 (`LoRAAdapter`, `LoRAManager`, `attach_lora_manager`)**:
