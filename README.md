@@ -4,6 +4,23 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v2.3.0 (Zero-Copy GQA PagedAttention Decode + `PagedKVCache` with CoW Prefix Sharing)
+
+- **Pure-Triton Zero-Copy GQA PagedAttention Decode (`triton_paged_decode_attn`)**: Single-stage (`_triton_paged_decode_attn_kernel`) and deterministic SM-aware Split-KV (`_triton_paged_decode_splitk_kernel`, reusing `_triton_flash_decode_reduce_kernel`) Triton kernels reading directly from non-contiguous `[num_blocks, H_kv, block_size, D]` physical KV pools via `block_tables` and per-sequence `seq_lens` — **zero `repeat_kv` and zero contiguous KV gathering** (`torch.library.custom_op` + `opcheck` PASS, CUDA-Graph safe, supports `block_size=16, 32`, `fp16`/`bf16`, GQA, `D in (32, 64, 128, 256)`).
+  - **RTX 4060 (`w4a16-bench --paged-decode`, shuffled non-contiguous `block_size=16` pool vs contiguous PyTorch `repeat_kv+SDPA`)**:
+    - `qwen0.5b` (`14/2/64`): **2.86x-7.12x** (`B=1`, `24.6-60.4 us`), **2.13x-13.88x** (`B=4`), **3.87x-24.11x** (`B=8`), **4.72x-41.29x** (`B=16`, `28.7-249.9 us`) across `L=128..2048`.
+    - `llama8b` (`32/8/128`): **2.40x-12.23x** (`B=1`, `38.4-193.5 us`), **2.48x-29.50x** (`B=4`), **4.86x-64.32x** (`B=8`), **4.98x-71.61x** (`B=16`, `145.4-2091.0 us`) across `L=128..2048`.
+- **Fused Single-Launch Paged KV Scatter (`triton_paged_kv_scatter`) & `PagedKVCache`**:
+  - Writes new K+V tokens into physical `(block_id, block_offset)` slots in one Triton launch (`16/16` bit-exact vs PyTorch reference, CUDA-Graph safe).
+  - `PagedKVCache` / `PagedKVLayer` manages dynamic 16-token physical block allocation (`allocate_seq`, `free_seq`, `append_slots`), **zero-copy Copy-on-Write (CoW) shared system-prompt prefix blocks** (`fork_prefix` with reference counting), static GPU decode buffers for CUDA-Graph capture, and native Hugging Face `Cache` + `"w4a16_flash_decode"` integration.
+- **End-to-end `Qwen/Qwen2.5-0.5B-Instruct` (`fuse_all=True`, RTX 4060, 64 greedy tokens)**:
+  - `B=1` `PagedKVCache`: **64/64 exact greedy match** vs `StaticCache`, CUDA-Graph throughput **125.57 tok/s** (vs `118.04 tok/s` `StaticCache` CG at `max_cache_len=2048`) with **-96.1% active KV VRAM** (`0.938 MiB` vs `24.00 MiB`).
+  - `B=4` CoW Shared System-Prompt Prefix (`111`-token shared prefix forked across 4 sequences): **392.25 tok/s** CUDA-Graph decode, **-94.14% active KV VRAM** vs `StaticCache(2048)` (`5.625 MiB` vs `96.00 MiB`) and **-37.5% physical blocks** vs unshared `PagedKVCache` (`30` vs `48` blocks).
+
+```bash
+w4a16-bench --preset llama8b --batch 1,4,8,16 --paged-decode --seq-lens 128,512,1024,2048
+```
+
 ## What's new in v2.2.0 (Packed INT4 Static KV Cache + Native On-the-Fly INT4 KV Flash-Decode)
 
 - **Native Packed INT4 KV Cache (`Int4StaticCache`, `kv_cache_dtype="int4"`)**: Packs 2x 4-bit quantized KV values per `uint8` byte (`[B, H_kv, max_len, D // 2]` uint8 + `fp16`/`bf16` scales & zeros), cutting KV cache VRAM by **68.8%-73.4%** vs FP16 with a fused single-launch `T=1` Triton quantize-pack-scatter kernel (`16/16` bit-exact vs PyTorch reference, 100% CUDA-Graph safe).

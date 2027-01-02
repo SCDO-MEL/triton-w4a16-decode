@@ -468,6 +468,37 @@ def format_int4_flash_decode_markdown_table(rows: Sequence[dict]) -> str:
     return chr(10).join(lines)
 
 
+def format_paged_decode_markdown_table(rows: Sequence[dict]) -> str:
+    """Format PagedAttention decode (non-contiguous physical blocks) vs PyTorch repeat_kv+SDPA rows as Markdown."""
+    headers = [
+        "Preset",
+        "H_q/H_kv/D",
+        "Block",
+        "B",
+        "L",
+        "Triton Paged (us)",
+        "PyTorch SDPA (us)",
+        "Speedup",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for r in rows:
+        cols = [
+            str(r["preset"]),
+            f"{r['H_q']}/{r['H_kv']}/{r['D']}",
+            str(r["block_size"]),
+            str(r["B"]),
+            str(r["L"]),
+            f"{r['triton_us']:.1f}",
+            f"{r['pytorch_us']:.1f}",
+            f"{r['speedup_vs_pytorch']:.2f}x",
+        ]
+        lines.append("| " + " | ".join(cols) + " |")
+    return chr(10).join(lines)
+
+
 def build_json_report(
     meta: dict,
     rows: Sequence[dict],
@@ -479,6 +510,7 @@ def build_json_report(
     flash_decode_rows: Sequence[dict] | None = None,
     int8_flash_decode_rows: Sequence[dict] | None = None,
     int4_flash_decode_rows: Sequence[dict] | None = None,
+    paged_decode_rows: Sequence[dict] | None = None,
 ) -> dict:
     """Build structured JSON report payload."""
     payload = {
@@ -501,6 +533,8 @@ def build_json_report(
         payload["int8_flash_decode_results"] = [dict(r) for r in int8_flash_decode_rows]
     if int4_flash_decode_rows is not None:
         payload["int4_flash_decode_results"] = [dict(r) for r in int4_flash_decode_rows]
+    if paged_decode_rows is not None:
+        payload["paged_decode_results"] = [dict(r) for r in paged_decode_rows]
     return payload
 
 
@@ -1000,6 +1034,65 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                     del q_fd, k_p, v_p, k_scale, v_scale, k_zero, v_zero
                 torch.cuda.empty_cache()
 
+    paged_decode_rows: list[dict] | None = None
+    if getattr(args, "paged_decode", False):
+        paged_decode_rows = []
+        seq_lens = parse_seq_lens(getattr(args, "seq_lens", "128,512,1024,2048"))
+        block_size = 16
+        fd_specs = (
+            [(args.preset, ROPE_PRESETS[args.preset])]
+            if args.preset in ROPE_PRESETS
+            else [("qwen0.5b", ROPE_PRESETS["qwen0.5b"]), ("llama8b", ROPE_PRESETS["llama8b"])]
+        )
+        with torch.inference_mode():
+            for preset_lbl, (hq, hkv, d_head) in fd_specs:
+                gqa_group = hq // hkv
+                max_l = max(seq_lens)
+                max_blocks_per_seq = (max_l + block_size - 1) // block_size
+                for b_sz in batches:
+                    total_blocks = b_sz * max_blocks_per_seq
+                    q_fd = torch.randn((b_sz, hq, 1, d_head), device="cuda", dtype=torch_dtype)
+                    k_pool = torch.randn((total_blocks, hkv, block_size, d_head), device="cuda", dtype=torch_dtype)
+                    v_pool = torch.randn((total_blocks, hkv, block_size, d_head), device="cuda", dtype=torch_dtype)
+                    perm = torch.randperm(total_blocks, device="cuda", dtype=torch.int32)
+                    block_tables = perm.view(b_sz, max_blocks_per_seq).contiguous()
+                    k_contig = torch.randn((b_sz, hkv, max_l, d_head), device="cuda", dtype=torch_dtype)
+                    v_contig = torch.randn((b_sz, hkv, max_l, d_head), device="cuda", dtype=torch_dtype)
+                    for l_cur in seq_lens:
+                        lens_t = torch.full((b_sz,), l_cur, device="cuda", dtype=torch.int32)
+                        mask_bool = (
+                            torch.arange(max_l, device="cuda").view(1, 1, 1, max_l) < l_cur
+                        ).expand(b_sz, 1, 1, max_l)
+
+                        def _pt_sdpa():
+                            k_rep = k_contig.repeat_interleave(gqa_group, dim=1)
+                            v_rep = v_contig.repeat_interleave(gqa_group, dim=1)
+                            return F.scaled_dot_product_attention(q_fd, k_rep, v_rep, attn_mask=mask_bool)
+
+                        tri_us = _bench_cuda_fn(
+                            lambda: w4.triton_paged_decode_attn(q_fd, k_pool, v_pool, block_tables, lens_t),
+                            args.warmup,
+                            args.iters,
+                        )
+                        pt_us = _bench_cuda_fn(_pt_sdpa, args.warmup, args.iters)
+                        paged_decode_rows.append({
+                            "gpu": gpu_name,
+                            "dtype": args.dtype,
+                            "preset": preset_lbl,
+                            "H_q": hq,
+                            "H_kv": hkv,
+                            "D": d_head,
+                            "block_size": block_size,
+                            "B": b_sz,
+                            "L": l_cur,
+                            "max_len": max_l,
+                            "triton_us": round(tri_us, 3),
+                            "pytorch_us": round(pt_us, 3),
+                            "speedup_vs_pytorch": round(pt_us / tri_us, 3) if tri_us > 0 else 0.0,
+                        })
+                    del q_fd, k_pool, v_pool, block_tables, k_contig, v_contig
+                torch.cuda.empty_cache()
+
     report = build_json_report(
         meta, rows,
         swiglu_rows=swiglu_rows,
@@ -1010,6 +1103,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         flash_decode_rows=flash_decode_rows,
         int8_flash_decode_rows=int8_flash_decode_rows,
         int4_flash_decode_rows=int4_flash_decode_rows,
+        paged_decode_rows=paged_decode_rows,
     )
     print(format_markdown_table(rows, include_compile=bool(args.compare_compile)))
     if swiglu_rows:
@@ -1036,6 +1130,9 @@ def run_benchmark(args: argparse.Namespace) -> dict:
     if int4_flash_decode_rows:
         print()
         print(format_int4_flash_decode_markdown_table(int4_flash_decode_rows))
+    if paged_decode_rows:
+        print()
+        print(format_paged_decode_markdown_table(paged_decode_rows))
 
     if args.json:
         out_path = os.path.abspath(args.json)
@@ -1142,6 +1239,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--int4-flash-decode",
         action="store_true",
         help="Also benchmark native on-the-fly packed INT4 KV Flash-Decode Attention vs Dequant+repeat_kv+SDPA",
+    )
+    p.add_argument(
+        "--paged-decode",
+        action="store_true",
+        help="Also benchmark zero-copy GQA Triton PagedAttention Decode (shuffled blocks) vs PyTorch repeat_kv+SDPA",
     )
     p.add_argument(
         "--seq-lens",

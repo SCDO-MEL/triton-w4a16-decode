@@ -2,6 +2,25 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.3.0 (2027-01-02)
+
+- **Pure-Triton Zero-Copy GQA PagedAttention Decode (`triton_paged_decode_attn`)**:
+  - Added single-stage (`_triton_paged_decode_attn_kernel`) and deterministic SM-aware Split-KV (`_triton_paged_decode_splitk_kernel`, reusing `_triton_flash_decode_reduce_kernel`) Triton kernels that read directly from non-contiguous `[num_blocks, H_kv, block_size, D]` physical KV pools via `block_tables` (`[B, max_blocks]`) and `seq_lens` (`[B]`) with online FP32 softmax — zero `repeat_kv` and zero contiguous KV gathering.
+  - Supports `[B, H_q, 1, D]` and `[B, H_q, D]` queries, GQA (`H_q % H_kv == 0`), `fp16`/`bf16`, `D in (32, 64, 128, 256)`, power-of-2 `block_size` (default `16`, also `32`), and clean PyTorch fallback on CPU.
+  - Registered as `torch.ops.w4a16_triton.paged_decode_attn` via `torch.library.custom_op` (**4/4 `torch.library.opcheck`**, **124/124** GPU parity + determinism checks across shuffled physical blocks, variable `seq_lens`, and shared prefix blocks with `max_err_fp16=0.000977`, `max_err_bf16=0.001953`, and **4/4** CUDA-Graph capture+replay checks).
+  - Verified on RTX 4060 (`w4a16-bench --paged-decode`, `fp16`, shuffled non-contiguous `block_size=16` pool vs contiguous PyTorch `repeat_kv + SDPA` across `L=128..2048`):
+    - `qwen0.5b` (`14/2/64`): `B=1` **24.6-60.4 us** (**2.86x-7.12x**), `B=4` **25.1-162.8 us** (**2.13x-13.88x**), `B=8` **28.7-178.2 us** (**3.87x-24.11x**), `B=16` **28.7-249.9 us** (**4.72x-41.29x**).
+    - `llama8b` (`32/8/128`): `B=1` **38.4-193.5 us** (**2.40x-12.23x**), `B=4` **51.2-608.3 us** (**2.48x-29.50x**), `B=8` **80.9-1070.1 us** (**4.86x-64.32x**), `B=16` **145.4-2091.0 us** (**4.98x-71.61x**).
+- **Fused Single-Launch Paged KV Scatter (`triton_paged_kv_scatter`) & `PagedKVCache`**:
+  - Added `_reshape_and_cache_paged_kernel` writing new K and V tokens (`[num_tokens, H_kv, D]` or `[B, H_kv, T, D]`) into physical `(block_id, block_offset)` slots in one Triton launch (**16/16 bit-exact** vs PyTorch reference, CUDA-Graph safe, negative slot skipping).
+  - Added `PagedKVCache` / `PagedKVLayer` with dynamic physical block allocation (`allocate_seq`, `free_seq`, `append_slots`), zero-copy **Copy-on-Write (CoW) shared system-prompt prefix blocks** (`fork_prefix` with reference counting), `block_tables_tensor()`, `seq_lens_tensor()`, `utilization()`, `vram_bytes()` / `active_vram_bytes()`, static GPU decode buffers (`prepare_static_decode_buffers` / `step_decode_static`), and native Hugging Face `Cache` + `"w4a16_flash_decode"` attention dispatch.
+- **End-to-end `Qwen/Qwen2.5-0.5B-Instruct` on RTX 4060** (`fuse_all=True`, 64 greedy tokens):
+  - `B=1` `PagedKVCache`: **64/64 exact greedy match** vs `StaticCache` (both eager and CUDA-Graph), **125.57 tok/s** CUDA-Graph throughput (vs `118.04 tok/s` `StaticCache` CG at `max_cache_len=2048`) with **-96.1% active KV VRAM** (`0.938 MiB` vs `24.00 MiB`).
+  - `B=4` CoW Shared-Prefix (`111`-token shared system prompt forked across 4 sequences): **392.25 tok/s** CUDA-Graph decode, **-94.14% active KV VRAM** vs `StaticCache(2048)` (`5.625 MiB` vs `96.00 MiB`), and **-37.5% physical blocks** vs unshared `PagedKVCache` (`30` vs `48` blocks).
+- **`w4a16-bench` CLI & Tests**:
+  - Added `--paged-decode` to `w4a16-bench` (Markdown table + `paged_decode_results` JSON field).
+  - Expanded CPU unit test suite to **137 tests** (`pytest tests/test_cpu.py`: 137 passed), with `check_fused.py` and `test_checkpoint.py` (`ALL_OK True`) passing.
+
 ## v2.2.0 (2027-01-02)
 
 - **Native Packed INT4 Static KV Cache (`Int4StaticCache` / `Int4StaticLayer` / `kv_cache_dtype="int4"`)**:

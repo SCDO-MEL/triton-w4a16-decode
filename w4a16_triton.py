@@ -51,7 +51,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -2005,6 +2005,230 @@ if _HAS_TRITON:
             out.to(out_ptr.dtype.element_ty),
         )
 
+    @triton.jit
+    def _triton_paged_decode_attn_kernel(
+        q_ptr,
+        k_pool_ptr,
+        v_pool_ptr,
+        block_tables_ptr,
+        seq_lens_ptr,
+        out_ptr,
+        stride_qb,
+        stride_qh,
+        stride_qd,
+        stride_kblk,
+        stride_kh,
+        stride_kn,
+        stride_kd,
+        stride_vblk,
+        stride_vh,
+        stride_vn,
+        stride_vd,
+        stride_btb,
+        stride_btn,
+        stride_ob,
+        stride_oh,
+        stride_od,
+        sm_scale,
+        H_q: tl.constexpr,
+        GQA_GROUP: tl.constexpr,
+        MAX_BLOCKS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        b = pid // H_q
+        hq = pid % H_q
+        hkv = hq // GQA_GROUP
+
+        seq_len = tl.load(seq_lens_ptr + b).to(tl.int32)
+        seq_len = tl.minimum(tl.maximum(seq_len, 0), MAX_BLOCKS * BLOCK_SIZE)
+
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_blk = tl.arange(0, BLOCK_SIZE)
+        q = tl.load(q_ptr + b * stride_qb + hq * stride_qh + offs_d * stride_qd).to(tl.float32)
+        q = q * sm_scale
+
+        m_i = -float("inf")
+        l_i = 0.0
+        acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
+
+        bt_base = block_tables_ptr + b * stride_btb
+        k_head_base = k_pool_ptr + hkv * stride_kh
+        v_head_base = v_pool_ptr + hkv * stride_vh
+
+        num_logical_blocks = tl.cdiv(seq_len, BLOCK_SIZE)
+        for lb in range(0, num_logical_blocks):
+            phys_blk = tl.load(bt_base + lb * stride_btn).to(tl.int32)
+            tok_pos = lb * BLOCK_SIZE + offs_blk
+            n_mask = tok_pos < seq_len
+
+            k_ptrs = k_head_base + phys_blk * stride_kblk + offs_blk[:, None] * stride_kn + offs_d[None, :] * stride_kd
+            k = tl.load(k_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            qk = tl.sum(k * q[None, :], axis=1)
+            qk = tl.where(n_mask, qk, -float("inf"))
+
+            m_ij = tl.max(qk, axis=0)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.where(l_i > 0.0, tl.exp(m_i - m_new), 0.0)
+            p = tl.where(n_mask, tl.exp(qk - m_new), 0.0)
+            l_new = l_i * alpha + tl.sum(p, axis=0)
+
+            v_ptrs = v_head_base + phys_blk * stride_vblk + offs_blk[:, None] * stride_vn + offs_d[None, :] * stride_vd
+            v = tl.load(v_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+            m_i = m_new
+            l_i = l_new
+
+        out = tl.where(l_i > 0.0, acc / l_i, 0.0)
+        tl.store(
+            out_ptr + b * stride_ob + hq * stride_oh + offs_d * stride_od,
+            out.to(out_ptr.dtype.element_ty),
+        )
+
+    @triton.jit
+    def _triton_paged_decode_splitk_kernel(
+        q_ptr,
+        k_pool_ptr,
+        v_pool_ptr,
+        block_tables_ptr,
+        seq_lens_ptr,
+        mid_m_ptr,
+        mid_l_ptr,
+        mid_o_ptr,
+        stride_qb,
+        stride_qh,
+        stride_qd,
+        stride_kblk,
+        stride_kh,
+        stride_kn,
+        stride_kd,
+        stride_vblk,
+        stride_vh,
+        stride_vn,
+        stride_vd,
+        stride_btb,
+        stride_btn,
+        stride_mp,
+        stride_ms,
+        stride_op,
+        stride_os,
+        stride_od,
+        sm_scale,
+        H_q: tl.constexpr,
+        GQA_GROUP: tl.constexpr,
+        MAX_BLOCKS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        split_id = tl.program_id(1)
+        b = pid // H_q
+        hq = pid % H_q
+        hkv = hq // GQA_GROUP
+
+        seq_len = tl.load(seq_lens_ptr + b).to(tl.int32)
+        seq_len = tl.minimum(tl.maximum(seq_len, 0), MAX_BLOCKS * BLOCK_SIZE)
+
+        total_blocks = tl.cdiv(seq_len, BLOCK_SIZE)
+        blocks_per_split = tl.cdiv(total_blocks, NUM_SPLITS)
+        start_lb = split_id * blocks_per_split
+        end_lb = tl.minimum(start_lb + blocks_per_split, total_blocks)
+
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_blk = tl.arange(0, BLOCK_SIZE)
+        m_i = -float("inf")
+        l_i = 0.0
+        acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
+
+        if start_lb < end_lb:
+            q = tl.load(q_ptr + b * stride_qb + hq * stride_qh + offs_d * stride_qd).to(tl.float32)
+            q = q * sm_scale
+            bt_base = block_tables_ptr + b * stride_btb
+            k_head_base = k_pool_ptr + hkv * stride_kh
+            v_head_base = v_pool_ptr + hkv * stride_vh
+
+            for lb in range(start_lb, end_lb):
+                phys_blk = tl.load(bt_base + lb * stride_btn).to(tl.int32)
+                tok_pos = lb * BLOCK_SIZE + offs_blk
+                n_mask = tok_pos < seq_len
+
+                k_ptrs = k_head_base + phys_blk * stride_kblk + offs_blk[:, None] * stride_kn + offs_d[None, :] * stride_kd
+                k = tl.load(k_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+                qk = tl.sum(k * q[None, :], axis=1)
+                qk = tl.where(n_mask, qk, -float("inf"))
+
+                m_ij = tl.max(qk, axis=0)
+                m_new = tl.maximum(m_i, m_ij)
+                alpha = tl.where(l_i > 0.0, tl.exp(m_i - m_new), 0.0)
+                p = tl.where(n_mask, tl.exp(qk - m_new), 0.0)
+                l_new = l_i * alpha + tl.sum(p, axis=0)
+
+                v_ptrs = v_head_base + phys_blk * stride_vblk + offs_blk[:, None] * stride_vn + offs_d[None, :] * stride_vd
+                v = tl.load(v_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+                acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+                m_i = m_new
+                l_i = l_new
+
+        tl.store(mid_m_ptr + pid * stride_mp + split_id * stride_ms, m_i)
+        tl.store(mid_l_ptr + pid * stride_mp + split_id * stride_ms, l_i)
+        tl.store(mid_o_ptr + pid * stride_op + split_id * stride_os + offs_d * stride_od, acc)
+
+    @triton.jit
+    def _reshape_and_cache_paged_kernel(
+        k_ptr,
+        v_ptr,
+        k_pool_ptr,
+        v_pool_ptr,
+        slot_mapping_ptr,
+        stride_kt,
+        stride_kh,
+        stride_kd,
+        stride_vt,
+        stride_vh,
+        stride_vd,
+        stride_kblk,
+        stride_kph,
+        stride_kpn,
+        stride_kpd,
+        stride_vblk,
+        stride_vph,
+        stride_vpn,
+        stride_vpd,
+        H_kv: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        is_v = tl.program_id(1)
+        tok_idx = pid // H_kv
+        hkv = pid % H_kv
+
+        slot = tl.load(slot_mapping_ptr + tok_idx).to(tl.int64)
+        if slot < 0:
+            return
+        phys_blk = slot // BLOCK_SIZE
+        blk_off = slot % BLOCK_SIZE
+
+        offs_d = tl.arange(0, BLOCK_D)
+        d_mask = offs_d < HEAD_DIM
+        if is_v == 0:
+            val = tl.load(k_ptr + tok_idx * stride_kt + hkv * stride_kh + offs_d * stride_kd, mask=d_mask)
+            tl.store(
+                k_pool_ptr + phys_blk * stride_kblk + hkv * stride_kph + blk_off * stride_kpn + offs_d * stride_kpd,
+                val,
+                mask=d_mask,
+            )
+        else:
+            val = tl.load(v_ptr + tok_idx * stride_vt + hkv * stride_vh + offs_d * stride_vd, mask=d_mask)
+            tl.store(
+                v_pool_ptr + phys_blk * stride_vblk + hkv * stride_vph + blk_off * stride_vpn + offs_d * stride_vpd,
+                val,
+                mask=d_mask,
+            )
+
 
 def _reduce_splitk_triton(
     partial: torch.Tensor,
@@ -3642,6 +3866,326 @@ def triton_int4_flash_decode_attn(
     )
 
 
+def _paged_decode_attn_ref(
+    q: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    sm_scale: float | None = None,
+) -> torch.Tensor:
+    """Reference FP32 GQA PagedAttention decode over non-contiguous physical KV blocks."""
+    squeeze_q = q.ndim == 3
+    q4 = q.unsqueeze(2) if squeeze_q else q
+    B, H_q, _, D = q4.shape
+    num_blocks, H_kv, block_size, _ = k_pool.shape
+    gqa_group = H_q // H_kv
+    scale = (1.0 / math.sqrt(D)) if (sm_scale is None or sm_scale == 0.0) else float(sm_scale)
+
+    out = torch.zeros((B, H_q, 1, D), device=q4.device, dtype=torch.float32)
+    lens_cpu = seq_lens.detach().to("cpu", dtype=torch.long).tolist()
+    bt_cpu = block_tables.detach().to("cpu", dtype=torch.long)
+    for b in range(B):
+        L = int(lens_cpu[b])
+        if L <= 0:
+            continue
+        nb = (L + block_size - 1) // block_size
+        phys_ids = bt_cpu[b, :nb].to(k_pool.device)
+        # [nb, H_kv, block_size, D] -> [H_kv, nb * block_size, D] -> [H_kv, L, D]
+        kb = k_pool.index_select(0, phys_ids).permute(1, 0, 2, 3).reshape(H_kv, nb * block_size, D)[:, :L, :]
+        vb = v_pool.index_select(0, phys_ids).permute(1, 0, 2, 3).reshape(H_kv, nb * block_size, D)[:, :L, :]
+        if gqa_group > 1:
+            kb = kb.repeat_interleave(gqa_group, dim=0)
+            vb = vb.repeat_interleave(gqa_group, dim=0)
+        qb = q4[b, :, 0, :].float()  # [H_q, D]
+        scores = torch.einsum("hd,hld->hl", qb, kb.float()) * scale
+        probs = torch.softmax(scores, dim=-1)
+        out[b, :, 0, :] = torch.einsum("hl,hld->hd", probs, vb.float())
+
+    out = out.to(q4.dtype)
+    return out.squeeze(2) if squeeze_q else out
+
+
+def _choose_paged_decode_splits(B: int, H_q: int, max_blocks: int, block_size: int, device: torch.device) -> int:
+    if max_blocks < 8:
+        return 1
+    sm_count = get_device_sm_count(device)
+    grid0 = B * H_q
+    if grid0 >= sm_count * 2:
+        return 1
+    # Target ~2-4 programs per SM while keeping >= 4 blocks per split
+    max_useful = max(1, max_blocks // 4)
+    target = max(1, (sm_count * 2 + grid0 - 1) // grid0)
+    for cand in (8, 4, 2):
+        if cand <= max_useful and cand <= target:
+            return cand
+    return 1
+
+
+def _paged_decode_attn_impl(
+    q: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    sm_scale: float = 0.0,
+) -> torch.Tensor:
+    squeeze_q = q.ndim == 3
+    if q.ndim not in (3, 4):
+        raise ValueError(f"q must be 3D [B, H_q, D] or 4D [B, H_q, 1, D], got shape {tuple(q.shape)}")
+    q4 = q.unsqueeze(2) if squeeze_q else q
+    B, H_q, S, D = q4.shape
+    if S != 1:
+        raise ValueError(f"triton_paged_decode_attn expects S=1, got shape {tuple(q.shape)}")
+    if k_pool.ndim != 4 or v_pool.ndim != 4 or v_pool.shape != k_pool.shape:
+        raise ValueError(
+            f"k_pool and v_pool must be matching 4D [num_blocks, H_kv, block_size, D], got {tuple(k_pool.shape)}, {tuple(v_pool.shape)}"
+        )
+    num_blocks, H_kv, block_size, Dk = k_pool.shape
+    if Dk != D:
+        raise ValueError(f"head_dim mismatch: q has D={D}, k_pool has D={Dk}")
+    if H_q % H_kv != 0:
+        raise ValueError(f"H_q ({H_q}) must be divisible by H_kv ({H_kv})")
+    if block_tables.ndim != 2 or block_tables.shape[0] != B:
+        raise ValueError(f"block_tables must be 2D [B={B}, max_blocks], got {tuple(block_tables.shape)}")
+    max_blocks = int(block_tables.shape[1])
+    if seq_lens.ndim != 1 or seq_lens.shape[0] != B:
+        raise ValueError(f"seq_lens must be 1D [B={B}], got {tuple(seq_lens.shape)}")
+
+    scale = (1.0 / math.sqrt(D)) if (sm_scale is None or sm_scale == 0.0) else float(sm_scale)
+    is_pow2_block = block_size >= 16 and (block_size & (block_size - 1)) == 0
+    if (
+        not _HAS_TRITON
+        or not q4.is_cuda
+        or not k_pool.is_cuda
+        or not v_pool.is_cuda
+        or q4.dtype not in (torch.float16, torch.bfloat16)
+        or k_pool.dtype != q4.dtype
+        or v_pool.dtype != q4.dtype
+        or D not in (32, 64, 128, 256)
+        or not is_pow2_block
+        or max_blocks <= 0
+    ):
+        return _paged_decode_attn_ref(q, k_pool, v_pool, block_tables, seq_lens, sm_scale=scale)
+
+    q3 = q4.squeeze(2)
+    if q3.stride(-1) != 1:
+        q3 = q3.contiguous()
+    if k_pool.stride(-1) != 1:
+        k_pool = k_pool.contiguous()
+    if v_pool.stride(-1) != 1:
+        v_pool = v_pool.contiguous()
+    if block_tables.device != q3.device or block_tables.dtype not in (torch.int32, torch.int64):
+        block_tables = block_tables.to(device=q3.device, dtype=torch.int32)
+    if not block_tables.is_contiguous():
+        block_tables = block_tables.contiguous()
+    if seq_lens.device != q3.device or seq_lens.dtype not in (torch.int32, torch.int64):
+        seq_lens = seq_lens.to(device=q3.device, dtype=torch.int32)
+    if not seq_lens.is_contiguous():
+        seq_lens = seq_lens.contiguous()
+
+    out3 = torch.empty((B, H_q, D), device=q3.device, dtype=q3.dtype)
+    gqa_group = H_q // H_kv
+    num_warps = 2 if (block_size <= 16 and D <= 64) else (4 if D <= 128 else 8)
+    num_splits = _choose_paged_decode_splits(B, H_q, max_blocks, block_size, q3.device)
+
+    if num_splits <= 1:
+        _triton_paged_decode_attn_kernel[(B * H_q,)](
+            q3, k_pool, v_pool, block_tables, seq_lens, out3,
+            q3.stride(0), q3.stride(1), q3.stride(2),
+            k_pool.stride(0), k_pool.stride(1), k_pool.stride(2), k_pool.stride(3),
+            v_pool.stride(0), v_pool.stride(1), v_pool.stride(2), v_pool.stride(3),
+            block_tables.stride(0), block_tables.stride(1),
+            out3.stride(0), out3.stride(1), out3.stride(2),
+            scale,
+            H_q=H_q,
+            GQA_GROUP=gqa_group,
+            MAX_BLOCKS=max_blocks,
+            HEAD_DIM=D,
+            BLOCK_SIZE=block_size,
+            num_warps=num_warps,
+        )
+    else:
+        mid_m = torch.empty((B * H_q, num_splits), device=q3.device, dtype=torch.float32)
+        mid_l = torch.empty((B * H_q, num_splits), device=q3.device, dtype=torch.float32)
+        mid_o = torch.empty((B * H_q, num_splits, D), device=q3.device, dtype=torch.float32)
+        _triton_paged_decode_splitk_kernel[(B * H_q, num_splits)](
+            q3, k_pool, v_pool, block_tables, seq_lens, mid_m, mid_l, mid_o,
+            q3.stride(0), q3.stride(1), q3.stride(2),
+            k_pool.stride(0), k_pool.stride(1), k_pool.stride(2), k_pool.stride(3),
+            v_pool.stride(0), v_pool.stride(1), v_pool.stride(2), v_pool.stride(3),
+            block_tables.stride(0), block_tables.stride(1),
+            mid_m.stride(0), mid_m.stride(1),
+            mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+            scale,
+            H_q=H_q,
+            GQA_GROUP=gqa_group,
+            MAX_BLOCKS=max_blocks,
+            HEAD_DIM=D,
+            BLOCK_SIZE=block_size,
+            NUM_SPLITS=num_splits,
+            num_warps=num_warps,
+        )
+        _triton_flash_decode_reduce_kernel[(B * H_q,)](
+            mid_m, mid_l, mid_o, out3,
+            mid_m.stride(0), mid_m.stride(1),
+            mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+            out3.stride(0), out3.stride(1), out3.stride(2),
+            H_q=H_q,
+            HEAD_DIM=D,
+            NUM_SPLITS=num_splits,
+            num_warps=4,
+        )
+
+    return out3 if squeeze_q else out3.unsqueeze(2)
+
+
+def _register_paged_decode_attn_op():
+    if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
+        return None
+    try:
+        @torch.library.custom_op("w4a16_triton::paged_decode_attn", mutates_args=())
+        def _paged_decode_attn_op(
+            q: torch.Tensor,
+            k_pool: torch.Tensor,
+            v_pool: torch.Tensor,
+            block_tables: torch.Tensor,
+            seq_lens: torch.Tensor,
+            sm_scale: float = 0.0,
+        ) -> torch.Tensor:
+            return _paged_decode_attn_impl(
+                q, k_pool, v_pool, block_tables, seq_lens, sm_scale=sm_scale
+            )
+
+        @_paged_decode_attn_op.register_fake
+        def _paged_decode_attn_fake(
+            q: torch.Tensor,
+            k_pool: torch.Tensor,
+            v_pool: torch.Tensor,
+            block_tables: torch.Tensor,
+            seq_lens: torch.Tensor,
+            sm_scale: float = 0.0,
+        ) -> torch.Tensor:
+            return q.new_empty(q.shape)
+
+        return _paged_decode_attn_op
+    except Exception:
+        return None
+
+
+_PAGED_DECODE_ATTN_OP = _register_paged_decode_attn_op()
+
+
+def triton_paged_decode_attn(
+    q: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    sm_scale: float | None = None,
+) -> torch.Tensor:
+    """Zero-copy GQA PagedAttention decode over non-contiguous physical KV blocks (CUDA-Graph & torch.compile safe).
+
+    Args:
+        q: [B, H_q, 1, D] or [B, H_q, D] single-token query (fp16/bf16 on CUDA).
+        k_pool: [num_blocks, H_kv, block_size, D] physical key block pool.
+        v_pool: [num_blocks, H_kv, block_size, D] physical value block pool.
+        block_tables: [B, max_num_blocks_per_seq] int32/int64 logical->physical block table.
+        seq_lens: [B] int32/int64 valid active KV lengths per sequence.
+        sm_scale: Optional softmax scale (defaults to 1 / sqrt(D)).
+    """
+    scale = 0.0 if sm_scale is None else float(sm_scale)
+    if _PAGED_DECODE_ATTN_OP is not None:
+        return torch.ops.w4a16_triton.paged_decode_attn(q, k_pool, v_pool, block_tables, seq_lens, scale)
+    return _paged_decode_attn_impl(q, k_pool, v_pool, block_tables, seq_lens, sm_scale=scale)
+
+
+def triton_paged_kv_scatter(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Fused single-launch scatter of new K and V tokens into physical paged KV block pools.
+
+    Args:
+        k, v: [num_tokens, H_kv, D] or [B, H_kv, T, D] new key/value states.
+        k_pool, v_pool: [num_blocks, H_kv, block_size, D] physical KV block pools (mutated in-place).
+        slot_mapping: [num_tokens] (or [B, T]) int32/int64 physical slot indices (block_id * block_size + offset; <0 skipped).
+    """
+    if k.shape != v.shape:
+        raise ValueError(f"k and v shapes must match, got {tuple(k.shape)} vs {tuple(v.shape)}")
+    if k_pool.ndim != 4 or v_pool.ndim != 4 or k_pool.shape != v_pool.shape:
+        raise ValueError(
+            f"k_pool and v_pool must be matching 4D [num_blocks, H_kv, block_size, D], got {tuple(k_pool.shape)}, {tuple(v_pool.shape)}"
+        )
+    if k.ndim == 4:
+        B, H_kv, T, D = k.shape
+        k3 = k.permute(0, 2, 1, 3).reshape(B * T, H_kv, D)
+        v3 = v.permute(0, 2, 1, 3).reshape(B * T, H_kv, D)
+    elif k.ndim == 3:
+        k3, v3 = k, v
+    else:
+        raise ValueError(f"k/v must be 3D [num_tokens, H_kv, D] or 4D [B, H_kv, T, D], got {tuple(k.shape)}")
+
+    num_tokens, H_kv, D = k3.shape
+    num_blocks, Hp, block_size, Dp = k_pool.shape
+    if H_kv != Hp or D != Dp:
+        raise ValueError(f"k/v ({H_kv}, {D}) incompatible with pool ({Hp}, {Dp})")
+    slots = slot_mapping.reshape(-1)
+    if slots.numel() != num_tokens:
+        raise ValueError(f"slot_mapping length ({slots.numel()}) must match num_tokens ({num_tokens})")
+    if num_tokens == 0:
+        return
+
+    if (
+        _HAS_TRITON
+        and k3.is_cuda
+        and v3.is_cuda
+        and k_pool.is_cuda
+        and v_pool.is_cuda
+        and k3.dtype == k_pool.dtype
+        and v3.dtype == v_pool.dtype
+    ):
+        if k3.stride(-1) != 1:
+            k3 = k3.contiguous()
+        if v3.stride(-1) != 1:
+            v3 = v3.contiguous()
+        if slots.device != k3.device or slots.dtype not in (torch.int32, torch.int64):
+            slots = slots.to(device=k3.device, dtype=torch.int32)
+        if not slots.is_contiguous():
+            slots = slots.contiguous()
+        block_d = triton.next_power_of_2(D)
+        _reshape_and_cache_paged_kernel[(num_tokens * H_kv, 2)](
+            k3, v3, k_pool, v_pool, slots,
+            k3.stride(0), k3.stride(1), k3.stride(2),
+            v3.stride(0), v3.stride(1), v3.stride(2),
+            k_pool.stride(0), k_pool.stride(1), k_pool.stride(2), k_pool.stride(3),
+            v_pool.stride(0), v_pool.stride(1), v_pool.stride(2), v_pool.stride(3),
+            H_kv=H_kv,
+            HEAD_DIM=D,
+            BLOCK_D=block_d,
+            BLOCK_SIZE=block_size,
+            num_warps=2 if block_d <= 64 else 4,
+        )
+        return
+
+    # CPU / fallback bit-exact scatter
+    slots_l = slots.to(device=k_pool.device, dtype=torch.long)
+    valid = slots_l >= 0
+    if not bool(valid.any()):
+        return
+    valid_slots = slots_l[valid]
+    phys_blk = torch.div(valid_slots, block_size, rounding_mode="floor")
+    blk_off = valid_slots - phys_blk * block_size
+    kv_k = k3[valid].to(k_pool.dtype)  # [N_valid, H_kv, D]
+    kv_v = v3[valid].to(v_pool.dtype)
+    # k_pool[phys_blk, :, blk_off, :] = kv_k
+    k_pool[phys_blk, :, blk_off, :] = kv_k
+    v_pool[phys_blk, :, blk_off, :] = kv_v
+
+
 _HF_FLASH_DECODE_REGISTERED = False
 
 
@@ -3656,7 +4200,43 @@ def _w4a16_flash_decode_attention_forward(
     sliding_window: int | None = None,
     **kwargs,
 ):
-    """Transformers attention interface dispatching S=1 static-KV decode to FP16 or native INT8 Flash-Decode."""
+    """Transformers attention interface dispatching S=1 decode to FP16/INT8/INT4 Flash-Decode or PagedAttention."""
+    cfg = getattr(module, "config", None)
+    paged_cache = getattr(cfg, "_w4a16_paged_cache", None) if cfg is not None else None
+    if (
+        paged_cache is not None
+        and getattr(paged_cache, "_native_paged_decode", False)
+        and query.ndim == 4
+        and query.shape[2] == 1
+        and key.ndim == 4
+        and value.ndim == 4
+        and key.shape == value.shape
+        and query.shape[1] % key.shape[1] == 0
+        and query.shape[-1] == key.shape[-1]
+        and key.dtype == query.dtype
+        and value.dtype == query.dtype
+        and sliding_window is None
+        and (dropout == 0.0 or not module.training)
+    ):
+        layer_idx = getattr(module, "layer_idx", None)
+        if (
+            layer_idx is not None
+            and layer_idx < len(paged_cache.layers)
+            and paged_cache.layers[layer_idx].is_initialized
+            and key.data_ptr() == paged_cache.layers[layer_idx].k_pool.data_ptr()
+            and paged_cache._gpu_block_tables is not None
+            and paged_cache._gpu_seq_lens is not None
+        ):
+            out = triton_paged_decode_attn(
+                query,
+                key,
+                value,
+                paged_cache._gpu_block_tables,
+                paged_cache._gpu_seq_lens,
+                sm_scale=scaling,
+            )
+            return out.transpose(1, 2), None
+
     fd_mask = None
     mask_ok = attention_mask is None or attention_mask.dtype == torch.bool
     if (
@@ -6799,6 +7379,476 @@ class Int4StaticCache(_HFCacheBase):
 Int4StaticKVCache = Int4StaticCache
 
 
+class PagedKVLayer(_HFCacheLayerMixinBase):
+    """Per-layer physical KV block pool [num_blocks, H_kv, block_size, D] for PagedKVCache."""
+
+    is_sliding = False
+
+    def __init__(self, parent: "PagedKVCache", layer_idx: int):
+        super().__init__()
+        self.parent = parent
+        self.layer_idx = int(layer_idx)
+        self.k_pool: torch.Tensor | None = None
+        self.v_pool: torch.Tensor | None = None
+        self.dtype: torch.dtype | None = None
+        self.device: torch.device | None = None
+        self.num_kv_heads: int = 0
+        self.head_dim: int = 0
+        self._layer_seq_len: int = 0
+        self.is_initialized = False
+
+    def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor | None = None) -> None:
+        self.dtype = key_states.dtype
+        self.device = key_states.device
+        self.num_kv_heads = int(key_states.shape[1])
+        self.head_dim = int(key_states.shape[-1])
+        with torch.inference_mode(False):
+            self.k_pool = torch.zeros(
+                (self.parent.num_blocks, self.num_kv_heads, self.parent.block_size, self.head_dim),
+                dtype=self.dtype,
+                device=self.device,
+            )
+            self.v_pool = torch.zeros_like(self.k_pool)
+        if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "mark_static_address"):
+            torch._dynamo.mark_static_address(self.k_pool)
+            torch._dynamo.mark_static_address(self.v_pool)
+        self.is_initialized = True
+
+    def allocate_pool(self, num_kv_heads: int, head_dim: int, dtype: torch.dtype, device: torch.device | str) -> None:
+        self.dtype = dtype
+        self.device = torch.device(device)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        with torch.inference_mode(False):
+            self.k_pool = torch.zeros(
+                (self.parent.num_blocks, self.num_kv_heads, self.parent.block_size, self.head_dim),
+                dtype=self.dtype,
+                device=self.device,
+            )
+            self.v_pool = torch.zeros_like(self.k_pool)
+        if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "mark_static_address"):
+            torch._dynamo.mark_static_address(self.k_pool)
+            torch._dynamo.mark_static_address(self.v_pool)
+        self.is_initialized = True
+
+    def copy_block(self, src_block: int, dst_block: int, valid_tokens: int | None = None) -> None:
+        if not self.is_initialized:
+            return
+        if valid_tokens is None or valid_tokens >= self.parent.block_size:
+            self.k_pool[dst_block].copy_(self.k_pool[src_block])
+            self.v_pool[dst_block].copy_(self.v_pool[src_block])
+        elif valid_tokens > 0:
+            self.k_pool[dst_block, :, :valid_tokens, :].copy_(self.k_pool[src_block, :, :valid_tokens, :])
+            self.v_pool[dst_block, :, :valid_tokens, :].copy_(self.v_pool[src_block, :, :valid_tokens, :])
+
+    def gather_contiguous(
+        self,
+        block_tables: torch.Tensor,
+        seq_lens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather physical blocks into contiguous [B, H_kv, max_len, D] tensors (used for T>1 prefill)."""
+        B = block_tables.shape[0]
+        max_len = int(seq_lens.max().item()) if B > 0 else 0
+        if max_len == 0:
+            empty = torch.empty((B, self.num_kv_heads, 0, self.head_dim), dtype=self.dtype, device=self.device)
+            return empty, empty
+        bs = self.parent.block_size
+        nb = (max_len + bs - 1) // bs
+        bt = block_tables[:, :nb].to(device=self.device, dtype=torch.long)
+        # k_pool[bt] -> [B, nb, H_kv, bs, D] -> [B, H_kv, nb*bs, D] -> [B, H_kv, max_len, D]
+        k_full = self.k_pool[bt].permute(0, 2, 1, 3, 4).reshape(B, self.num_kv_heads, nb * bs, self.head_dim)[:, :, :max_len, :]
+        v_full = self.v_pool[bt].permute(0, 2, 1, 3, 4).reshape(B, self.num_kv_heads, nb * bs, self.head_dim)[:, :, :max_len, :]
+        return k_full, v_full
+
+    def update(
+        self,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        *args,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.is_initialized:
+            self.lazy_initialization(key_states, value_states)
+
+        B, H_kv, T, D = key_states.shape
+        parent = self.parent
+
+        if not parent._static_decode_mode:
+            if self.layer_idx == 0 and not parent._step_prepared:
+                seq_ids = parent._active_seq_ids
+                if len(seq_ids) != B:
+                    seq_ids = list(range(B))
+                    for sid in seq_ids:
+                        if sid not in parent._seq_block_tables:
+                            parent.allocate_seq(sid, 0)
+                    parent._active_seq_ids = seq_ids
+                parent.prepare_step(seq_ids, num_new_tokens=T, device=key_states.device)
+
+        triton_paged_kv_scatter(
+            key_states, value_states, self.k_pool, self.v_pool, parent._gpu_slot_mapping
+        )
+        if not parent._static_decode_mode:
+            self._layer_seq_len = parent._step_post_max_len
+            if self.layer_idx == len(parent.layers) - 1:
+                parent._step_prepared = False
+
+        if parent._native_paged_decode and T == 1:
+            return self.k_pool, self.v_pool
+
+        return self.gather_contiguous(parent._gpu_block_tables, parent._gpu_seq_lens)
+
+    def reset(self) -> None:
+        if self.is_initialized:
+            self.k_pool.zero_()
+            self.v_pool.zero_()
+        self._layer_seq_len = 0
+
+    def get_seq_length(self) -> int:
+        return int(self._layer_seq_len)
+
+    def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
+        return self.get_seq_length() + int(query_length), 0
+
+    def get_max_cache_shape(self) -> int:
+        return self.parent.num_blocks * self.parent.block_size
+
+    def get_max_length(self) -> int:
+        return self.parent.num_blocks * self.parent.block_size
+
+    def memory_bytes(self) -> int:
+        if not self.is_initialized:
+            return 0
+        return (self.k_pool.numel() + self.v_pool.numel()) * self.k_pool.element_size()
+
+    def block_bytes(self) -> int:
+        if not self.is_initialized:
+            return 0
+        # bytes for 1 physical block (K + V) in this layer
+        return 2 * self.num_kv_heads * self.parent.block_size * self.head_dim * self.k_pool.element_size()
+
+
+class PagedKVCache(_HFCacheBase):
+    """Dynamic paged KV cache with fixed-size physical blocks, CoW shared-prefix forking, and CUDA-Graph support.
+
+    Manages a shared physical block pool across all transformer layers so mixed-length sequences
+    allocate only the blocks they actually use, and sequences sharing a system prompt prefix share
+    physical KV blocks zero-copy via reference counting and Copy-on-Write (CoW).
+    """
+
+    def __init__(
+        self,
+        config=None,
+        num_blocks: int = 256,
+        block_size: int = 16,
+        num_hidden_layers: int | None = None,
+        native_paged_decode: bool = True,
+        offloading: bool = False,
+        offload_only_non_sliding: bool = True,
+        **kwargs,
+    ):
+        if block_size <= 0 or (block_size & (block_size - 1)) != 0:
+            raise ValueError(f"block_size must be a positive power of 2, got {block_size}")
+        if num_blocks <= 0:
+            raise ValueError(f"num_blocks must be positive, got {num_blocks}")
+        if num_hidden_layers is None:
+            if config is None:
+                raise ValueError("PagedKVCache requires either config or num_hidden_layers")
+            text_cfg = config.get_text_config(decoder=True) if hasattr(config, "get_text_config") else config
+            num_hidden_layers = int(text_cfg.num_hidden_layers)
+
+        self.num_blocks = int(num_blocks)
+        self.block_size = int(block_size)
+        self._native_paged_decode = bool(native_paged_decode)
+        self._free_blocks: list[int] = list(range(self.num_blocks - 1, -1, -1))
+        self._ref_counts: list[int] = [0] * self.num_blocks
+        self._seq_block_tables: dict[int, list[int]] = {}
+        self._seq_lens: dict[int, int] = {}
+        self._active_seq_ids: list[int] = []
+
+        self._step_prepared: bool = False
+        self._step_post_max_len: int = 0
+        self._static_decode_mode: bool = False
+        self._gpu_block_tables: torch.Tensor | None = None
+        self._gpu_seq_lens: torch.Tensor | None = None
+        self._gpu_slot_mapping: torch.Tensor | None = None
+        self._prev_attn_impl: str | None = None
+
+        layers = [PagedKVLayer(self, idx) for idx in range(int(num_hidden_layers))]
+        super().__init__(
+            layers=layers,
+            offloading=offloading,
+            offload_only_non_sliding=offload_only_non_sliding,
+        )
+
+    def _alloc_physical_block(self) -> int:
+        if not self._free_blocks:
+            raise RuntimeError(
+                f"PagedKVCache out of physical blocks (num_blocks={self.num_blocks}, active_seqs={len(self._seq_block_tables)})"
+            )
+        blk = self._free_blocks.pop()
+        self._ref_counts[blk] = 1
+        return blk
+
+    def _decref_physical_block(self, blk: int) -> None:
+        rc = self._ref_counts[blk] - 1
+        if rc < 0:
+            raise RuntimeError(f"Physical block {blk} ref_count underflow")
+        self._ref_counts[blk] = rc
+        if rc == 0:
+            self._free_blocks.append(blk)
+
+    def allocate_seq(self, seq_id: int, num_tokens: int = 0) -> list[int]:
+        """Register a new sequence and allocate physical slots for num_tokens."""
+        if seq_id in self._seq_block_tables:
+            raise ValueError(f"Sequence {seq_id} is already allocated")
+        if num_tokens < 0:
+            raise ValueError(f"num_tokens must be >= 0, got {num_tokens}")
+        self._seq_block_tables[seq_id] = []
+        self._seq_lens[seq_id] = 0
+        if num_tokens == 0:
+            return []
+        return self.append_slots(seq_id, num_tokens)
+
+    def free_seq(self, seq_id: int) -> None:
+        """Release all physical blocks held by seq_id (decrementing shared CoW ref counts)."""
+        blocks = self._seq_block_tables.pop(seq_id, None)
+        self._seq_lens.pop(seq_id, None)
+        if blocks is None:
+            return
+        for blk in blocks:
+            self._decref_physical_block(blk)
+        if seq_id in self._active_seq_ids:
+            self._active_seq_ids = [s for s in self._active_seq_ids if s != seq_id]
+
+    def append_slots(self, seq_id: int, num_new_tokens: int = 1) -> list[int]:
+        """Append num_new_tokens slots to seq_id, performing Copy-on-Write if the tail block is shared."""
+        if seq_id not in self._seq_block_tables:
+            raise KeyError(f"Sequence {seq_id} is not allocated")
+        if num_new_tokens < 0:
+            raise ValueError(f"num_new_tokens must be >= 0, got {num_new_tokens}")
+        if num_new_tokens == 0:
+            return []
+
+        blocks = self._seq_block_tables[seq_id]
+        cur_len = self._seq_lens[seq_id]
+        bs = self.block_size
+        slots: list[int] = []
+
+        # If writing into a partially-filled tail block that is shared (ref_count > 1), Copy-on-Write!
+        tail_offset = cur_len % bs
+        if tail_offset != 0 and blocks and self._ref_counts[blocks[-1]] > 1:
+            old_blk = blocks[-1]
+            new_blk = self._alloc_physical_block()
+            for layer in self.layers:
+                layer.copy_block(old_blk, new_blk, valid_tokens=tail_offset)
+            self._decref_physical_block(old_blk)
+            blocks[-1] = new_blk
+
+        for i in range(num_new_tokens):
+            pos = cur_len + i
+            lb = pos // bs
+            off = pos % bs
+            if lb >= len(blocks):
+                blocks.append(self._alloc_physical_block())
+            slots.append(blocks[lb] * bs + off)
+
+        self._seq_lens[seq_id] = cur_len + num_new_tokens
+        return slots
+
+    def fork_prefix(
+        self,
+        src_seq_id: int,
+        dst_seq_id: int,
+        prefix_tokens: int | None = None,
+    ) -> None:
+        """Zero-copy Copy-on-Write fork of src_seq_id's prefix blocks into a new sequence dst_seq_id."""
+        if src_seq_id not in self._seq_block_tables:
+            raise KeyError(f"Source sequence {src_seq_id} is not allocated")
+        if dst_seq_id in self._seq_block_tables:
+            raise ValueError(f"Destination sequence {dst_seq_id} is already allocated")
+        src_len = self._seq_lens[src_seq_id]
+        ptok = src_len if prefix_tokens is None else int(prefix_tokens)
+        if ptok < 0 or ptok > src_len:
+            raise ValueError(f"prefix_tokens ({ptok}) must be in [0, {src_len}]")
+        nb = (ptok + self.block_size - 1) // self.block_size if ptok > 0 else 0
+        shared = list(self._seq_block_tables[src_seq_id][:nb])
+        for blk in shared:
+            self._ref_counts[blk] += 1
+        self._seq_block_tables[dst_seq_id] = shared
+        self._seq_lens[dst_seq_id] = ptok
+
+    def set_active_seqs(self, seq_ids: Sequence[int]) -> None:
+        """Set the active batch of sequence IDs and sync layer seq_lens for HF mask sizing."""
+        ids = [int(s) for s in seq_ids]
+        for s in ids:
+            if s not in self._seq_block_tables:
+                raise KeyError(f"Sequence {s} is not allocated")
+        self._active_seq_ids = ids
+        cur_max = max((self._seq_lens[s] for s in ids), default=0)
+        for layer in self.layers:
+            layer._layer_seq_len = cur_max
+
+    def set_native_paged_decode(self, enabled: bool) -> None:
+        self._native_paged_decode = bool(enabled)
+
+    def block_tables_tensor(
+        self,
+        seq_ids: Sequence[int] | None = None,
+        max_blocks: int | None = None,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        ids = list(self._active_seq_ids if seq_ids is None else seq_ids)
+        if not ids:
+            return torch.zeros((0, max_blocks or 0), dtype=torch.int32, device=device)
+        mb = max(len(self._seq_block_tables[s]) for s in ids)
+        if max_blocks is not None:
+            if max_blocks < mb:
+                raise ValueError(f"max_blocks ({max_blocks}) < required ({mb})")
+            mb = int(max_blocks)
+        tbl = torch.zeros((len(ids), mb), dtype=torch.int32)
+        for row, s in enumerate(ids):
+            blks = self._seq_block_tables[s]
+            if blks:
+                tbl[row, : len(blks)] = torch.tensor(blks, dtype=torch.int32)
+        return tbl.to(device=device) if device is not None else tbl
+
+    def seq_lens_tensor(
+        self,
+        seq_ids: Sequence[int] | None = None,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        ids = list(self._active_seq_ids if seq_ids is None else seq_ids)
+        t = torch.tensor([self._seq_lens[s] for s in ids], dtype=torch.int32)
+        return t.to(device=device) if device is not None else t
+
+    def prepare_step(
+        self,
+        seq_ids: Sequence[int],
+        num_new_tokens: int = 1,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        """Allocate slots for num_new_tokens per sequence and stage GPU metadata for the forward pass."""
+        ids = [int(s) for s in seq_ids]
+        self._active_seq_ids = ids
+        all_slots: list[int] = []
+        for sid in ids:
+            all_slots.extend(self.append_slots(sid, num_new_tokens))
+        dev = device
+        if dev is None and self.layers and self.layers[0].is_initialized:
+            dev = self.layers[0].device
+        self._gpu_slot_mapping = torch.tensor(all_slots, dtype=torch.int32, device=dev)
+        self._gpu_block_tables = self.block_tables_tensor(ids, device=dev)
+        self._gpu_seq_lens = self.seq_lens_tensor(ids, device=dev)
+        self._step_post_max_len = max((self._seq_lens[s] for s in ids), default=0)
+        self._step_prepared = True
+        return self._gpu_slot_mapping
+
+    def prepare_static_decode_buffers(
+        self,
+        batch_size: int,
+        max_blocks_per_seq: int,
+        device: torch.device | str,
+    ) -> None:
+        """Allocate static-address GPU buffers for CUDA-Graph-safe T=1 paged decode."""
+        dev = torch.device(device)
+        with torch.inference_mode(False):
+            self._gpu_block_tables = torch.zeros((batch_size, max_blocks_per_seq), dtype=torch.int32, device=dev)
+            self._gpu_seq_lens = torch.zeros((batch_size,), dtype=torch.int32, device=dev)
+            self._gpu_slot_mapping = torch.zeros((batch_size,), dtype=torch.int32, device=dev)
+        if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "mark_static_address"):
+            torch._dynamo.mark_static_address(self._gpu_block_tables)
+            torch._dynamo.mark_static_address(self._gpu_seq_lens)
+            torch._dynamo.mark_static_address(self._gpu_slot_mapping)
+        self._static_decode_mode = True
+
+    def step_decode_static(self, seq_ids: Sequence[int]) -> None:
+        """Advance each sequence by 1 token and copy updated metadata into static GPU buffers (pre-graph-replay)."""
+        if not self._static_decode_mode or self._gpu_block_tables is None:
+            raise RuntimeError("Call prepare_static_decode_buffers() before step_decode_static()")
+        ids = [int(s) for s in seq_ids]
+        B, max_blocks = self._gpu_block_tables.shape
+        if len(ids) != B:
+            raise ValueError(f"Expected {B} seq_ids for static decode, got {len(ids)}")
+        self._active_seq_ids = ids
+        slots = [self.append_slots(sid, 1)[0] for sid in ids]
+        bt_cpu = self.block_tables_tensor(ids, max_blocks=max_blocks)
+        lens_cpu = self.seq_lens_tensor(ids)
+        slots_cpu = torch.tensor(slots, dtype=torch.int32)
+        self._gpu_block_tables.copy_(bt_cpu, non_blocking=True)
+        self._gpu_seq_lens.copy_(lens_cpu, non_blocking=True)
+        self._gpu_slot_mapping.copy_(slots_cpu, non_blocking=True)
+        self._step_post_max_len = max((self._seq_lens[s] for s in ids), default=0)
+        for layer in self.layers:
+            layer._layer_seq_len = self._step_post_max_len
+
+    def end_static_decode_mode(self) -> None:
+        self._static_decode_mode = False
+        self._step_prepared = False
+
+    def attach_to_model(self, model: nn.Module) -> None:
+        """Attach this PagedKVCache to a Hugging Face model for zero-copy Triton PagedAttention decode."""
+        _register_hf_flash_decode_attention()
+        cfg = getattr(model, "config", None)
+        if cfg is not None:
+            self._prev_attn_impl = getattr(cfg, "_attn_implementation", None)
+            cfg._attn_implementation = "w4a16_flash_decode"
+            cfg._w4a16_paged_cache = self
+
+    def detach_from_model(self, model: nn.Module) -> None:
+        cfg = getattr(model, "config", None)
+        if cfg is not None:
+            if getattr(cfg, "_w4a16_paged_cache", None) is self:
+                delattr(cfg, "_w4a16_paged_cache")
+            if self._prev_attn_impl is not None:
+                cfg._attn_implementation = self._prev_attn_impl
+
+    def utilization(self) -> dict[str, int | float]:
+        used = self.num_blocks - len(self._free_blocks)
+        shared = sum(1 for rc in self._ref_counts if rc > 1)
+        total_refs = sum(self._ref_counts)
+        total_tokens = sum(self._seq_lens.values())
+        return {
+            "num_blocks": self.num_blocks,
+            "used_blocks": used,
+            "free_blocks": len(self._free_blocks),
+            "shared_blocks": shared,
+            "total_ref_blocks": total_refs,
+            "utilization_pct": round(100.0 * used / self.num_blocks, 2) if self.num_blocks > 0 else 0.0,
+            "active_seqs": len(self._seq_block_tables),
+            "total_tokens": total_tokens,
+        }
+
+    def vram_bytes(self) -> int:
+        return sum(layer.memory_bytes() for layer in self.layers)
+
+    def memory_bytes(self) -> int:
+        return self.vram_bytes()
+
+    def active_vram_bytes(self) -> int:
+        used = self.num_blocks - len(self._free_blocks)
+        return used * sum(layer.block_bytes() for layer in self.layers)
+
+    def fp16_static_equivalent_bytes(self, max_cache_len: int, num_seqs: int | None = None) -> int:
+        nseq = len(self._seq_block_tables) if num_seqs is None else int(num_seqs)
+        total = 0
+        for layer in self.layers:
+            if layer.is_initialized:
+                total += 2 * nseq * layer.num_kv_heads * int(max_cache_len) * layer.head_dim * layer.k_pool.element_size()
+        return total
+
+    def reset(self) -> None:
+        for layer in self.layers:
+            layer.reset()
+        self._free_blocks = list(range(self.num_blocks - 1, -1, -1))
+        self._ref_counts = [0] * self.num_blocks
+        self._seq_block_tables.clear()
+        self._seq_lens.clear()
+        self._active_seq_ids.clear()
+        self._step_prepared = False
+        self._step_post_max_len = 0
+        self._static_decode_mode = False
+
+
 def _cache_memory_bytes(cache) -> int:
     """Return total allocated KV tensor bytes for an Int8StaticCache or HF StaticCache."""
     if hasattr(cache, "memory_bytes"):
@@ -8102,6 +9152,8 @@ __all__ = [
     "triton_flash_decode_attn",
     "triton_int8_flash_decode_attn",
     "triton_int4_flash_decode_attn",
+    "triton_paged_decode_attn",
+    "triton_paged_kv_scatter",
     "W4A16RMSNorm",
     "W4A16Linear",
     "W4A16SwiGLU",
@@ -8120,5 +9172,7 @@ __all__ = [
     "Int4StaticLayer",
     "Int4StaticCache",
     "Int4StaticKVCache",
+    "PagedKVLayer",
+    "PagedKVCache",
     "CUDAGraphDecoder",
 ]
