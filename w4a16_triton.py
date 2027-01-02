@@ -51,7 +51,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "2.9.0"
+__version__ = "2.10.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -13832,6 +13832,10 @@ class RequestState:
     finished_at: float | None = None
     generator: torch.Generator | None = None
     _logits_processors: list[Callable[[list[int], torch.Tensor], torch.Tensor]] = _field(default_factory=list)
+    emitted_text: str = ""
+    streaming: bool = False
+    stream_queue: Any = None
+    stream_callback: Callable[["StreamToken"], None] | None = None
 
 
 @_dataclass
@@ -13844,6 +13848,28 @@ class StepOutput:
     generated_tokens: int = 0
     cached_prompt_tokens: int = 0
     prompt_tokens: int = 0
+
+
+@_dataclass
+class StreamToken:
+    """One token-by-token streaming event from ContinuousBatchingEngine.
+
+    Yielded immediately after each decode (or final prefill) step. ``text_delta``
+    is the incremental UTF-8-safe text piece for this token (empty while a
+    multi-byte codepoint is still incomplete). ``ttft_ms`` is populated from the
+    first generated token onward; ``tok_per_sec`` is populated on the final event.
+    """
+    request_id: str
+    token_id: int | None
+    text_delta: str = ""
+    finished: bool = False
+    finish_reason: str | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_prompt_tokens: int = 0
+    ttft_ms: float | None = None
+    tok_per_sec: float | None = None
+    generated_ids: list[int] = _field(default_factory=list)
 
 
 @_dataclass
@@ -14258,6 +14284,41 @@ class PagedCUDAGraphPool:
         self._graph_pool = None
 
 
+def incremental_decode_delta(
+    tokenizer,
+    generated_ids: Sequence[int],
+    emitted_text: str,
+    *,
+    finished: bool = False,
+) -> tuple[str, str]:
+    """Return ``(text_delta, new_emitted_text)`` without emitting incomplete UTF-8.
+
+    Holds back a trailing U+FFFD replacement character until the tokenizer has
+    assembled a complete codepoint, unless ``finished`` is True.
+    """
+    if tokenizer is None or not hasattr(tokenizer, "decode"):
+        return "", emitted_text
+    ids = [int(t) for t in generated_ids]
+    try:
+        decoded = tokenizer.decode(ids, skip_special_tokens=True)
+    except TypeError:
+        try:
+            decoded = tokenizer.decode(ids)
+        except Exception:
+            return "", emitted_text
+    except Exception:
+        return "", emitted_text
+    if not isinstance(decoded, str):
+        decoded = str(decoded)
+    if (not finished) and decoded.endswith("\ufffd"):
+        return "", emitted_text
+    if decoded.startswith(emitted_text):
+        return decoded[len(emitted_text):], decoded
+    if len(decoded) >= len(emitted_text):
+        return decoded[len(emitted_text):], decoded
+    return "", decoded
+
+
 class ContinuousBatchingEngine:
     """Iteration-level continuous batching engine powered by PagedKVCache + Triton PagedAttention.
 
@@ -14267,6 +14328,7 @@ class ContinuousBatchingEngine:
       - Dynamic B-wide batched decode across mixed-length active sequences
       - Immediate KV block release on request completion or abort_request()
       - Full support for fp16, bf16, int8, and int4 paged KV caches
+      - Token-by-token streaming via generate_stream() / submit_streaming()
     """
 
     def __init__(
@@ -14452,6 +14514,107 @@ class ContinuousBatchingEngine:
         self._total_prompt_tokens += len(pids)
         return request_id
 
+    def submit_streaming(
+        self,
+        prompt_ids: Sequence[int],
+        sampling_params: SamplingParams | None = None,
+        request_id: str | None = None,
+        callback: Callable[[StreamToken], None] | None = None,
+    ) -> str:
+        """Enqueue a streaming request and return its request_id.
+
+        Each decoded token is pushed to an internal queue immediately after the
+        decode step that produced it. Consume events with ``iter_stream_tokens``
+        or the optional ``callback``. Call ``step()`` (or let a worker thread do
+        so) to advance generation. ``generate_stream()`` is the synchronous
+        convenience wrapper that drives ``step()`` itself.
+        """
+        import queue as _queue
+
+        rid = self.add_request(prompt_ids, sampling_params=sampling_params, request_id=request_id)
+        req = self._requests[rid]
+        req.streaming = True
+        req.stream_queue = _queue.Queue()
+        req.stream_callback = callback
+        req.emitted_text = ""
+        return rid
+
+    def iter_stream_tokens(self, request_id: str, *, timeout: float | None = None) -> Iterator[StreamToken]:
+        """Yield StreamToken events for a request submitted via submit_streaming()."""
+        import queue as _queue
+
+        req = self._requests.get(request_id)
+        if req is None or req.stream_queue is None:
+            raise KeyError(f"No streaming request {request_id!r}")
+        completed = False
+        try:
+            while True:
+                try:
+                    ev = req.stream_queue.get(timeout=timeout) if timeout is not None else req.stream_queue.get()
+                except _queue.Empty:
+                    if req.status in ("finished", "aborted"):
+                        return
+                    continue
+                yield ev
+                if ev.finished:
+                    completed = True
+                    return
+        finally:
+            if not completed:
+                self.abort_request(request_id)
+
+    def generate_stream(
+        self,
+        prompt_ids: Sequence[int],
+        sampling_params: SamplingParams | None = None,
+        request_id: str | None = None,
+        *,
+        drive: bool = True,
+    ) -> Iterator[StreamToken]:
+        """Yield each decoded token immediately after the decode step that produced it.
+
+        Does **not** buffer until EOS. Closing the generator early (client
+        disconnect / cancellation) aborts the request and frees its KV blocks.
+        """
+        import queue as _queue
+
+        rid = self.submit_streaming(prompt_ids, sampling_params=sampling_params, request_id=request_id)
+        req = self._requests[rid]
+        q = req.stream_queue
+        completed = False
+        try:
+            if not drive:
+                for ev in self.iter_stream_tokens(rid):
+                    yield ev
+                    if ev.finished:
+                        completed = True
+                        return
+                return
+            while True:
+                drained = False
+                while True:
+                    try:
+                        ev = q.get_nowait()
+                    except _queue.Empty:
+                        break
+                    drained = True
+                    yield ev
+                    if ev.finished:
+                        completed = True
+                        return
+                live = self._requests.get(rid)
+                if live is not None and live.status in ("finished", "aborted") and q.empty():
+                    completed = True
+                    return
+                if self.has_unfinished_requests():
+                    self.step()
+                elif not drained:
+                    completed = True
+                    return
+        finally:
+            if not completed:
+                self.abort_request(rid)
+
     def abort_request(self, request_id: str) -> bool:
         """Abort a waiting or active request, immediately releasing its KV blocks."""
         import time as _time
@@ -14470,6 +14633,7 @@ class ContinuousBatchingEngine:
         req.finish_reason = "abort"
         req.finished_at = _time.perf_counter()
         self._aborted_count += 1
+        self._publish_stream_terminal(req, finish_reason="abort")
         return True
 
     def has_unfinished_requests(self) -> bool:
@@ -14630,6 +14794,8 @@ class ContinuousBatchingEngine:
                 text = None
         ttft = (req.first_token_at - req.created_at) if req.first_token_at is not None else 0.0
         total_t = max(0.0, req.finished_at - req.created_at)
+        if req.streaming and reason == "length" and not req.generated_ids:
+            self._publish_stream_terminal(req, finish_reason=reason)
         self._finished_outputs[req.request_id] = GenerationOutput(
             request_id=req.request_id,
             prompt_ids=list(req.prompt_ids),
@@ -14926,7 +15092,98 @@ class ContinuousBatchingEngine:
                             )
                         )
 
+        for so in outputs:
+            self._publish_from_step(so)
+
         return outputs
+
+    def _stream_metrics(self, req: RequestState, *, finished: bool) -> tuple[float | None, float | None]:
+        import time as _time
+
+        ttft_ms = None
+        if req.first_token_at is not None:
+            ttft_ms = max(0.0, (req.first_token_at - req.created_at) * 1000.0)
+        tok_per_sec = None
+        if finished:
+            end = req.finished_at if req.finished_at is not None else _time.perf_counter()
+            total_s = max(0.0, end - req.created_at)
+            n_comp = len(req.generated_ids)
+            tok_per_sec = (n_comp / total_s) if total_s > 0.0 else 0.0
+        return ttft_ms, tok_per_sec
+
+    def _text_ids_for_stream(self, req: RequestState, *, finished: bool, finish_reason: str | None) -> list[int]:
+        ids = list(req.generated_ids)
+        if finished and finish_reason == "stop" and ids and ids[-1] in self.eos_token_ids:
+            ids = ids[:-1]
+        elif ids and ids[-1] in self.eos_token_ids and not req.sampling_params.ignore_eos:
+            ids = ids[:-1]
+        return ids
+
+    def _publish_stream_event(self, req: RequestState, event: StreamToken) -> None:
+        if not req.streaming:
+            return
+        if req.stream_callback is not None:
+            try:
+                req.stream_callback(event)
+            except Exception:
+                pass
+        if req.stream_queue is not None:
+            req.stream_queue.put(event)
+
+    def _publish_from_step(self, so: StepOutput) -> None:
+        req = self._requests.get(so.request_id)
+        if req is None or not req.streaming:
+            return
+        text_ids = self._text_ids_for_stream(req, finished=so.finished, finish_reason=so.finish_reason)
+        delta, req.emitted_text = incremental_decode_delta(
+            self.tokenizer,
+            text_ids,
+            req.emitted_text,
+            finished=so.finished,
+        )
+        ttft_ms, tok_per_sec = self._stream_metrics(req, finished=so.finished)
+        event = StreamToken(
+            request_id=req.request_id,
+            token_id=so.token_id,
+            text_delta=delta,
+            finished=so.finished,
+            finish_reason=so.finish_reason,
+            prompt_tokens=len(req.prompt_ids),
+            completion_tokens=len(req.generated_ids),
+            cached_prompt_tokens=req.cached_prompt_tokens,
+            ttft_ms=ttft_ms,
+            tok_per_sec=tok_per_sec,
+            generated_ids=list(req.generated_ids),
+        )
+        self._publish_stream_event(req, event)
+
+    def _publish_stream_terminal(self, req: RequestState, *, finish_reason: str) -> None:
+        if not req.streaming:
+            return
+        if finish_reason != "abort" and req.generated_ids:
+            return
+        text_ids = self._text_ids_for_stream(req, finished=True, finish_reason=finish_reason)
+        delta, req.emitted_text = incremental_decode_delta(
+            self.tokenizer,
+            text_ids,
+            req.emitted_text,
+            finished=True,
+        )
+        ttft_ms, tok_per_sec = self._stream_metrics(req, finished=True)
+        event = StreamToken(
+            request_id=req.request_id,
+            token_id=None,
+            text_delta=delta,
+            finished=True,
+            finish_reason=finish_reason,
+            prompt_tokens=len(req.prompt_ids),
+            completion_tokens=len(req.generated_ids),
+            cached_prompt_tokens=req.cached_prompt_tokens,
+            ttft_ms=ttft_ms,
+            tok_per_sec=tok_per_sec,
+            generated_ids=list(req.generated_ids),
+        )
+        self._publish_stream_event(req, event)
 
     def generate_batch(
         self,
@@ -15086,6 +15343,8 @@ __all__ = [
     "SamplingParams",
     "RequestState",
     "StepOutput",
+    "StreamToken",
+    "incremental_decode_delta",
     "GenerationOutput",
     "EngineStats",
     "default_cuda_graph_buckets",

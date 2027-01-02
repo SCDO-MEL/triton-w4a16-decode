@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "2.9.0"
+    assert w4.__version__ == "2.10.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "2.9.0"
+    assert w4.__version__ == "2.10.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3873,7 +3873,7 @@ def test_v210_int8_flash_decode_validation_and_bench_cli():
 
 
 def test_v220_version_and_exports():
-    assert w4.__version__ == "2.9.0"
+    assert w4.__version__ == "2.10.0"
     assert hasattr(w4, "Int4StaticLayer")
     assert hasattr(w4, "Int4StaticCache")
     assert hasattr(w4, "Int4StaticKVCache")
@@ -4185,7 +4185,7 @@ def test_v230_paged_decode_validation_and_bench_cli():
     assert "Triton Paged (us)" in md and "14.01x" in md
     rep = w4a16_bench.build_json_report({"gpu": "test"}, [], paged_decode_rows=sample)
     assert "paged_decode_results" in rep and len(rep["paged_decode_results"]) == 1
-    assert w4.__version__ == "2.9.0"
+    assert w4.__version__ == "2.10.0"
 
 
 # ---------------------------------------------------------------------------
@@ -4589,7 +4589,7 @@ def test_serve_and_bench_v250_speculative_cli_and_report():
     assert "code_refactor" in md and "2.07x" in md and "128/128" in md
     rep = wb.build_json_report({"version": w4.__version__}, [], speculative_rows=rows)
     assert "speculative_results" in rep and len(rep["speculative_results"]) == 1
-    assert w4.__version__ == "2.9.0"
+    assert w4.__version__ == "2.10.0"
 
 
 # ---------------------------------------------------------------------------
@@ -5405,7 +5405,7 @@ def test_v280_serve_response_format_and_bench_cli():
     assert "8/8" in md and "4/4" in md and "312.50" in md
     rep = wb.build_json_report({"version": w4.__version__}, [], structured_json_rows=sj_rows)
     assert "structured_json_results" in rep and len(rep["structured_json_results"]) == 1
-    assert w4.__version__ == "2.9.0"
+    assert w4.__version__ == "2.10.0"
 
 
 def test_v280_serve_http_response_format_200_and_400():
@@ -5870,3 +5870,389 @@ def test_serve_multi_lora_http_endpoints(tmp_path):
         server.shutdown()
         server.server_close()
         eng.close()
+
+
+# ---------------------------------------------------------------------------
+# v2.10.0: True token-by-token streaming + OpenAI SSE
+# ---------------------------------------------------------------------------
+
+class _StreamTok:
+    eos_token_id = 2
+
+    def __call__(self, text, return_tensors="pt"):
+        ids = [3 + (ord(c) % 50) for c in text][:36] or [5]
+        return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+
+    def decode(self, ids, skip_special_tokens=True):
+        out = []
+        for i in ids:
+            t = int(i)
+            if skip_special_tokens and t in (0, 2):
+                continue
+            out.append(f"t{t}")
+        return " ".join(out)
+
+
+class _Utf8HoldTok:
+    """Tokenizer whose first generated piece is an incomplete UTF-8 sequence for '你'."""
+
+    eos_token_id = 2
+    _pieces = {
+        10: b"\xe4\xbd",
+        11: b"\xa0",
+        12: b"!",
+    }
+
+    def decode(self, ids, skip_special_tokens=True):
+        raw = b"".join(self._pieces.get(int(i), b"") for i in ids)
+        return raw.decode("utf-8", errors="replace")
+
+
+def test_v2100_incremental_decode_holds_incomplete_utf8():
+    tok = _Utf8HoldTok()
+    delta, emitted = w4.incremental_decode_delta(tok, [10], "", finished=False)
+    assert delta == ""
+    assert emitted == ""
+    delta, emitted = w4.incremental_decode_delta(tok, [10, 11], emitted, finished=False)
+    assert delta == "你"
+    assert "\ufffd" not in delta
+    delta, emitted = w4.incremental_decode_delta(tok, [10, 11, 12], emitted, finished=True)
+    assert delta == "!"
+    assert emitted == "你!"
+
+
+@pytest.mark.parametrize("kv_dtype", ["fp16", "int4"])
+def test_v2100_cb_generate_stream_matches_non_streaming(kv_dtype):
+    """Streamed tokens concatenate identically to generate_batch, with 0 leaked KV blocks."""
+    model = _TinyPagedMockModel(vocab_size=64, num_layers=2, num_kv_heads=2, head_dim=16)
+    tok = _StreamTok()
+    prompt = list(range(10, 28))
+    params = w4.SamplingParams(max_new_tokens=8, temperature=0.0, ignore_eos=True)
+
+    with w4.ContinuousBatchingEngine(
+        model, tok, max_batch_size=2, max_num_blocks=64, block_size=16,
+        kv_cache_dtype=kv_dtype, enable_prefix_caching=True, prefill_chunk_size=16,
+        eos_token_id=2,
+    ) as eng:
+        ref = eng.generate_batch([prompt], sampling_params=params)[0]
+        events = list(eng.generate_stream(prompt, sampling_params=params))
+        token_events = [e for e in events if e.token_id is not None]
+        streamed_ids = [e.token_id for e in token_events]
+        assert streamed_ids == ref.generated_ids
+        assert "".join(e.text_delta for e in events) == tok.decode(ref.generated_ids, skip_special_tokens=True)
+        assert events[-1].finished is True
+        assert events[-1].finish_reason in ("stop", "length")
+        assert events[-1].prompt_tokens == len(prompt)
+        assert events[-1].completion_tokens == len(ref.generated_ids)
+        assert events[0].ttft_ms is not None and events[0].ttft_ms >= 0.0
+        assert events[-1].tok_per_sec is not None and events[-1].tok_per_sec >= 0.0
+        # Tokens must arrive as separate events, not one buffered payload.
+        assert len(token_events) == len(ref.generated_ids)
+        assert all(not e.finished for e in token_events[:-1])
+        st = eng.stats()
+        assert st.kv_blocks_used == 0
+        assert st.active_requests == 0
+
+
+def test_v2100_cb_stream_early_cancel_frees_kv_blocks():
+    """Aborting a streaming request mid-generation frees 100% of its KV blocks."""
+    model = _TinyPagedMockModel(vocab_size=64, num_layers=2, num_kv_heads=2, head_dim=16)
+    tok = _StreamTok()
+    prompt = list(range(8, 40))
+    params = w4.SamplingParams(max_new_tokens=24, temperature=0.0, ignore_eos=True)
+
+    with w4.ContinuousBatchingEngine(
+        model, tok, max_batch_size=2, max_num_blocks=64, block_size=16,
+        kv_cache_dtype="fp16", enable_prefix_caching=True, eos_token_id=2,
+    ) as eng:
+        gen = eng.generate_stream(prompt, sampling_params=params)
+        first = next(gen)
+        assert first.token_id is not None
+        assert eng.stats().kv_blocks_used > 0
+        gen.close()
+        st = eng.stats()
+        assert st.kv_blocks_used == 0
+        assert st.active_requests == 0
+        assert st.aborted_requests >= 1
+
+        # submit_streaming + abort_request also releases blocks immediately
+        rid = eng.submit_streaming(prompt, sampling_params=params)
+        eng.step()
+        assert eng.stats().kv_blocks_used > 0
+        assert eng.abort_request(rid) is True
+        assert eng.stats().kv_blocks_used == 0
+
+
+def test_v2100_cb_stream_multi_lora_and_prefix_cache():
+    """Streaming with Multi-LoRA matches non-streaming output and reuses adapter-isolated prefixes."""
+    from types import SimpleNamespace
+
+    class _TinyLoRACausalLM(nn.Module):
+        def __init__(self, vocab=64, hidden=32):
+            super().__init__()
+            self.config = SimpleNamespace(
+                num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
+                head_dim=16, hidden_size=hidden, vocab_size=vocab, eos_token_id=0,
+            )
+            self.embed = nn.Embedding(vocab, hidden)
+            self.q_proj = w4.W4A16Linear.from_linear(nn.Linear(hidden, hidden, bias=False), group_size=32)
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+        def forward(self, input_ids, position_ids=None, cache_position=None, use_cache=True, past_key_values=None, **kw):
+            B, S = input_ids.shape
+            h = self.embed(input_ids).to(torch.float16)
+            h = self.q_proj(h)
+            if past_key_values is not None and isinstance(past_key_values, w4.PagedKVCache):
+                k = h.view(B, S, 2, 16).transpose(1, 2)
+                v = k.clone()
+                kc, _vc = past_key_values.layers[0].update(k, v)
+                ctx = kc.mean(dim=2).reshape(B, 1, -1).to(h.dtype)
+                h = h + 0.25 * ctx
+            logits = self.lm_head(h.float())
+            return SimpleNamespace(logits=logits, past_key_values=past_key_values)
+
+    torch.manual_seed(123)
+    mdl = _TinyLoRACausalLM()
+    lm = w4.attach_lora_manager(mdl)
+    ad_a = w4.LoRAAdapter.random_for_model(mdl, "adapter_a", rank=4, alpha=16.0, target_modules=("q_proj",), seed=11, init_scale=0.35)
+    lm.register_adapter(ad_a)
+    prompt = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+    tok = _StreamTok()
+    tok.eos_token_id = 0
+
+    eng = w4.ContinuousBatchingEngine(
+        mdl, tok, max_batch_size=2, max_num_blocks=64, block_size=16,
+        enable_prefix_caching=True, eos_token_id=0, lora_manager=lm,
+    )
+    try:
+        params = w4.SamplingParams(max_new_tokens=6, temperature=0.0, ignore_eos=True, lora_id="adapter_a")
+        ref = eng.generate_batch([prompt], sampling_params=params)[0]
+        streamed = list(eng.generate_stream(prompt, sampling_params=params))
+        streamed_ids = [e.token_id for e in streamed if e.token_id is not None]
+        assert streamed_ids == ref.generated_ids
+        # Second identical adapter_a stream should hit the isolated CoW prefix (16 tokens).
+        streamed2 = list(eng.generate_stream(prompt, sampling_params=params))
+        assert streamed2[-1].cached_prompt_tokens == 16
+        base_params = w4.SamplingParams(max_new_tokens=6, temperature=0.0, ignore_eos=True, lora_id=None)
+        base_stream = list(eng.generate_stream(prompt, sampling_params=base_params))
+        assert base_stream[-1].cached_prompt_tokens == 0
+        assert eng.stats().kv_blocks_used == 0
+    finally:
+        eng.close()
+
+
+def test_v2100_serve_openai_sse_stream_include_usage_and_lora(tmp_path):
+    """HTTP stream:true returns OpenAI SSE chunks, usage, [DONE], X-Accel-Buffering, and lora_id routing."""
+    import threading
+    import urllib.request
+    import w4a16_serve as w4_serve
+    from types import SimpleNamespace
+
+    class _TinyServeLM(nn.Module):
+        def __init__(self, vocab=64, hidden=32):
+            super().__init__()
+            self.config = SimpleNamespace(
+                num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
+                head_dim=16, hidden_size=hidden, vocab_size=vocab, eos_token_id=2,
+            )
+            self.embed = nn.Embedding(vocab, hidden)
+            self.q_proj = w4.W4A16Linear.from_linear(nn.Linear(hidden, hidden, bias=False), group_size=32)
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+        def forward(self, input_ids, position_ids=None, cache_position=None, use_cache=True, past_key_values=None, **kw):
+            B, S = input_ids.shape
+            h = self.embed(input_ids).to(torch.float16)
+            h = self.q_proj(h)
+            if past_key_values is not None and isinstance(past_key_values, w4.PagedKVCache):
+                k = h.view(B, S, 2, 16).transpose(1, 2)
+                kc, _vc = past_key_values.layers[0].update(k, k.clone())
+                ctx = kc.mean(dim=2).reshape(B, 1, -1).to(h.dtype)
+                h = h + 0.25 * ctx
+            logits = self.lm_head(h.float())
+            return SimpleNamespace(logits=logits, past_key_values=past_key_values)
+
+    torch.manual_seed(7)
+    mdl = _TinyServeLM()
+    lm = w4.attach_lora_manager(mdl)
+    adapter = w4.LoRAAdapter.random_for_model(mdl, "alpha", rank=4, alpha=16.0, target_modules=("q_proj",), seed=3, init_scale=0.4)
+    adapter_dir = tmp_path / "alpha"
+    adapter.save_peft_dir(str(adapter_dir))
+
+    fake_dec = SimpleNamespace(
+        model=mdl, device=torch.device("cpu"), kv_cache_dtype="fp16",
+        kv_quant_mode="asymmetric", kv_group_size=None, max_cache_len=128,
+    )
+    eng = w4_serve.W4A16ServerEngine(
+        decoder=fake_dec,
+        tokenizer=_StreamTok(),
+        model_name="base-tiny",
+        paged_continuous_batching=True,
+        max_batch_size=4,
+        max_num_blocks=64,
+        cb_cuda_graph=False,
+        lora_adapters={"alpha": str(adapter_dir)},
+    )
+    server = w4_serve.create_server(eng, host="127.0.0.1", port=0, quiet=True)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    def _post_sse(payload):
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        frames = []
+        arrival = []
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            assert resp.status == 200
+            ctype = resp.headers.get("Content-Type", "")
+            assert "text/event-stream" in ctype
+            assert "utf-8" in ctype.lower()
+            assert resp.headers.get("Cache-Control") == "no-cache"
+            assert resp.headers.get("X-Accel-Buffering") == "no"
+            saw_done = False
+            for raw in resp:
+                line = raw.decode("utf-8").strip()
+                if not line.startswith("data: "):
+                    continue
+                arrival.append(line)
+                if line == "data: [DONE]":
+                    saw_done = True
+                    break
+                frames.append(json.loads(line[6:]))
+        return frames, saw_done, arrival
+
+    try:
+        frames, saw_done, arrival = _post_sse({
+            "model": "base-tiny",
+            "messages": [{"role": "user", "content": "hello stream"}],
+            "max_tokens": 6,
+            "temperature": 0.0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        })
+        assert saw_done
+        assert arrival[-1] == "data: [DONE]"
+        assert frames[0]["object"] == "chat.completion.chunk"
+        assert frames[0]["choices"][0]["delta"] == {"role": "assistant", "content": ""}
+        assert frames[0]["choices"][0]["finish_reason"] is None
+        content_frames = [
+            f for f in frames
+            if f.get("choices") and f["choices"][0].get("delta", {}).get("content")
+        ]
+        assert len(content_frames) >= 2, "tokens must arrive incrementally, not as one buffered chunk"
+        # Role chunk must be a distinct earlier SSE event than the first content delta.
+        assert arrival[0].startswith("data: ")
+        assert json.loads(arrival[0][6:])["choices"][0]["delta"].get("role") == "assistant"
+        finish_frames = [
+            f for f in frames
+            if f.get("choices") and f["choices"][0].get("finish_reason") in ("stop", "length")
+        ]
+        assert finish_frames, frames
+        usage_frames = [f for f in frames if f.get("choices") == [] and "usage" in f]
+        assert len(usage_frames) == 1
+        usage = usage_frames[0]["usage"]
+        assert usage["completion_tokens"] >= 1
+        assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
+        streamed_text = "".join(f["choices"][0]["delta"]["content"] for f in content_frames)
+
+        # Non-streaming parity
+        body = json.dumps({
+            "model": "base-tiny",
+            "messages": [{"role": "user", "content": "hello stream"}],
+            "max_tokens": 6,
+            "temperature": 0.0,
+            "stream": False,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            ns = json.loads(resp.read().decode("utf-8"))
+        assert ns["choices"][0]["message"]["content"] == streamed_text
+
+        # Explicit lora_id and model:base:lora_id both route to the adapter
+        for payload in (
+            {"model": "base-tiny", "lora_id": "alpha", "messages": [{"role": "user", "content": "hello stream"}],
+             "max_tokens": 4, "temperature": 0.0, "stream": True},
+            {"model": "base-tiny:alpha", "messages": [{"role": "user", "content": "hello stream"}],
+             "max_tokens": 4, "temperature": 0.0, "stream": True},
+        ):
+            lframes, lsaw, _ = _post_sse(payload)
+            assert lsaw
+            assert lframes[0]["choices"][0]["delta"].get("role") == "assistant"
+            assert any(f.get("choices") and f["choices"][0].get("delta", {}).get("content") for f in lframes)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as r:
+            health = json.loads(r.read().decode("utf-8"))
+        assert health["kv_blocks_used"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        eng.close()
+        t.join(timeout=5)
+
+
+def test_v2100_serve_sse_client_disconnect_frees_kv_blocks():
+    """HTTP client disconnect mid-stream cancels generation and frees paged KV blocks."""
+    import http.client
+    import threading
+    import time
+    import w4a16_serve as w4_serve
+    from types import SimpleNamespace
+
+    model = _TinyPagedMockModel(vocab_size=64, num_layers=2, num_kv_heads=2, head_dim=16)
+    fake_dec = SimpleNamespace(
+        model=model, device=torch.device("cpu"), kv_cache_dtype="fp16",
+        kv_quant_mode="asymmetric", kv_group_size=None, max_cache_len=256,
+    )
+    eng = w4_serve.W4A16ServerEngine(
+        decoder=fake_dec,
+        tokenizer=_StreamTok(),
+        model_name="tiny-mock",
+        paged_continuous_batching=True,
+        max_batch_size=2,
+        max_num_blocks=64,
+        cb_cuda_graph=False,
+    )
+    server = w4_serve.create_server(eng, host="127.0.0.1", port=0, quiet=True)
+    port = server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        payload = json.dumps({
+            "messages": [{"role": "user", "content": "disconnect me please"}],
+            "max_tokens": 32,
+            "temperature": 0.0,
+            "stream": True,
+        })
+        conn.request("POST", "/v1/chat/completions", body=payload, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        # Read the role chunk, then drop the connection while tokens are still generating.
+        _ = resp.readline()
+        resp.close()
+        conn.close()
+
+        deadline = time.perf_counter() + 3.0
+        health = {}
+        while time.perf_counter() < deadline:
+            health = eng.health_info()
+            if health.get("kv_blocks_used", 1) == 0 and health.get("active_requests", 1) == 0:
+                break
+            time.sleep(0.02)
+        assert health.get("kv_blocks_used") == 0, health
+        assert eng.metrics_info()["cancelled_requests_total"] >= 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        eng.close()
+        th.join(timeout=5)

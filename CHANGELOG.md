@@ -2,6 +2,18 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.10.0 (2027-01-02)
+
+- **True Token-by-Token Streaming in `ContinuousBatchingEngine` (`generate_stream`, `submit_streaming`, `iter_stream_tokens`, `StreamToken`)**:
+  - Yields each decoded token ID and UTF-8-safe incremental `text_delta` immediately after the decode (or final prefill) step that produced it, with no buffering until EOS.
+  - Works with base W4A16 models and Multi-LoRA (`SamplingParams.lora_id`), adapter-isolated CoW prefix caching (`namespace=lora_id`), `PagedCUDAGraphPool` multi-bucket decode, and `fp16` / `int4` paged KV caches.
+  - Tracks exact `ttft_ms`, `prompt_tokens`, `completion_tokens`, and `tok_per_sec` on stream events. Closing the generator or calling `abort_request()` immediately frees the request's KV blocks (0 leaked blocks on EOS, `max_tokens`, and mid-stream cancellation).
+- **OpenAI SSE Streaming (`stream: true`) in `w4a16-serve`**:
+  - `POST /v1/chat/completions` and `POST /v1/completions` emit `text/event-stream; charset=utf-8` with `Cache-Control: no-cache` and `X-Accel-Buffering: no`.
+  - Chat streams start with the OpenAI role chunk, then `delta.content` pieces as tokens arrive (holding back incomplete multi-byte UTF-8), then a final `finish_reason` of `"stop"` or `"length"`. `stream_options.include_usage` emits the standard usage chunk (`choices: []`) before `data: [DONE]`.
+  - Streaming requests accept LoRA via `model: "<base>:<lora_id>"` or an explicit `lora_id` field. HTTP client disconnect mid-stream cancels generation and frees KV blocks.
+- **Validation**: **180/180** CPU tests (`pytest tests/test_cpu.py`).
+
 ## v2.9.0 (2027-01-02)
 
 - **Multi-LoRA Concurrent Serving on W4A16 (`LoRAAdapter`, `LoRAManager`, `attach_lora_manager`)**:

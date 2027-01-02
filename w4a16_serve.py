@@ -652,6 +652,14 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
     if frequency_penalty != frequency_penalty or not (-2.0 <= frequency_penalty <= 2.0):
         raise ValueError(f"'frequency_penalty' must be in [-2.0, 2.0], got {raw_fp!r}")
 
+    raw_lora_id = payload.get("lora_id", None)
+    if raw_lora_id is None or raw_lora_id == "":
+        lora_id = None
+    elif isinstance(raw_lora_id, str):
+        lora_id = raw_lora_id.strip() or None
+    else:
+        raise ValueError("'lora_id' must be a string or null")
+
     raw_stream_opts = payload.get("stream_options")
     if raw_stream_opts is None:
         include_usage = False
@@ -699,6 +707,7 @@ def parse_chat_completion_request(payload: dict, default_model: str) -> dict:
 
     return {
         "model": model,
+        "lora_id": lora_id,
         "messages": messages,
         "stop": stop,
         "tools": tools,
@@ -1431,6 +1440,16 @@ class W4A16ServerEngine:
                 return suffix
         return None
 
+    def resolve_request_lora_id(self, req: dict) -> str | None:
+        """Resolve LoRA from explicit ``lora_id`` or ``model`` (``<base>:<lora_id>`` / adapter name)."""
+        explicit = req.get("lora_id")
+        if explicit is not None and str(explicit).strip() != "":
+            lid = str(explicit).strip()
+            if self._lora_manager is None or not self._lora_manager.has_adapter(lid):
+                raise ValueError(f"Unknown LoRA adapter: {lid!r}")
+            return lid
+        return self.resolve_lora_id(req.get("model"))
+
     def health_info(self) -> dict:
         info = {
             "status": "ok",
@@ -1558,6 +1577,7 @@ class W4A16ServerEngine:
                 self._cb_cond.notify()
             finished_cleanly = False
             try:
+                yield {"type": "start", "prompt_tokens": prompt_tokens}
                 while True:
                     ev = item.out_queue.get()
                     if ev["type"] == "error":
@@ -1594,6 +1614,7 @@ class W4A16ServerEngine:
                 self._queue_cond.notify()
             finished_cleanly = False
             try:
+                yield {"type": "start", "prompt_tokens": prompt_tokens}
                 while True:
                     ev = item.out_queue.get()
                     if ev["type"] == "error":
@@ -1617,6 +1638,8 @@ class W4A16ServerEngine:
         want_logprobs = bool(req.get("logprobs", False))
         top_logprobs = int(req.get("top_logprobs", 0) or 0)
         logprob_entries: list[dict] | None = [] if want_logprobs else None
+
+        yield {"type": "start", "prompt_tokens": prompt_tokens}
 
         with self._metrics_lock:
             self._active_requests += 1
@@ -1660,7 +1683,7 @@ class W4A16ServerEngine:
                     rf_lps = [_rf_proc]
                     sg_kwargs["logits_processors"] = rf_lps
 
-            lora_id_req = self.resolve_lora_id(req.get("model"))
+            lora_id_req = self.resolve_request_lora_id(req)
             use_spec = (
                 self.speculative_ngram
                 and self.max_batch_size == 1
@@ -2507,6 +2530,11 @@ class W4A16ServerEngine:
                         )
                         continue
                     req = it.req
+                    try:
+                        lora_id_req = self.resolve_request_lora_id(req)
+                    except ValueError as exc:
+                        it.out_queue.put({"type": "error", "error": exc})
+                        continue
                     sp = _w4.SamplingParams(
                         max_new_tokens=it.max_new,
                         temperature=float(req.get("temperature", 0.0)),
@@ -2517,7 +2545,7 @@ class W4A16ServerEngine:
                         frequency_penalty=float(req.get("frequency_penalty", 0.0)),
                         seed=req.get("seed"),
                         response_format=req.get("raw_response_format"),
-                        lora_id=self.resolve_lora_id(req.get("model")),
+                        lora_id=lora_id_req,
                     )
                     rid = self._cb_engine.add_request(it.input_ids, sampling_params=sp)
                     self._cb_active_items[rid] = {
@@ -2593,7 +2621,7 @@ class W4A16ServerEngine:
                     if tok_id is not None and not (so.finished and so.finish_reason == "stop" and tok_id in self.eos_token_ids):
                         meta["generated_ids"].append(tok_id)
                         decoded = self.tokenizer.decode(meta["generated_ids"], skip_special_tokens=True)
-                        if not decoded.endswith("�") and len(decoded) > len(meta["emitted_text"]):
+                        if not decoded.endswith("\ufffd") and len(decoded) > len(meta["emitted_text"]):
                             delta = decoded[len(meta["emitted_text"]):]
                             meta["emitted_text"] = decoded
                             safe = it.stop_filter.push(delta)
@@ -2869,6 +2897,7 @@ def create_server(
                     req = parse_completion_request(payload, default_model=engine.model_name)
                 else:
                     req = parse_chat_completion_request(payload, default_model=engine.model_name)
+                engine.resolve_request_lora_id(req)
             except ValueError as exc:
                 self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
                 return
@@ -2988,6 +3017,7 @@ def create_server(
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -3004,6 +3034,8 @@ def create_server(
                         )
 
                     def _handle_event(ev: dict) -> None:
+                        if ev.get("type") == "start":
+                            return
                         if ev["type"] == "tool_calls":
                             deltas = [
                                 {
@@ -3127,6 +3159,7 @@ def create_server(
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Connection", "close")
             self.end_headers()
@@ -3152,6 +3185,8 @@ def create_server(
                 def _emit_multi(idx: int, ev: dict) -> None:
                     nonlocal done_count, prompt_tokens_n, cached_tokens_n, comp_tokens_sum
                     et = ev.get("type")
+                    if et == "start":
+                        return
                     if et == "delta" and ev.get("text"):
                         lp_chunk = (
                             _format_logprobs_payload([ev["logprob_entry"]], completion=is_completion)
