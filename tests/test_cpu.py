@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "2.6.0"
+    assert w4.__version__ == "2.7.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "2.6.0"
+    assert w4.__version__ == "2.7.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3873,7 +3873,7 @@ def test_v210_int8_flash_decode_validation_and_bench_cli():
 
 
 def test_v220_version_and_exports():
-    assert w4.__version__ == "2.6.0"
+    assert w4.__version__ == "2.7.0"
     assert hasattr(w4, "Int4StaticLayer")
     assert hasattr(w4, "Int4StaticCache")
     assert hasattr(w4, "Int4StaticKVCache")
@@ -4185,7 +4185,7 @@ def test_v230_paged_decode_validation_and_bench_cli():
     assert "Triton Paged (us)" in md and "14.01x" in md
     rep = w4a16_bench.build_json_report({"gpu": "test"}, [], paged_decode_rows=sample)
     assert "paged_decode_results" in rep and len(rep["paged_decode_results"]) == 1
-    assert w4.__version__ == "2.6.0"
+    assert w4.__version__ == "2.7.0"
 
 
 # ---------------------------------------------------------------------------
@@ -4589,7 +4589,7 @@ def test_serve_and_bench_v250_speculative_cli_and_report():
     assert "code_refactor" in md and "2.07x" in md and "128/128" in md
     rep = wb.build_json_report({"version": w4.__version__}, [], speculative_rows=rows)
     assert "speculative_results" in rep and len(rep["speculative_results"]) == 1
-    assert w4.__version__ == "2.6.0"
+    assert w4.__version__ == "2.7.0"
 
 
 # ---------------------------------------------------------------------------
@@ -4930,3 +4930,140 @@ def test_v260_serve_and_bench_cli_and_live_paged_cb_http():
         server.shutdown()
         server.server_close()
         eng.close()
+# ---------------------------------------------------------------------------
+# v2.7.0: Multi-Bucket Paged CUDA-Graph Pool (PagedCUDAGraphPool)
+# ---------------------------------------------------------------------------
+
+def test_cuda_graph_bucket_helpers():
+    """Verify default power-of-two bucket generation and bucket selection."""
+    assert w4.default_cuda_graph_buckets(1) == (1,)
+    assert w4.default_cuda_graph_buckets(4) == (1, 2, 4)
+    assert w4.default_cuda_graph_buckets(16) == (1, 2, 4, 8, 16)
+    assert w4.default_cuda_graph_buckets(12) == (1, 2, 4, 8, 12)
+
+    buckets = (1, 2, 4, 8, 16)
+    assert w4.select_cuda_graph_bucket(0, buckets) is None
+    assert w4.select_cuda_graph_bucket(-1, buckets) is None
+    assert w4.select_cuda_graph_bucket(1, buckets) == 1
+    assert w4.select_cuda_graph_bucket(2, buckets) == 2
+    assert w4.select_cuda_graph_bucket(3, buckets) == 4
+    assert w4.select_cuda_graph_bucket(5, buckets) == 8
+    assert w4.select_cuda_graph_bucket(12, buckets) == 16
+    assert w4.select_cuda_graph_bucket(16, buckets) == 16
+    assert w4.select_cuda_graph_bucket(17, buckets) is None
+
+    with pytest.raises(ValueError):
+        w4.default_cuda_graph_buckets(0)
+
+
+@pytest.mark.parametrize("kv_dtype", ["fp16", "int8", "int4"])
+def test_paged_scatter_negative_slot_noop(kv_dtype):
+    """Verify slot_mapping=-1 cleanly no-ops without mutating block 0 across fp16/int8/int4."""
+    torch.manual_seed(42)
+    num_blocks, H_kv, block_size, D = 4, 2, 8, 16
+    k = torch.randn(3, H_kv, D, dtype=torch.float16)
+    v = torch.randn(3, H_kv, D, dtype=torch.float16)
+    slots = torch.tensor([1, -1, -1], dtype=torch.int32)
+
+    if kv_dtype == "fp16":
+        kp = torch.full((num_blocks, H_kv, block_size, D), 7.0, dtype=torch.float16)
+        vp = torch.full_like(kp, -3.0)
+        w4.triton_paged_kv_scatter(k, v, kp, vp, slots)
+        assert torch.allclose(kp[0, :, 1, :], k[0])
+        assert torch.allclose(vp[0, :, 1, :], v[0])
+        assert torch.all(kp[0, :, 0, :] == 7.0)
+        assert torch.all(vp[0, :, 0, :] == -3.0)
+        kp_snap, vp_snap = kp.clone(), vp.clone()
+        w4.triton_paged_kv_scatter(k, v, kp, vp, torch.tensor([-1, -1, -1], dtype=torch.int32))
+        assert torch.equal(kp, kp_snap) and torch.equal(vp, vp_snap)
+    elif kv_dtype == "int8":
+        kp = torch.full((num_blocks, H_kv, block_size, D), 42, dtype=torch.uint8)
+        vp = torch.full_like(kp, 99)
+        ks = torch.full((num_blocks, H_kv, block_size, 1), 1.5, dtype=torch.float16)
+        vs = torch.full_like(ks, 2.5)
+        kz = torch.full_like(ks, -0.5)
+        vz = torch.full_like(ks, 0.5)
+        w4.triton_paged_kv_quant_scatter_int8(k, v, kp, vp, ks, vs, slots, k_zero_pool=kz, v_zero_pool=vz)
+        assert torch.all(kp[0, :, 0, :] == 42) and torch.all(vp[0, :, 0, :] == 99)
+        kp_snap, vp_snap = kp.clone(), vp.clone()
+        w4.triton_paged_kv_quant_scatter_int8(
+            k, v, kp, vp, ks, vs, torch.tensor([-1, -1, -1], dtype=torch.int32),
+            k_zero_pool=kz, v_zero_pool=vz,
+        )
+        assert torch.equal(kp, kp_snap) and torch.equal(vp, vp_snap)
+    else:
+        kp = torch.full((num_blocks, H_kv, block_size, D // 2), 0x5A, dtype=torch.uint8)
+        vp = torch.full_like(kp, 0xA5)
+        ks = torch.full((num_blocks, H_kv, block_size, 1), 1.5, dtype=torch.float16)
+        vs = torch.full_like(ks, 2.5)
+        kz = torch.full_like(ks, -0.5)
+        vz = torch.full_like(ks, 0.5)
+        w4.triton_paged_kv_quant_scatter_int4(k, v, kp, vp, ks, vs, slots, k_zero_pool=kz, v_zero_pool=vz)
+        assert torch.all(kp[0, :, 0, :] == 0x5A) and torch.all(vp[0, :, 0, :] == 0xA5)
+        kp_snap, vp_snap = kp.clone(), vp.clone()
+        w4.triton_paged_kv_quant_scatter_int4(
+            k, v, kp, vp, ks, vs, torch.tensor([-1, -1, -1], dtype=torch.int32),
+            k_zero_pool=kz, v_zero_pool=vz,
+        )
+        assert torch.equal(kp, kp_snap) and torch.equal(vp, vp_snap)
+
+
+def test_paged_cuda_graph_pool_cpu_fallback_and_stats():
+    """Verify PagedCUDAGraphPool CPU graceful fallback, EngineStats CG fields, and CLI/Markdown formatting."""
+    import w4a16_serve as ws
+    import w4a16_bench as wb
+
+    model = _TinyPagedMockModel(vocab_size=64, num_layers=2, num_kv_heads=2, head_dim=16)
+    with w4.ContinuousBatchingEngine(
+        model,
+        max_batch_size=4,
+        max_num_blocks=64,
+        block_size=8,
+        enable_cuda_graph=True,
+        cuda_graph_batch_sizes=(1, 2, 4),
+        cuda_graph_capture_mode="eager",
+    ) as eng:
+        assert eng.capture_cuda_graphs() == ()
+        outs = eng.generate_batch(
+            [[3, 4, 5, 6, 7, 8, 9, 10, 11], [3, 4, 5, 6, 7, 8, 9, 10, 12]],
+            w4.SamplingParams(max_new_tokens=5, temperature=0.0, ignore_eos=True),
+        )
+        assert len(outs) == 2
+        st = eng.stats()
+        assert st.cuda_graph_enabled is False
+        assert st.cuda_graph_buckets == ()
+        assert st.cuda_graph_decode_steps == 0
+        assert st.eager_decode_steps > 0
+        assert st.kv_blocks_used == 0
+
+    cache = w4.PagedKVCache(num_blocks=32, block_size=8, num_hidden_layers=2)
+    pool = w4.PagedCUDAGraphPool(model, cache, max_batch_size=12, device="cpu")
+    assert pool.buckets == (1, 2, 4, 8, 12)
+    assert pool.select_bucket(5) == 8
+    assert pool.select_bucket(13) is None
+    assert pool.captured_buckets == ()
+    assert pool.decode([0], [5], [1]) is None
+    with pytest.raises(RuntimeError):
+        pool.capture_bucket(1)
+
+    s_args = ws.build_arg_parser().parse_args([
+        "--model", "demo", "--continuous-batching", "--no-cb-cuda-graph",
+        "--cb-cuda-graph-buckets", "1,2,4,8",
+    ])
+    assert s_args.cb_cuda_graph is False
+    assert s_args.cb_cuda_graph_buckets == "1,2,4,8"
+
+    s_args_def = ws.build_arg_parser().parse_args(["--model", "demo", "--continuous-batching"])
+    assert s_args_def.cb_cuda_graph is True
+
+    b_args = wb.build_arg_parser().parse_args(["--continuous-batching", "--model", "demo", "--cb-no-cuda-graph"])
+    assert b_args.cb_no_cuda_graph is True
+
+    cg_rows = [{
+        "kv_cache_dtype": "int4", "num_requests": 16, "seq_tok_s": 25.0, "cb_tok_s": 140.0,
+        "cb_cg_tok_s": 420.0, "cg_vs_seq_speedup": 16.8, "cg_vs_eager_speedup": 3.0,
+        "speedup": 5.6, "seq_ttft_ms": 20.0, "cb_ttft_ms": 10.0, "prefix_cache_hit_rate": 0.75,
+        "peak_kv_mib": 3.59, "cg_decode_steps": 80, "exact_match": "896/896", "leaked_blocks": 0,
+    }]
+    md = wb.format_continuous_batching_markdown_table(cg_rows)
+    assert "CB CG (tok/s)" in md and "420.00" in md and "16.80x" in md and "3.00x" in md and "896/896" in md

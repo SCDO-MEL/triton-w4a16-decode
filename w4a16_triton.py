@@ -51,7 +51,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "2.6.0"
+__version__ = "2.7.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -11893,6 +11893,351 @@ class EngineStats:
     total_generated_tokens: int
     kv_cache_dtype: str
     active_vram_bytes: int
+    cuda_graph_enabled: bool = False
+    cuda_graph_buckets: tuple[int, ...] = ()
+    cuda_graph_decode_steps: int = 0
+    eager_decode_steps: int = 0
+
+
+def default_cuda_graph_buckets(max_batch_size: int) -> tuple[int, ...]:
+    """Return sorted power-of-two CUDA-Graph batch buckets up to max_batch_size (plus max_batch_size)."""
+    m = int(max_batch_size)
+    if m <= 0:
+        raise ValueError(f"max_batch_size must be positive, got {max_batch_size}")
+    buckets: list[int] = []
+    b = 1
+    while b < m:
+        buckets.append(b)
+        b *= 2
+    buckets.append(m)
+    return tuple(buckets)
+
+
+def select_cuda_graph_bucket(batch_size: int, buckets: Sequence[int]) -> int | None:
+    """Return the smallest bucket >= batch_size, or None if batch_size <= 0 or > max(buckets)."""
+    b = int(batch_size)
+    if b <= 0 or not buckets:
+        return None
+    for cand in buckets:
+        if cand >= b:
+            return int(cand)
+    return None
+
+
+@_dataclass
+class _CapturedPagedBucket:
+    bucket_size: int
+    graph: object  # torch.cuda.CUDAGraph
+    input_ids: torch.Tensor
+    position_ids: torch.Tensor
+    cache_position: torch.Tensor
+    block_tables: torch.Tensor
+    seq_lens: torch.Tensor
+    slot_mapping: torch.Tensor
+    logits: torch.Tensor
+    cpu_input_ids: torch.Tensor
+    cpu_position_ids: torch.Tensor
+    cpu_cache_position: torch.Tensor
+    cpu_block_tables: torch.Tensor
+    cpu_seq_lens: torch.Tensor
+    cpu_slot_mapping: torch.Tensor
+
+
+class PagedCUDAGraphPool:
+    """Multi-bucket shared-pool CUDA-Graph executor for zero-overhead T=1 PagedAttention decode.
+
+    Captures one CUDA Graph per batch-size bucket (e.g. 1, 2, 4, 8, 16) using a single shared
+    torch.cuda.graphs.graph_pool_handle() so intermediate activation buffers are reused
+    across buckets with minimal VRAM overhead.
+
+    For active batches of size B < B_pad, padded rows B .. B_pad - 1 are populated with
+    slot_mapping = -1 (cleanly skipped by all fp16/bf16/int8/int4 Triton paged scatter kernels),
+    block_tables = 0, seq_lens = 1, and input_ids = position_ids = 0, guaranteeing
+    zero KV cache corruption and zero out-of-bounds memory accesses.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        paged_cache: PagedKVCache,
+        *,
+        max_batch_size: int = 16,
+        buckets: Sequence[int] | None = None,
+        max_blocks_per_seq: int | None = None,
+        device: torch.device | str | None = None,
+        cache_kwarg: str = "past_key_values",
+        warmup_steps: int = 2,
+    ):
+        self.model = model
+        self.paged_cache = paged_cache
+        self.max_batch_size = int(max_batch_size)
+        if buckets is None:
+            self.buckets: tuple[int, ...] = default_cuda_graph_buckets(self.max_batch_size)
+        else:
+            cleaned = sorted({int(x) for x in buckets})
+            if not cleaned or any(x <= 0 for x in cleaned):
+                raise ValueError(f"cuda_graph_batch_sizes must contain positive integers, got {buckets!r}")
+            self.buckets = tuple(cleaned)
+
+        if device is None:
+            try:
+                self.device = next(model.parameters()).device
+            except StopIteration:
+                self.device = torch.device("cpu")
+        else:
+            self.device = torch.device(device)
+
+        if max_blocks_per_seq is None:
+            cfg = getattr(model, "config", None)
+            max_pos = None
+            if cfg is not None:
+                text_cfg = cfg.get_text_config(decoder=True) if hasattr(cfg, "get_text_config") else cfg
+                max_pos = getattr(text_cfg, "max_position_embeddings", None)
+            bs = max(1, int(paged_cache.block_size))
+            pos_blks = ((int(max_pos) + bs - 1) // bs) if (max_pos and int(max_pos) > 0) else paged_cache.num_blocks
+            self.max_blocks_per_seq = max(1, min(int(paged_cache.num_blocks), int(pos_blks)))
+        else:
+            if int(max_blocks_per_seq) <= 0:
+                raise ValueError(f"max_blocks_per_seq must be positive, got {max_blocks_per_seq}")
+            self.max_blocks_per_seq = int(max_blocks_per_seq)
+
+        self.cache_kwarg = str(cache_kwarg)
+        self.warmup_steps = max(1, int(warmup_steps))
+        self._graph_pool = None
+        self._captured: dict[int, _CapturedPagedBucket] = {}
+
+    def select_bucket(self, batch_size: int) -> int | None:
+        return select_cuda_graph_bucket(batch_size, self.buckets)
+
+    @property
+    def captured_buckets(self) -> tuple[int, ...]:
+        return tuple(sorted(self._captured.keys()))
+
+    def _ensure_cache_initialized(self) -> None:
+        if self.paged_cache.layers and all(layer.is_initialized for layer in self.paged_cache.layers):
+            return
+        prev_static = self.paged_cache._static_decode_mode
+        prev_prepared = self.paged_cache._step_prepared
+        prev_bt = self.paged_cache._gpu_block_tables
+        prev_sl = self.paged_cache._gpu_seq_lens
+        prev_sm = self.paged_cache._gpu_slot_mapping
+        prev_layer_lens = [layer._layer_seq_len for layer in self.paged_cache.layers]
+        try:
+            with torch.inference_mode():
+                bt = torch.zeros((1, self.max_blocks_per_seq), dtype=torch.int32, device=self.device)
+                sl = torch.ones((1,), dtype=torch.int32, device=self.device)
+                sm = torch.full((1,), -1, dtype=torch.int32, device=self.device)
+                self.paged_cache._gpu_block_tables = bt
+                self.paged_cache._gpu_seq_lens = sl
+                self.paged_cache._gpu_slot_mapping = sm
+                self.paged_cache._static_decode_mode = True
+                for layer in self.paged_cache.layers:
+                    layer._layer_seq_len = 1
+                self.model(
+                    input_ids=torch.zeros((1, 1), dtype=torch.long, device=self.device),
+                    position_ids=torch.zeros((1, 1), dtype=torch.long, device=self.device),
+                    cache_position=torch.zeros((1,), dtype=torch.long, device=self.device),
+                    use_cache=True,
+                    **{self.cache_kwarg: self.paged_cache},
+                )
+            torch.cuda.synchronize(self.device)
+        finally:
+            self.paged_cache._static_decode_mode = prev_static
+            self.paged_cache._step_prepared = prev_prepared
+            self.paged_cache._gpu_block_tables = prev_bt
+            self.paged_cache._gpu_seq_lens = prev_sl
+            self.paged_cache._gpu_slot_mapping = prev_sm
+            for layer, ll in zip(self.paged_cache.layers, prev_layer_lens):
+                layer._layer_seq_len = ll
+
+    def capture_bucket(self, bucket_size: int) -> None:
+        """Capture a CUDA Graph for batch size bucket_size without mutating any physical KV block."""
+        b_pad = int(bucket_size)
+        if b_pad in self._captured:
+            return
+        if b_pad <= 0:
+            raise ValueError(f"bucket_size must be positive, got {bucket_size}")
+        if not torch.cuda.is_available() or self.device.type != "cuda":
+            raise RuntimeError("PagedCUDAGraphPool requires a CUDA device")
+
+        self._ensure_cache_initialized()
+
+        prev_static = self.paged_cache._static_decode_mode
+        prev_prepared = self.paged_cache._step_prepared
+        prev_bt = self.paged_cache._gpu_block_tables
+        prev_sl = self.paged_cache._gpu_seq_lens
+        prev_sm = self.paged_cache._gpu_slot_mapping
+        prev_layer_lens = [layer._layer_seq_len for layer in self.paged_cache.layers]
+
+        try:
+            with torch.inference_mode():
+                input_ids = torch.zeros((b_pad, 1), dtype=torch.long, device=self.device)
+                position_ids = torch.zeros((b_pad, 1), dtype=torch.long, device=self.device)
+                cache_position = torch.zeros((1,), dtype=torch.long, device=self.device)
+                block_tables = torch.zeros((b_pad, self.max_blocks_per_seq), dtype=torch.int32, device=self.device)
+                seq_lens = torch.ones((b_pad,), dtype=torch.int32, device=self.device)
+                # All -1 during warmup & capture: guaranteed zero mutation of physical block 0.
+                slot_mapping = torch.full((b_pad,), -1, dtype=torch.int32, device=self.device)
+
+                if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "mark_static_address"):
+                    for t in (input_ids, position_ids, cache_position, block_tables, seq_lens, slot_mapping):
+                        torch._dynamo.mark_static_address(t)
+
+                self.paged_cache._gpu_block_tables = block_tables
+                self.paged_cache._gpu_seq_lens = seq_lens
+                self.paged_cache._gpu_slot_mapping = slot_mapping
+                self.paged_cache._static_decode_mode = True
+                for layer in self.paged_cache.layers:
+                    layer._layer_seq_len = 1
+
+                # Warm up kernels on a side stream before CUDA-Graph capture.
+                stream = torch.cuda.Stream(device=self.device)
+                stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(stream):
+                    for _ in range(self.warmup_steps):
+                        self.model(
+                            input_ids=input_ids,
+                            position_ids=position_ids,
+                            cache_position=cache_position,
+                            use_cache=True,
+                            **{self.cache_kwarg: self.paged_cache},
+                        )
+                torch.cuda.current_stream(self.device).wait_stream(stream)
+                torch.cuda.synchronize(self.device)
+
+                if self._graph_pool is None:
+                    self._graph_pool = torch.cuda.graphs.graph_pool_handle()
+
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=self._graph_pool):
+                    out_logits = self.model(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        cache_position=cache_position,
+                        use_cache=True,
+                        **{self.cache_kwarg: self.paged_cache},
+                    ).logits
+                torch.cuda.synchronize(self.device)
+
+                cpu_input_ids = torch.zeros((b_pad, 1), dtype=torch.long)
+                cpu_position_ids = torch.zeros((b_pad, 1), dtype=torch.long)
+                cpu_cache_position = torch.zeros((1,), dtype=torch.long)
+                cpu_block_tables = torch.zeros((b_pad, self.max_blocks_per_seq), dtype=torch.int32)
+                cpu_seq_lens = torch.ones((b_pad,), dtype=torch.int32)
+                cpu_slot_mapping = torch.full((b_pad,), -1, dtype=torch.int32)
+
+                self._captured[b_pad] = _CapturedPagedBucket(
+                    bucket_size=b_pad,
+                    graph=g,
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    cache_position=cache_position,
+                    block_tables=block_tables,
+                    seq_lens=seq_lens,
+                    slot_mapping=slot_mapping,
+                    logits=out_logits,
+                    cpu_input_ids=cpu_input_ids,
+                    cpu_position_ids=cpu_position_ids,
+                    cpu_cache_position=cpu_cache_position,
+                    cpu_block_tables=cpu_block_tables,
+                    cpu_seq_lens=cpu_seq_lens,
+                    cpu_slot_mapping=cpu_slot_mapping,
+                )
+        finally:
+            self.paged_cache._static_decode_mode = prev_static
+            self.paged_cache._step_prepared = prev_prepared
+            self.paged_cache._gpu_block_tables = prev_bt
+            self.paged_cache._gpu_seq_lens = prev_sl
+            self.paged_cache._gpu_slot_mapping = prev_sm
+            for layer, ll in zip(self.paged_cache.layers, prev_layer_lens):
+                layer._layer_seq_len = ll
+
+    def capture_all(self, buckets: Sequence[int] | None = None) -> tuple[int, ...]:
+        """Pre-capture all buckets in descending order so the shared memory pool sizes once."""
+        targets = self.buckets if buckets is None else tuple(sorted({int(x) for x in buckets}))
+        for b_pad in reversed(targets):
+            self.capture_bucket(b_pad)
+        return self.captured_buckets
+
+    def decode(
+        self,
+        seq_ids: Sequence[int],
+        token_ids: Sequence[int],
+        prev_lens: Sequence[int],
+    ) -> torch.Tensor | None:
+        """Execute one T=1 batched decode step via a bucketed CUDA Graph.
+
+        Returns logits of shape [B, vocab_size], or None if the batch exceeds the
+        largest configured bucket / max_blocks_per_seq (caller falls back to eager decode).
+        """
+        if not torch.cuda.is_available() or self.device.type != "cuda":
+            return None
+        B = len(seq_ids)
+        if B == 0:
+            return None
+        b_pad = self.select_bucket(B)
+        if b_pad is None:
+            return None
+
+        bs = self.paged_cache.block_size
+        for pl in prev_lens:
+            post_blocks = ((int(pl) + 1) + bs - 1) // bs
+            if post_blocks > self.max_blocks_per_seq:
+                return None
+
+        if b_pad not in self._captured:
+            self.capture_bucket(b_pad)
+        bucket = self._captured[b_pad]
+
+        # Allocate 1 physical slot per active sequence on CPU
+        slots = [self.paged_cache.append_slots(int(sid), 1)[0] for sid in seq_ids]
+
+        # Stage active rows [0 .. B-1] and safe padded rows [B .. b_pad-1]
+        bucket.cpu_input_ids.zero_()
+        bucket.cpu_position_ids.zero_()
+        bucket.cpu_block_tables.zero_()
+        bucket.cpu_seq_lens.fill_(1)
+        bucket.cpu_slot_mapping.fill_(-1)
+
+        max_post_len = 0
+        max_prev_len = 0
+        for i, (sid, tok, pl, sl_idx) in enumerate(zip(seq_ids, token_ids, prev_lens, slots)):
+            sid_i = int(sid)
+            pl_i = int(pl)
+            bucket.cpu_input_ids[i, 0] = int(tok)
+            bucket.cpu_position_ids[i, 0] = pl_i
+            bt = self.paged_cache._seq_block_tables[sid_i]
+            n_bt = len(bt)
+            if n_bt > 0:
+                bucket.cpu_block_tables[i, :n_bt] = torch.tensor(bt, dtype=torch.int32)
+            post_len = int(self.paged_cache._seq_lens[sid_i])
+            bucket.cpu_seq_lens[i] = post_len
+            bucket.cpu_slot_mapping[i] = int(sl_idx)
+            if post_len > max_post_len:
+                max_post_len = post_len
+            if pl_i > max_prev_len:
+                max_prev_len = pl_i
+        bucket.cpu_cache_position[0] = max_prev_len
+
+        with torch.inference_mode():
+            bucket.input_ids.copy_(bucket.cpu_input_ids, non_blocking=True)
+            bucket.position_ids.copy_(bucket.cpu_position_ids, non_blocking=True)
+            bucket.cache_position.copy_(bucket.cpu_cache_position, non_blocking=True)
+            bucket.block_tables.copy_(bucket.cpu_block_tables, non_blocking=True)
+            bucket.seq_lens.copy_(bucket.cpu_seq_lens, non_blocking=True)
+            bucket.slot_mapping.copy_(bucket.cpu_slot_mapping, non_blocking=True)
+
+            bucket.graph.replay()
+
+        self.paged_cache._step_post_max_len = max_post_len
+        for layer in self.paged_cache.layers:
+            layer._layer_seq_len = max_post_len
+
+        return bucket.logits[:B, -1, :]
+
+    def close(self) -> None:
+        self._captured.clear()
+        self._graph_pool = None
 
 
 class ContinuousBatchingEngine:
@@ -11921,11 +12266,17 @@ class ContinuousBatchingEngine:
         prefill_chunk_size: int = 256,
         eos_token_id: int | Sequence[int] | None = None,
         device: torch.device | str | None = None,
+        enable_cuda_graph: bool = False,
+        cuda_graph_batch_sizes: Sequence[int] | None = None,
+        cuda_graph_capture_mode: str = "lazy",
     ):
         if max_batch_size <= 0:
             raise ValueError(f"max_batch_size must be positive, got {max_batch_size}")
         if prefill_chunk_size < 0:
             raise ValueError(f"prefill_chunk_size must be >= 0, got {prefill_chunk_size}")
+        cg_mode = str(cuda_graph_capture_mode).lower()
+        if cg_mode not in ("lazy", "eager"):
+            raise ValueError(f"cuda_graph_capture_mode must be 'lazy' or 'eager', got {cuda_graph_capture_mode!r}")
 
         self.model = model
         self.tokenizer = tokenizer
@@ -11994,12 +12345,34 @@ class ContinuousBatchingEngine:
         self._total_prompt_tokens: int = 0
         self._total_cached_prompt_tokens: int = 0
         self._total_generated_tokens: int = 0
+        self._cuda_graph_decode_steps: int = 0
+        self._eager_decode_steps: int = 0
         self._closed: bool = False
         try:
             _sig_params = inspect.signature(self.model.forward).parameters
             self._cache_kwarg = "cache" if ("cache" in _sig_params and "past_key_values" not in _sig_params) else "past_key_values"
         except Exception:
             self._cache_kwarg = "past_key_values"
+
+        self.cuda_graph_capture_mode: str = cg_mode
+        self._cuda_graph_pool: PagedCUDAGraphPool | None = None
+        if bool(enable_cuda_graph) and self.device.type == "cuda" and torch.cuda.is_available():
+            self._cuda_graph_pool = PagedCUDAGraphPool(
+                self.model,
+                self.paged_cache,
+                max_batch_size=self.max_batch_size,
+                buckets=cuda_graph_batch_sizes,
+                device=self.device,
+                cache_kwarg=self._cache_kwarg,
+            )
+            if cg_mode == "eager":
+                self.capture_cuda_graphs()
+
+    def capture_cuda_graphs(self, buckets: Sequence[int] | None = None) -> tuple[int, ...]:
+        """Pre-capture CUDA-Graph buckets upfront for zero first-step capture jitter."""
+        if self._cuda_graph_pool is None:
+            return ()
+        return self._cuda_graph_pool.capture_all(buckets=buckets)
 
     def add_request(
         self,
@@ -12275,23 +12648,35 @@ class ContinuousBatchingEngine:
             if decode_batch:
                 seq_ids = [r.seq_id for r in decode_batch]
                 prev_lens = [self.paged_cache._seq_lens[sid] for sid in seq_ids]
-                self.paged_cache.set_active_seqs(seq_ids)
-                input_ids = torch.tensor(
-                    [[r.next_input_token] for r in decode_batch], dtype=torch.long, device=self.device
-                )
-                position_ids = torch.tensor([[pl] for pl in prev_lens], dtype=torch.long, device=self.device)
-                cache_position = torch.tensor([max(prev_lens)], dtype=torch.long, device=self.device)
+                cg_logits = None
+                if self._cuda_graph_pool is not None:
+                    cg_logits = self._cuda_graph_pool.decode(
+                        seq_ids,
+                        [r.next_input_token for r in decode_batch],
+                        prev_lens,
+                    )
+                if cg_logits is not None:
+                    self._cuda_graph_decode_steps += 1
+                    step_logits = cg_logits  # [B, V]
+                else:
+                    self._eager_decode_steps += 1
+                    self.paged_cache.set_active_seqs(seq_ids)
+                    input_ids = torch.tensor(
+                        [[r.next_input_token] for r in decode_batch], dtype=torch.long, device=self.device
+                    )
+                    position_ids = torch.tensor([[pl] for pl in prev_lens], dtype=torch.long, device=self.device)
+                    cache_position = torch.tensor([max(prev_lens)], dtype=torch.long, device=self.device)
 
-                out = self.model(
-                    input_ids=input_ids,
-                    position_ids=position_ids,
-                    cache_position=cache_position,
-                    use_cache=True,
-                    **{self._cache_kwarg: self.paged_cache},
-                )
-                logits = out.logits
+                    out = self.model(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        cache_position=cache_position,
+                        use_cache=True,
+                        **{self._cache_kwarg: self.paged_cache},
+                    )
+                    step_logits = out.logits[:, -1, :]  # [B, V]
                 for b_idx, req in enumerate(decode_batch):
-                    tok = self._sample_for_request(req, logits[b_idx, -1, :])
+                    tok = self._sample_for_request(req, step_logits[b_idx])
                     req.generated_ids.append(tok)
                     self._total_generated_tokens += 1
 
@@ -12373,6 +12758,14 @@ class ContinuousBatchingEngine:
             total_generated_tokens=self._total_generated_tokens,
             kv_cache_dtype=self.kv_cache_dtype,
             active_vram_bytes=self.paged_cache.active_vram_bytes(),
+            cuda_graph_enabled=self._cuda_graph_pool is not None,
+            cuda_graph_buckets=(
+                self._cuda_graph_pool.captured_buckets
+                if self._cuda_graph_pool is not None
+                else ()
+            ),
+            cuda_graph_decode_steps=self._cuda_graph_decode_steps,
+            eager_decode_steps=self._eager_decode_steps,
         )
 
     def reset(self) -> None:
@@ -12386,10 +12779,14 @@ class ContinuousBatchingEngine:
         self._total_prompt_tokens = 0
         self._total_cached_prompt_tokens = 0
         self._total_generated_tokens = 0
+        self._cuda_graph_decode_steps = 0
+        self._eager_decode_steps = 0
 
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            if self._cuda_graph_pool is not None:
+                self._cuda_graph_pool.close()
             self.paged_cache.detach_from_model(self.model)
 
     def __enter__(self):
@@ -12467,5 +12864,8 @@ __all__ = [
     "StepOutput",
     "GenerationOutput",
     "EngineStats",
+    "default_cuda_graph_buckets",
+    "select_cuda_graph_bucket",
+    "PagedCUDAGraphPool",
     "ContinuousBatchingEngine",
 ]

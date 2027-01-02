@@ -1010,6 +1010,8 @@ class W4A16ServerEngine:
         paged_continuous_batching: bool = False,
         max_num_blocks: int | None = None,
         cb_prefill_chunk_size: int = 256,
+        cb_cuda_graph: bool = True,
+        cb_cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
     ):
         max_batch_size = int(max_batch_size)
         if max_batch_size < 1:
@@ -1029,6 +1031,12 @@ class W4A16ServerEngine:
         self.paged_continuous_batching = bool(paged_continuous_batching)
         self.max_num_blocks = max_num_blocks
         self.cb_prefill_chunk_size = int(cb_prefill_chunk_size)
+        self.cb_cuda_graph = bool(cb_cuda_graph)
+        self.cb_cuda_graph_buckets = (
+            tuple(int(x) for x in cb_cuda_graph_buckets)
+            if cb_cuda_graph_buckets is not None
+            else None
+        )
         self._cb_engine = None
         self._cb_pending: deque = deque()
         self._cb_active_items: dict[str, dict] = {}
@@ -1103,6 +1111,9 @@ class W4A16ServerEngine:
                 enable_prefix_caching=self.prefix_cache,
                 prefill_chunk_size=self.cb_prefill_chunk_size,
                 eos_token_id=self.eos_token_ids or None,
+                enable_cuda_graph=self.cb_cuda_graph,
+                cuda_graph_batch_sizes=self.cb_cuda_graph_buckets,
+                cuda_graph_capture_mode="eager",
             )
             self._cb_thread = threading.Thread(
                 target=self._cb_worker_loop,
@@ -1143,6 +1154,8 @@ class W4A16ServerEngine:
         paged_continuous_batching: bool = False,
         max_num_blocks: int | None = None,
         cb_prefill_chunk_size: int = 256,
+        cb_cuda_graph: bool = True,
+        cb_cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
     ) -> "W4A16ServerEngine":
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1211,6 +1224,8 @@ class W4A16ServerEngine:
             paged_continuous_batching=paged_continuous_batching,
             max_num_blocks=max_num_blocks,
             cb_prefill_chunk_size=cb_prefill_chunk_size,
+            cb_cuda_graph=cb_cuda_graph,
+            cb_cuda_graph_buckets=cb_cuda_graph_buckets,
         )
 
 
@@ -1240,6 +1255,8 @@ class W4A16ServerEngine:
         paged_continuous_batching: bool = False,
         max_num_blocks: int | None = None,
         cb_prefill_chunk_size: int = 256,
+        cb_cuda_graph: bool = True,
+        cb_cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
     ) -> "W4A16ServerEngine":
         """Load a pre-quantized W4A16 checkpoint directly onto the GPU.
 
@@ -1347,6 +1364,8 @@ class W4A16ServerEngine:
             paged_continuous_batching=paged_continuous_batching,
             max_num_blocks=max_num_blocks,
             cb_prefill_chunk_size=cb_prefill_chunk_size,
+            cb_cuda_graph=cb_cuda_graph,
+            cb_cuda_graph_buckets=cb_cuda_graph_buckets,
         )
         engine.loaded_from_checkpoint = True
         engine.checkpoint_format = ckpt_format
@@ -1384,6 +1403,10 @@ class W4A16ServerEngine:
                 "kv_blocks_free": st_cb.kv_blocks_free,
                 "kv_blocks_total": st_cb.kv_blocks_total,
                 "prefix_cache_hit_rate": st_cb.prefix_cache_hit_rate,
+                "cuda_graph_enabled": st_cb.cuda_graph_enabled,
+                "cuda_graph_buckets": list(st_cb.cuda_graph_buckets),
+                "cuda_graph_decode_steps": st_cb.cuda_graph_decode_steps,
+                "eager_decode_steps": st_cb.eager_decode_steps,
             })
         return info
 
@@ -2259,6 +2282,10 @@ class W4A16ServerEngine:
                         "kv_blocks_total": cb_st.kv_blocks_total,
                         "cb_active_requests": cb_st.active_requests,
                         "cb_prefix_cache_hit_rate": cb_st.prefix_cache_hit_rate,
+                        "cuda_graph_enabled": cb_st.cuda_graph_enabled,
+                        "cuda_graph_buckets": list(cb_st.cuda_graph_buckets),
+                        "cuda_graph_decode_steps": cb_st.cuda_graph_decode_steps,
+                        "eager_decode_steps": cb_st.eager_decode_steps,
                     }
                     if (cb_st := (self._cb_engine.stats() if self._cb_engine is not None else None)) is not None
                     else {}
@@ -3169,6 +3196,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional physical KV block pool size for --continuous-batching (default: auto)",
     )
+    p.add_argument(
+        "--cb-cuda-graph",
+        dest="cb_cuda_graph",
+        action="store_true",
+        default=True,
+        help="Enable multi-bucket CUDA-Graph decode inside --continuous-batching on CUDA (default: enabled)",
+    )
+    p.add_argument(
+        "--no-cb-cuda-graph",
+        dest="cb_cuda_graph",
+        action="store_false",
+        help="Disable multi-bucket CUDA-Graph decode inside --continuous-batching (use eager paged decode)",
+    )
+    p.add_argument(
+        "--cb-cuda-graph-buckets",
+        default=None,
+        help="Optional comma-separated CUDA-Graph batch buckets for --continuous-batching (e.g. 1,2,4,8,16)",
+    )
     return p
 
 
@@ -3180,6 +3225,11 @@ def main(argv: list[str] | None = None) -> int:
         return _save_checkpoint_cli(args)
     if not args.model and not args.checkpoint:
         raise SystemExit("one of --model or --checkpoint is required")
+    cb_buckets = (
+        [int(x.strip()) for x in str(args.cb_cuda_graph_buckets).split(",") if x.strip()]
+        if getattr(args, "cb_cuda_graph_buckets", None)
+        else None
+    )
     if args.checkpoint and not args.model:
         print(
             f"[w4a16-serve] loading checkpoint {args.checkpoint} "
@@ -3208,6 +3258,8 @@ def main(argv: list[str] | None = None) -> int:
             paged_continuous_batching=args.continuous_batching,
             max_num_blocks=args.max_num_blocks,
             cb_prefill_chunk_size=(256 if (args.continuous_batching and args.prefill_chunk_size == 32) else args.prefill_chunk_size),
+            cb_cuda_graph=args.cb_cuda_graph,
+            cb_cuda_graph_buckets=cb_buckets,
         )
         return _serve_engine(engine, args)
     if not args.model:
@@ -3241,6 +3293,8 @@ def main(argv: list[str] | None = None) -> int:
         paged_continuous_batching=args.continuous_batching,
         max_num_blocks=args.max_num_blocks,
         cb_prefill_chunk_size=(256 if (args.continuous_batching and args.prefill_chunk_size == 32) else args.prefill_chunk_size),
+        cb_cuda_graph=args.cb_cuda_graph,
+        cb_cuda_graph_buckets=cb_buckets,
     )
     return _serve_engine(engine, args)
 

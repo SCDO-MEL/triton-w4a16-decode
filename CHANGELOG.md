@@ -2,6 +2,23 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.7.0 (2027-01-02)
+
+- **Multi-Bucket Shared-Pool CUDA-Graph Continuous Batching (`PagedCUDAGraphPool`, `default_cuda_graph_buckets`, `select_cuda_graph_bucket`)**:
+  - Added `PagedCUDAGraphPool` and wired `enable_cuda_graph`, `cuda_graph_batch_sizes`, `cuda_graph_capture_mode` (`"lazy"` | `"eager"`), and `capture_cuda_graphs()` into `ContinuousBatchingEngine` across `fp16`, `bf16`, `int8`, and `int4` `PagedKVCache`.
+  - Captures one CUDA Graph per power-of-two batch bucket (e.g., `(1, 2, 4, 8, 16)`) in descending order into a single shared `torch.cuda.graphs.graph_pool_handle()` for minimal VRAM overhead, while seamlessly alternating between eager chunked prefill and zero-Python-overhead `T=1` PagedAttention CUDA-Graph decode.
+  - Zero-corruption padded-row safety: for active batches `B < B_pad`, padded rows `B .. B_pad - 1` use `slot_mapping = -1` (cleanly skipped by all fp16/bf16/int8/int4 Triton paged scatter kernels), `block_tables = 0`, `seq_lens = 1`, and `input_ids = position_ids = 0`. Warmup and capture use all `-1` slots so physical block 0 is never mutated.
+  - Extended `EngineStats` with `cuda_graph_enabled`, `cuda_graph_buckets`, `cuda_graph_decode_steps`, and `eager_decode_steps`.
+- **`w4a16-serve` & `w4a16-bench` Integration**:
+  - `w4a16-serve` adds `--cb-cuda-graph` / `--no-cb-cuda-graph` (enabled by default with `--continuous-batching` on CUDA) and `--cb-cuda-graph-buckets`, exposing `cuda_graph_enabled`, `cuda_graph_buckets`, `cuda_graph_decode_steps`, and `eager_decode_steps` on `GET /health` and `GET /v1/metrics`. Live 4-way concurrent JSON+SSE smoke test on RTX 4060 (`int4` KV, 48 tokens each) completed in **1.16s** (vs 2.34s eager in v2.6.0, **>2.0x faster**), `90` CG steps, `0` eager steps, `45.0%` prefix hit, `0` leaked blocks.
+  - `w4a16-bench --continuous-batching` now benchmarks **Sequential** vs **CB Eager** vs **CB CUDA-Graph** (add `--cb-no-cuda-graph` to skip CG).
+- **Verified on RTX 4060 (`Qwen/Qwen2.5-0.5B-Instruct`, `fuse_all=True`, shared system prefix + mixed lengths `[32, 64, 48, 80]`)**:
+  - `fp16` (`N=4/8/16`): **172.59** (`7.03x` vs seq / `2.94x` vs eager) / **206.77** (`8.40x` / `2.13x`) / **223.57 tok/s** (`9.03x` / `1.53x`), `12.75 MiB` peak KV, **224/224**, **448/448**, **896/896** exact match, `0` leaked blocks.
+  - `int8` (`N=4/8/16`): **160.63** (`6.68x` / `2.79x`) / **195.68** (`7.97x` / `2.05x`) / **221.59 tok/s** (`8.97x` / `1.56x`), `6.77 MiB` peak KV, **448/448** (`N=8`) & **896/896** (`N=16`) exact match, `0` leaked blocks.
+  - `int4` (`N=4/8/16`): **164.06** (`6.83x` / `2.84x`) / **198.10** (`8.23x` / `2.07x`) / **219.02 tok/s** (`9.04x` / `1.55x`), `3.59 MiB` peak KV, **448/448** (`N=8`) & **896/896** (`N=16`) exact match, `0` leaked blocks.
+  - Non-power-of-two bucket padding exactness (`N=3->4`, `N=5->8`, `N=12->16`, lazy capture, chunk=64): `fp16` (`96/96`, `168/168`, `432/432`), `int8` (`96/96`, `168/168`, `432/432`), `int4` (`N=12: 432/432`), all `0` leaked blocks.
+  - Full test suite: **161/161** CPU tests + `check_fused.py` + `test_checkpoint.py` pass.
+
 ## v2.6.0 (2027-01-02)
 
 - **Automatic Block-Level CoW Prefix Caching in `PagedKVCache` (`hash_prefix_block`, `match_prefix`, `register_prefix_blocks`, `clear_prefix_cache`, `prefix_cache_stats`)**:

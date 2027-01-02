@@ -584,19 +584,41 @@ def format_speculative_markdown_table(rows: Sequence[dict]) -> str:
 
 
 def format_continuous_batching_markdown_table(rows: Sequence[dict]) -> str:
-    """Format ContinuousBatchingEngine vs Sequential benchmark rows as a Markdown table."""
+    """Format ContinuousBatchingEngine (Eager + CUDA-Graph) vs Sequential benchmark rows as Markdown."""
+    has_cg = any("cb_cg_tok_s" in r for r in rows)
+    if not has_cg:
+        header = (
+            "| KV Dtype | Reqs (N) | Seq (tok/s) | CB (tok/s) | Speedup | "
+            "Seq TTFT (ms) | CB TTFT (ms) | Prefix Hit | Peak KV (MiB) | Exact Match | Leaked |"
+        )
+        sep = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        lines = [header, sep]
+        for r in rows:
+            lines.append(
+                f"| {r['kv_cache_dtype']} | {r['num_requests']} | {r['seq_tok_s']:.2f} | "
+                f"{r['cb_tok_s']:.2f} | {r['speedup']:.2f}x | {r['seq_ttft_ms']:.1f} | "
+                f"{r['cb_ttft_ms']:.1f} | {100.0 * r['prefix_cache_hit_rate']:.1f}% | "
+                f"{r['peak_kv_mib']:.2f} | {r['exact_match']} | {r['leaked_blocks']} |"
+            )
+        return "\n".join(lines)
+
     header = (
-        "| KV Dtype | Reqs (N) | Seq (tok/s) | CB (tok/s) | Speedup | "
-        "Seq TTFT (ms) | CB TTFT (ms) | Prefix Hit | Peak KV (MiB) | Exact Match | Leaked |"
+        "| KV Dtype | Reqs (N) | Seq (tok/s) | CB Eager (tok/s) | CB CG (tok/s) | "
+        "CG vs Seq | CG vs Eager | Prefix Hit | Peak KV (MiB) | CG Steps | Exact Match | Leaked |"
     )
-    sep = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    sep = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     lines = [header, sep]
     for r in rows:
+        cg_tok = r.get("cb_cg_tok_s")
+        cg_str = f"{cg_tok:.2f}" if cg_tok is not None else "n/a"
+        cg_seq = f"{r['cg_vs_seq_speedup']:.2f}x" if r.get("cg_vs_seq_speedup") is not None else "n/a"
+        cg_eag = f"{r['cg_vs_eager_speedup']:.2f}x" if r.get("cg_vs_eager_speedup") is not None else "n/a"
+        cg_steps = r.get("cg_decode_steps", 0)
         lines.append(
             f"| {r['kv_cache_dtype']} | {r['num_requests']} | {r['seq_tok_s']:.2f} | "
-            f"{r['cb_tok_s']:.2f} | {r['speedup']:.2f}x | {r['seq_ttft_ms']:.1f} | "
-            f"{r['cb_ttft_ms']:.1f} | {100.0 * r['prefix_cache_hit_rate']:.1f}% | "
-            f"{r['peak_kv_mib']:.2f} | {r['exact_match']} | {r['leaked_blocks']} |"
+            f"{r['cb_tok_s']:.2f} | {cg_str} | {cg_seq} | {cg_eag} | "
+            f"{100.0 * r['prefix_cache_hit_rate']:.1f}% | {r['peak_kv_mib']:.2f} | "
+            f"{cg_steps} | {r['exact_match']} | {r['leaked_blocks']} |"
         )
     return "\n".join(lines)
 
@@ -1587,6 +1609,51 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                 cb_tok_s = cb_gen_toks / max(cb_s, 1e-9)
                 cb_ttft_ms = 1000.0 * sum(o.ttft_s for o in cb_outs) / max(len(cb_outs), 1)
 
+                # 3. ContinuousBatchingEngine with Multi-Bucket CUDA-Graph Pool
+                run_cg = not bool(getattr(args, "cb_no_cuda_graph", False))
+                cb_cg_tok_s = None
+                cb_cg_ttft_ms = None
+                cg_steps = 0
+                cg_leaked = 0
+                cg_exact_num = 0
+                cg_exact_den = 0
+                cg_buckets_captured: list[int] = []
+                if run_cg:
+                    with w4.ContinuousBatchingEngine(
+                        cb_model, cb_tok, max_batch_size=n_reqs, kv_cache_dtype=kv_dt,
+                        enable_prefix_caching=True, prefill_chunk_size=cb_chunk,
+                        enable_cuda_graph=True, cuda_graph_capture_mode="eager",
+                    ) as cg_eng:
+                        cg_eng.generate_batch(prompts[:1], w4.SamplingParams(max_new_tokens=2, temperature=0.0, ignore_eos=True))
+                        cg_eng.reset()
+                        torch.cuda.synchronize()
+                        t2 = _time.perf_counter()
+                        cg_rids = [
+                            cg_eng.add_request(p, w4.SamplingParams(max_new_tokens=m, temperature=0.0, ignore_eos=True))
+                            for p, m in zip(prompts, max_news)
+                        ]
+                        while cg_eng.has_unfinished_requests():
+                            cg_eng.step()
+                            av = cg_eng.paged_cache.active_vram_bytes()
+                            if av > peak_active_bytes:
+                                peak_active_bytes = av
+                        torch.cuda.synchronize()
+                        cg_s = _time.perf_counter() - t2
+                        cg_outs = [cg_eng._finished_outputs[rid] for rid in cg_rids]
+                        cg_st = cg_eng.stats()
+                    cg_gen_toks = sum(o.generated_tokens for o in cg_outs)
+                    cb_cg_tok_s = cg_gen_toks / max(cg_s, 1e-9)
+                    cb_cg_ttft_ms = 1000.0 * sum(o.ttft_s for o in cg_outs) / max(len(cg_outs), 1)
+                    cg_steps = cg_st.cuda_graph_decode_steps
+                    cg_leaked = cg_st.kv_blocks_used
+                    cg_buckets_captured = list(cg_st.cuda_graph_buckets)
+                    cg_exact_num = sum(
+                        a == b
+                        for e_o, g_o in zip(cb_outs, cg_outs)
+                        for a, b in zip(e_o.generated_ids, g_o.generated_ids)
+                    )
+                    cg_exact_den = sum(len(e_o.generated_ids) for e_o in cb_outs)
+
                 # Exact-match check on B=1 prefix-cached vs sequential for first 2 prompts (same chunk=64)
                 with w4.ContinuousBatchingEngine(
                     cb_model, cb_tok, max_batch_size=1, kv_cache_dtype=kv_dt,
@@ -1624,8 +1691,21 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                     "cached_prompt_tokens": cb_st.total_cached_prompt_tokens,
                     "total_prompt_tokens": cb_st.total_prompt_tokens,
                     "peak_kv_mib": round(peak_active_bytes / (1024 * 1024), 3),
-                    "exact_match": f"{exact_num}/{exact_den}",
-                    "leaked_blocks": cb_st.kv_blocks_used,
+                    "exact_match": f"{cg_exact_num}/{cg_exact_den}" if run_cg else f"{exact_num}/{exact_den}",
+                    "prefix_exact_match": f"{exact_num}/{exact_den}",
+                    "leaked_blocks": max(cb_st.kv_blocks_used, cg_leaked),
+                    **(
+                        {
+                            "cb_cg_tok_s": round(cb_cg_tok_s, 2),
+                            "cb_cg_ttft_ms": round(cb_cg_ttft_ms, 2),
+                            "cg_vs_seq_speedup": round(cb_cg_tok_s / max(seq_tok_s, 1e-9), 2),
+                            "cg_vs_eager_speedup": round(cb_cg_tok_s / max(cb_tok_s, 1e-9), 2),
+                            "cg_decode_steps": cg_steps,
+                            "cg_buckets": cg_buckets_captured,
+                        }
+                        if run_cg and cb_cg_tok_s is not None
+                        else {}
+                    ),
                 })
 
         print("\n## ContinuousBatchingEngine vs Sequential (PagedKV + CoW Prefix Caching)\n")
@@ -1856,6 +1936,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=256,
         help="Prefill chunk size for --continuous-batching (default: 256)",
+    )
+    p.add_argument(
+        "--cb-no-cuda-graph",
+        action="store_true",
+        help="Skip multi-bucket CUDA-Graph benchmark in --continuous-batching mode",
     )
     p.add_argument(
         "--json",
