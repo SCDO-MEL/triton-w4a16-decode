@@ -1005,6 +1005,8 @@ class W4A16ServerEngine:
         dtype: str | None = None,
         continuous_batching: bool = True,
         request_timeout_s: float = 0.0,
+        speculative_ngram: bool = False,
+        speculative_k: int = 5,
     ):
         max_batch_size = int(max_batch_size)
         if max_batch_size < 1:
@@ -1018,6 +1020,9 @@ class W4A16ServerEngine:
         self.batch_wait_ms = batch_wait_ms
         self.continuous_batching = bool(continuous_batching)
         self.request_timeout_s = max(0.0, float(request_timeout_s or 0.0))
+        self.speculative_ngram = bool(speculative_ngram)
+        self.speculative_k = max(1, int(speculative_k))
+        self._spec_decoder = None
         if dtype is None:
             inferred = "fp16"
             model_obj = getattr(decoder, "model", None)
@@ -1101,6 +1106,8 @@ class W4A16ServerEngine:
         continuous_batching: bool = True,
         request_timeout_s: float = 0.0,
         fuse_all: bool = False,
+        speculative_ngram: bool = False,
+        speculative_k: int = 5,
     ) -> "W4A16ServerEngine":
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1164,6 +1171,8 @@ class W4A16ServerEngine:
             dtype=dtype,
             continuous_batching=continuous_batching,
             request_timeout_s=request_timeout_s,
+            speculative_ngram=speculative_ngram,
+            speculative_k=speculative_k,
         )
 
 
@@ -1188,6 +1197,8 @@ class W4A16ServerEngine:
         continuous_batching: bool = True,
         request_timeout_s: float = 0.0,
         fuse_all: bool = False,
+        speculative_ngram: bool = False,
+        speculative_k: int = 5,
     ) -> "W4A16ServerEngine":
         """Load a pre-quantized W4A16 checkpoint directly onto the GPU.
 
@@ -1290,6 +1301,8 @@ class W4A16ServerEngine:
             dtype=dtype,
             continuous_batching=continuous_batching,
             request_timeout_s=request_timeout_s,
+            speculative_ngram=speculative_ngram,
+            speculative_k=speculative_k,
         )
         engine.loaded_from_checkpoint = True
         engine.checkpoint_format = ckpt_format
@@ -1311,6 +1324,8 @@ class W4A16ServerEngine:
             "checkpoint_format": self.checkpoint_format,
             "max_batch_size": self.max_batch_size,
             "batch_wait_ms": self.batch_wait_ms,
+            "speculative_ngram": self.speculative_ngram,
+            "speculative_k": self.speculative_k,
         }
 
     def models_info(self) -> dict:
@@ -1440,17 +1455,53 @@ class W4A16ServerEngine:
                 sg_kwargs["return_logprobs"] = True
                 sg_kwargs["top_logprobs"] = top_logprobs
 
-            for step_out in self.decoder.stream_generate(
-                input_ids,
-                max_new_tokens=max_new,
-                do_sample=do_sample,
-                temperature=float(req["temperature"]),
-                top_k=int(req["top_k"]),
-                top_p=float(req["top_p"]),
-                eos_token_id=self.eos_token_ids or None,
-                generator=generator,
-                **sg_kwargs,
-            ):
+            use_spec = (
+                self.speculative_ngram
+                and self.max_batch_size == 1
+                and not want_logprobs
+                and repetition_penalty == 1.0
+                and presence_penalty == 0.0
+                and frequency_penalty == 0.0
+                and getattr(self.decoder, "model", None) is not None
+            )
+            if use_spec:
+                import w4a16_triton as _w4
+                if self._spec_decoder is None:
+                    self._spec_decoder = _w4.SpeculativeDecoder(
+                        self.decoder.model,
+                        max_cache_len=int(self.decoder.max_cache_len),
+                        num_draft_tokens=self.speculative_k,
+                        kv_cache_dtype=getattr(self.decoder, "kv_cache_dtype", "fp16"),
+                        kv_quant_mode=getattr(self.decoder, "kv_quant_mode", "asymmetric"),
+                        kv_group_size=getattr(self.decoder, "kv_group_size", None),
+                    )
+                token_iter = (
+                    torch.tensor([[tok_i]], dtype=torch.long)
+                    for tok_i in self._spec_decoder.stream(
+                        input_ids,
+                        max_new_tokens=max_new,
+                        do_sample=do_sample,
+                        temperature=float(req["temperature"]) if do_sample else 1.0,
+                        top_k=int(req["top_k"]),
+                        top_p=float(req["top_p"]),
+                        eos_token_id=self.eos_token_ids or None,
+                        seed=seed,
+                    )
+                )
+            else:
+                token_iter = self.decoder.stream_generate(
+                    input_ids,
+                    max_new_tokens=max_new,
+                    do_sample=do_sample,
+                    temperature=float(req["temperature"]),
+                    top_k=int(req["top_k"]),
+                    top_p=float(req["top_p"]),
+                    eos_token_id=self.eos_token_ids or None,
+                    generator=generator,
+                    **sg_kwargs,
+                )
+
+            for step_out in token_iter:
                 if cancel_event.is_set():
                     finish_reason = "cancelled"
                     with self._metrics_lock:
@@ -2185,6 +2236,12 @@ class W4A16ServerEngine:
 
     def close(self) -> None:
         self._closed = True
+        if getattr(self, "_spec_decoder", None) is not None:
+            try:
+                self._spec_decoder.close()
+            except Exception:
+                pass
+            self._spec_decoder = None
         if self._batcher_thread is not None:
             with self._queue_cond:
                 self._stop_batcher = True
@@ -2755,6 +2812,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable all CUDA-Graph-safe fusions (SwiGLU, QKV, RMSNorm, RoPE, Residual+RMSNorm, Flash-Decode)",
     )
+    p.add_argument(
+        "--speculative-ngram",
+        action="store_true",
+        help="Enable lossless zero-VRAM N-gram / prompt-lookup speculative decoding for single-request serving",
+    )
+    p.add_argument(
+        "--speculative-k",
+        type=int,
+        default=5,
+        help="Max draft tokens proposed per step when --speculative-ngram is enabled (default: 5)",
+    )
     return p
 
 
@@ -2789,6 +2857,8 @@ def main(argv: list[str] | None = None) -> int:
             continuous_batching=not args.no_continuous_batching,
             request_timeout_s=args.request_timeout_s,
             fuse_all=args.fuse_all,
+            speculative_ngram=args.speculative_ngram,
+            speculative_k=args.speculative_k,
         )
         return _serve_engine(engine, args)
     if not args.model:
@@ -2817,6 +2887,8 @@ def main(argv: list[str] | None = None) -> int:
         continuous_batching=not args.no_continuous_batching,
         request_timeout_s=args.request_timeout_s,
         fuse_all=args.fuse_all,
+        speculative_ngram=args.speculative_ngram,
+        speculative_k=args.speculative_k,
     )
     return _serve_engine(engine, args)
 

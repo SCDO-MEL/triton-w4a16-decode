@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "2.4.0"
+    assert w4.__version__ == "2.5.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "2.4.0"
+    assert w4.__version__ == "2.5.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3873,7 +3873,7 @@ def test_v210_int8_flash_decode_validation_and_bench_cli():
 
 
 def test_v220_version_and_exports():
-    assert w4.__version__ == "2.4.0"
+    assert w4.__version__ == "2.5.0"
     assert hasattr(w4, "Int4StaticLayer")
     assert hasattr(w4, "Int4StaticCache")
     assert hasattr(w4, "Int4StaticKVCache")
@@ -4185,7 +4185,7 @@ def test_v230_paged_decode_validation_and_bench_cli():
     assert "Triton Paged (us)" in md and "14.01x" in md
     rep = w4a16_bench.build_json_report({"gpu": "test"}, [], paged_decode_rows=sample)
     assert "paged_decode_results" in rep and len(rep["paged_decode_results"]) == 1
-    assert w4.__version__ == "2.4.0"
+    assert w4.__version__ == "2.5.0"
 
 
 # ---------------------------------------------------------------------------
@@ -4397,3 +4397,196 @@ def test_v240_quantized_paged_validation_and_bench_cli():
         int4_paged_decode_rows=sample,
     )
     assert "int8_paged_decode_results" in rep and "int4_paged_decode_results" in rep
+
+
+# ---------------------------------------------------------------------------
+# v2.5.0: PagedKVCache.truncate_seq, NgramPromptProposer, SpeculativeDecoder,
+# w4a16-serve --speculative-ngram, and w4a16-bench --speculative
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("kv_dtype", ["fp16", "int8", "int4"])
+def test_paged_kv_cache_truncate_seq_and_cow_refcounts(kv_dtype):
+    """truncate_seq frees trailing blocks cleanly and strictly respects CoW shared refcounts."""
+    cache = w4.PagedKVCache(
+        num_blocks=16,
+        block_size=4,
+        num_hidden_layers=2,
+        kv_cache_dtype=kv_dtype,
+    )
+    cache.allocate_seq(0, num_tokens=10)  # 3 blocks (4, 4, 2)
+    assert cache.utilization()["used_blocks"] == 3
+    assert cache._seq_lens[0] == 10
+
+    # Fork 8-token shared prefix (first 2 blocks) to seq 1
+    cache.fork_prefix(0, 1, prefix_tokens=8)
+    shared_b0, shared_b1 = cache._seq_block_tables[0][0], cache._seq_block_tables[0][1]
+    assert cache._ref_counts[shared_b0] == 2
+    assert cache._ref_counts[shared_b1] == 2
+    assert cache.utilization()["used_blocks"] == 3
+
+    # Append 5 tokens to seq 1 -> adds 2 private blocks (total used = 5)
+    cache.append_slots(1, 5)
+    assert cache._seq_lens[1] == 13
+    assert cache.utilization()["used_blocks"] == 5
+
+    # Truncate seq 1 from 13 -> 9 (releases 1 private block)
+    cache.set_active_seqs([1])
+    cache.truncate_seq(1, 9)
+    assert cache._seq_lens[1] == 9
+    assert cache.utilization()["used_blocks"] == 4
+    assert cache.layers[0]._layer_seq_len == 9
+
+    # Truncate seq 1 all the way to 4 (releases private block + decrefs shared_b1 from 2->1)
+    cache.truncate_seq(1, 4)
+    assert cache._seq_lens[1] == 4
+    assert cache._ref_counts[shared_b1] == 1  # Still held by seq 0!
+    assert cache._ref_counts[shared_b0] == 2
+    assert cache.utilization()["used_blocks"] == 3
+
+    # Truncate seq 0 from 10 -> 0 (releases seq 0's private tail block + shared_b1 -> 0 + decrefs shared_b0 2->1)
+    cache.truncate_seq(0, 0)
+    assert cache._seq_lens[0] == 0
+    assert cache._ref_counts[shared_b1] == 0
+    assert cache._ref_counts[shared_b0] == 1
+    assert cache.utilization()["used_blocks"] == 1
+
+    # Invalid bounds raise ValueError / KeyError
+    with pytest.raises(ValueError):
+        cache.truncate_seq(1, -1)
+    with pytest.raises(ValueError):
+        cache.truncate_seq(1, 5)
+    with pytest.raises(KeyError):
+        cache.truncate_seq(99, 0)
+
+
+def test_ngram_prompt_proposer_longest_and_most_recent_match():
+    """NgramPromptProposer finds the longest matching suffix and most recent prior match."""
+    prop = w4.NgramPromptProposer(max_ngram=4, min_ngram=2, num_draft_tokens=5)
+    # Prompt has [1, 2, 3, 10, 11, 12, 13, 14, 15, 2, 3, 20, 21, 1, 2, 3]
+    # Longest suffix of len 3 is [1, 2, 3] -> follows with [10, 11, 12, 13, 14]
+    seq = [1, 2, 3, 10, 11, 12, 13, 14, 15, 2, 3, 20, 21, 1, 2, 3]
+    assert prop.propose(seq) == [10, 11, 12, 13, 14]
+    assert prop.propose(seq, max_draft=3) == [10, 11, 12]
+
+    # Most recent match for [2, 3] when 3-gram does not match
+    seq2 = [9, 2, 3, 50, 51, 8, 2, 3, 60, 61, 7, 2, 3]
+    assert prop.propose(seq2, max_draft=2) == [60, 61]
+
+    # No match -> empty list
+    assert prop.propose([1, 2, 3, 4, 5]) == []
+
+    # Validation errors
+    with pytest.raises(ValueError):
+        w4.NgramPromptProposer(min_ngram=0)
+    with pytest.raises(ValueError):
+        w4.NgramPromptProposer(max_ngram=2, min_ngram=3)
+    with pytest.raises(ValueError):
+        w4.NgramPromptProposer(num_draft_tokens=0)
+
+
+class _MockNextTokenLM(torch.nn.Module):
+    """Deterministic toy causal LM where next token = (token + shift) % vocab (or custom table)."""
+
+    def __init__(self, vocab_size: int = 32, shift: int = 1, noise_scale: float = 0.0):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.shift = shift
+        self.noise_scale = noise_scale
+        self.dummy_param = torch.nn.Parameter(torch.zeros(1))
+        self.forward_calls = 0
+
+    def forward(self, input_ids: torch.Tensor, **kwargs):
+        self.forward_calls += 1
+        B, T = input_ids.shape
+        logits = torch.full((B, T, self.vocab_size), -10.0, dtype=torch.float32, device=input_ids.device)
+        next_toks = (input_ids + self.shift) % self.vocab_size
+        logits.scatter_(2, next_toks.unsqueeze(-1), 10.0)
+        if self.noise_scale > 0.0:
+            alt_toks = (next_toks + 1) % self.vocab_size
+            logits.scatter_(2, alt_toks.unsqueeze(-1), 10.0 - self.noise_scale)
+        return type("Out", (), {"logits": logits})()
+
+
+def test_speculative_decoder_ngram_greedy_exact_match():
+    """SpeculativeDecoder in N-gram mode produces 100% identical greedy output with fewer forward passes."""
+    target = _MockNextTokenLM(vocab_size=16, shift=1)
+    # Prompt contains the repeating cycle 0..15 so n-gram proposer matches every step!
+    prompt = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2]], dtype=torch.long)
+
+    with w4.SpeculativeDecoder(
+        target,
+        max_cache_len=128,
+        num_draft_tokens=5,
+        use_cuda_graph=False,
+    ) as dec:
+        out, stats = dec.generate(prompt, max_new_tokens=24, do_sample=False, return_stats=True)
+
+    gen = out[0, prompt.shape[1] :].tolist()
+    expected = [(2 + i + 1) % 16 for i in range(24)]
+    assert gen == expected
+    assert stats["mode"] == "ngram"
+    assert stats["acceptance_rate"] == 1.0
+    assert stats["mean_tokens_per_step"] > 4.0
+    assert stats["target_forward_passes"] < 10  # 24 tokens in <= 6 target passes!
+
+
+def test_speculative_decoder_draft_model_greedy_and_rejection_sampling():
+    """SpeculativeDecoder with draft_model is lossless for both greedy (imperfect draft) and rejection sampling."""
+    target = _MockNextTokenLM(vocab_size=16, shift=1, noise_scale=0.5)
+    # Draft model has a different shift=2 -> 0% acceptance in greedy, must still match target 100%!
+    bad_draft = _MockNextTokenLM(vocab_size=16, shift=2)
+    prompt = torch.tensor([[1, 2, 3]], dtype=torch.long)
+
+    with w4.SpeculativeDecoder(target, bad_draft, max_cache_len=64, num_draft_tokens=4, use_cuda_graph=False) as dec:
+        out_bad, stats_bad = dec.generate(prompt, max_new_tokens=10, do_sample=False, return_stats=True)
+    assert out_bad[0, 3:].tolist() == [(3 + i + 1) % 16 for i in range(10)]
+    assert stats_bad["acceptance_rate"] == 0.0
+
+    # Matching draft -> 100% acceptance in greedy
+    good_draft = _MockNextTokenLM(vocab_size=16, shift=1)
+    with w4.SpeculativeDecoder(target, good_draft, max_cache_len=64, num_draft_tokens=4, use_cuda_graph=False) as dec:
+        out_good, stats_good = dec.generate(prompt, max_new_tokens=10, do_sample=False, return_stats=True)
+    assert out_good[0, 3:].tolist() == [(3 + i + 1) % 16 for i in range(10)]
+    assert stats_good["acceptance_rate"] == 1.0
+
+    # Lossless Leviathan rejection sampling (do_sample=True) runs cleanly and respects EOS / max_new_tokens
+    with w4.SpeculativeDecoder(target, good_draft, max_cache_len=64, num_draft_tokens=3, use_cuda_graph=False) as dec:
+        out_samp, stats_samp = dec.generate(
+            prompt, max_new_tokens=12, do_sample=True, temperature=0.8, top_p=0.95, seed=42, return_stats=True
+        )
+    assert out_samp.shape == (1, 15)
+    assert stats_samp["generated_tokens"] == 12
+    assert 0.0 <= stats_samp["acceptance_rate"] <= 1.0
+
+
+def test_serve_and_bench_v250_speculative_cli_and_report():
+    """Verify w4a16-serve --speculative-ngram/--speculative-k and w4a16-bench --speculative formatting."""
+    import w4a16_serve as ws
+    import w4a16_bench as wb
+
+    s_args = ws.build_arg_parser().parse_args(["--model", "demo", "--speculative-ngram", "--speculative-k", "7"])
+    assert s_args.speculative_ngram is True
+    assert s_args.speculative_k == 7
+
+    b_args = wb.build_arg_parser().parse_args(["--speculative", "--model", "demo", "--speculative-k", "6", "--speculative-tokens", "64"])
+    assert b_args.speculative is True
+    assert b_args.model == "demo"
+    assert b_args.speculative_k == 6
+    assert b_args.speculative_tokens == 64
+
+    rows = [
+        {
+            "prompt": "code_refactor",
+            "cache": "StaticCache",
+            "baseline_tok_s": 118.5,
+            "spec_tok_s": 245.0,
+            "speedup": 2.07,
+            "acceptance_rate": 0.72,
+            "mean_tokens_per_step": 3.85,
+            "exact_match": "128/128",
+        }
+    ]
+    md = wb.format_speculative_markdown_table(rows)
+    assert "code_refactor" in md and "2.07x" in md and "128/128" in md
+    rep = wb.build_json_report({"version": w4.__version__}, [], speculative_rows=rows)
+    assert "speculative_results" in rep and len(rep["speculative_results"]) == 1
+    assert w4.__version__ == "2.5.0"

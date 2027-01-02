@@ -51,7 +51,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -9447,6 +9447,33 @@ class PagedKVCache(_HFCacheBase):
         if seq_id in self._active_seq_ids:
             self._active_seq_ids = [s for s in self._active_seq_ids if s != seq_id]
 
+    def truncate_seq(self, seq_id: int, new_len: int) -> None:
+        """Roll back seq_id to 0 <= new_len <= current_len, releasing trailing physical blocks.
+
+        Strictly respects Copy-on-Write reference counts: shared prefix blocks are only
+        returned to the free list when their ref_count reaches 0. Works identically across
+        fp16, bf16, int8, and int4 physical block pools.
+        """
+        if seq_id not in self._seq_block_tables:
+            raise KeyError(f"Sequence {seq_id} is not allocated")
+        cur_len = self._seq_lens[seq_id]
+        nlen = int(new_len)
+        if nlen < 0 or nlen > cur_len:
+            raise ValueError(f"new_len ({nlen}) must be in [0, {cur_len}]")
+        if nlen < cur_len:
+            bs = self.block_size
+            needed_blocks = (nlen + bs - 1) // bs if nlen > 0 else 0
+            blocks = self._seq_block_tables[seq_id]
+            while len(blocks) > needed_blocks:
+                blk = blocks.pop()
+                self._decref_physical_block(blk)
+            self._seq_lens[seq_id] = nlen
+        self._step_prepared = False
+        if seq_id in self._active_seq_ids:
+            cur_max = max((self._seq_lens[s] for s in self._active_seq_ids), default=0)
+            for layer in self.layers:
+                layer._layer_seq_len = cur_max
+
     def append_slots(self, seq_id: int, num_new_tokens: int = 1) -> list[int]:
         """Append num_new_tokens slots to seq_id, performing Copy-on-Write if the tail block is shared."""
         if seq_id not in self._seq_block_tables:
@@ -10949,6 +10976,681 @@ class CUDAGraphDecoder:
         self.close()
         return False
 
+
+# ---------------------------------------------------------------------------
+# Lossless Speculative Decoding (v2.5.0)
+# ---------------------------------------------------------------------------
+def _spec_logits_to_probs(
+    logits: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+) -> torch.Tensor:
+    """Convert 1-D logits [V] into normalized float32 probabilities after temperature/top-k/top-p."""
+    scores = logits.float()
+    temp = float(temperature)
+    if temp <= 0.0:
+        raise ValueError(f"temperature must be > 0 for sampling, got {temperature}")
+    if temp != 1.0:
+        scores = scores / temp
+    vocab_size = scores.shape[-1]
+    if top_k > 0 and top_k < vocab_size:
+        kth = torch.topk(scores, int(top_k), dim=-1).values[..., -1:]
+        scores = scores.masked_fill(scores < kth, float("-inf"))
+    if top_p < 1.0:
+        sorted_logits, sorted_indices = torch.sort(scores, dim=-1, descending=True)
+        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+        sorted_remove = (cumulative_probs - sorted_probs) > float(top_p)
+        sorted_remove[..., 0] = False
+        remove_mask = torch.zeros_like(sorted_remove)
+        remove_mask.scatter_(dim=-1, index=sorted_indices, src=sorted_remove)
+        scores = scores.masked_fill(remove_mask, float("-inf"))
+    return torch.softmax(scores, dim=-1)
+
+
+class NgramPromptProposer:
+    """Zero-VRAM O(L) prompt-lookup / n-gram self-speculative token proposer.
+
+    Scans the prompt + generated token history from the end for the longest matching
+    suffix n-gram (min_ngram .. max_ngram) and proposes up to num_draft_tokens
+    continuation tokens immediately following the most recent prior match.
+    """
+
+    def __init__(
+        self,
+        max_ngram: int = 4,
+        min_ngram: int = 2,
+        num_draft_tokens: int = 5,
+    ):
+        min_n = int(min_ngram)
+        max_n = int(max_ngram)
+        k = int(num_draft_tokens)
+        if min_n < 1:
+            raise ValueError(f"min_ngram must be >= 1, got {min_ngram}")
+        if max_n < min_n:
+            raise ValueError(f"max_ngram ({max_ngram}) must be >= min_ngram ({min_ngram})")
+        if k < 1:
+            raise ValueError(f"num_draft_tokens must be >= 1, got {num_draft_tokens}")
+        self.min_ngram = min_n
+        self.max_ngram = max_n
+        self.num_draft_tokens = k
+
+    def propose(
+        self,
+        token_ids: Sequence[int],
+        max_draft: int | None = None,
+    ) -> list[int]:
+        """Return up to max_draft continuation tokens matching the longest trailing n-gram."""
+        k = self.num_draft_tokens if max_draft is None else min(int(max_draft), self.num_draft_tokens)
+        n_toks = len(token_ids)
+        if k <= 0 or n_toks < self.min_ngram + 1:
+            return []
+        toks = token_ids if isinstance(token_ids, list) else list(token_ids)
+        top_n = min(self.max_ngram, n_toks - 1)
+        last_tok = toks[-1]
+        for n in range(top_n, self.min_ngram - 1, -1):
+            suffix = toks[n_toks - n :]
+            # Search backwards from the most recent possible occurrence before the suffix itself
+            limit = n_toks - n - 1
+            for i in range(limit, -1, -1):
+                if toks[i + n - 1] == last_tok and toks[i : i + n] == suffix:
+                    end = min(i + n + k, n_toks)
+                    if end > i + n:
+                        return toks[i + n : end]
+        return []
+
+
+class SpeculativeDecoder:
+    """Lossless speculative decoding runner for W4A16 Hugging Face causal LMs.
+
+    Supports two mathematically lossless modes:
+    1. Prompt-Lookup / N-gram Self-Speculative mode (draft_model=None):
+       Uses NgramPromptProposer (zero extra VRAM) to propose up to K continuation tokens
+       and verifies [last_token, d_0, ..., d_{m-1}] in one single target W4A16 forward pass.
+    2. Draft-Model Speculative mode (draft_model=<nn.Module>):
+       Runs K fast draft steps, verifies all K+1 positions in one target forward pass,
+       and cleanly rolls back rejected KV slots on both target and draft caches.
+
+    Supports StaticCache, Int8StaticCache, Int4StaticCache, and PagedKVCache (using
+    PagedKVCache.truncate_seq for exact physical block rollback), plus optional CUDA-Graph
+    acceleration for both T=1 fallback and T=K+1 verify steps on StaticCache.
+    """
+
+    def __init__(
+        self,
+        target_model: nn.Module,
+        draft_model: nn.Module | None = None,
+        *,
+        max_cache_len: int = 2048,
+        num_draft_tokens: int = 5,
+        ngram_min: int = 2,
+        ngram_max: int = 4,
+        kv_cache_dtype: str = "fp16",
+        kv_quant_mode: str = "asymmetric",
+        kv_group_size: int | None = None,
+        use_paged_cache: bool = False,
+        block_size: int = 16,
+        use_flash_decode: bool = True,
+        use_cuda_graph: bool = True,
+        device: torch.device | str | None = None,
+    ):
+        if int(max_cache_len) <= 1:
+            raise ValueError(f"max_cache_len must be > 1, got {max_cache_len}")
+        if int(num_draft_tokens) < 1:
+            raise ValueError(f"num_draft_tokens must be >= 1, got {num_draft_tokens}")
+        kv_dtype_norm = str(kv_cache_dtype).lower()
+        if kv_dtype_norm not in ("fp16", "bf16", "int8", "int4"):
+            raise ValueError(f"kv_cache_dtype must be 'fp16', 'bf16', 'int8', or 'int4', got {kv_cache_dtype!r}")
+
+        self.target_model = target_model
+        self.draft_model = draft_model
+        self.max_cache_len = int(max_cache_len)
+        self.num_draft_tokens = int(num_draft_tokens)
+        self.kv_cache_dtype = kv_dtype_norm
+        self.kv_quant_mode = str(kv_quant_mode).lower()
+        self.kv_group_size = None if kv_group_size is None else int(kv_group_size)
+        self.use_paged_cache = bool(use_paged_cache)
+        self.block_size = int(block_size)
+        self.use_flash_decode = bool(use_flash_decode)
+        self.proposer = NgramPromptProposer(
+            max_ngram=ngram_max,
+            min_ngram=ngram_min,
+            num_draft_tokens=self.num_draft_tokens,
+        )
+
+        if device is None:
+            try:
+                device = next(target_model.parameters()).device
+            except StopIteration:
+                device = torch.device("cpu")
+        self.device = torch.device(device)
+        self.use_cuda_graph = bool(use_cuda_graph) and self.device.type == "cuda" and (not self.use_paged_cache)
+        self._closed = False
+        self._last_stats: dict[str, int | float | str] = {}
+
+        # Build caches for target (and optional draft)
+        self.target_cache = self._build_cache(target_model)
+        self.draft_cache = self._build_cache(draft_model) if draft_model is not None else None
+
+        # Configure flash / paged decode attention hook on target model
+        self._target_prev_attn: str | None = None
+        self._target_flash_enabled: bool = False
+        self._target_static_cache_lens: torch.Tensor | None = None
+        self._target_flash_state: list | None = None
+        self._setup_target_attention_hook()
+
+        # Optional CUDA Graphs for T=1 and T=K+1 on StaticCache
+        self._graph_t1: torch.cuda.CUDAGraph | None = None
+        self._graph_tk: torch.cuda.CUDAGraph | None = None
+        self._t1_in: torch.Tensor | None = None
+        self._t1_pos: torch.Tensor | None = None
+        self._t1_logits: torch.Tensor | None = None
+        self._tk_in: torch.Tensor | None = None
+        self._tk_pos: torch.Tensor | None = None
+        self._tk_logits: torch.Tensor | None = None
+        self._tk_arange: torch.Tensor | None = None
+        if self.use_cuda_graph and self.target_cache is not None:
+            self._capture_cuda_graphs()
+
+    def _build_cache(self, model: nn.Module | None):
+        if model is None:
+            return None
+        cfg = getattr(model, "config", None)
+        if self.use_paged_cache:
+            num_layers = int(getattr(cfg, "num_hidden_layers", 1)) if cfg is not None else 1
+            num_blocks = max(4, (self.max_cache_len + self.block_size - 1) // self.block_size + 4)
+            return PagedKVCache(
+                config=cfg,
+                num_blocks=num_blocks,
+                block_size=self.block_size,
+                num_hidden_layers=num_layers,
+                native_paged_decode=self.use_flash_decode,
+                kv_cache_dtype=self.kv_cache_dtype,
+                kv_quant_mode=self.kv_quant_mode,
+                kv_group_size=self.kv_group_size,
+            )
+        if cfg is None:
+            return None
+        if self.kv_cache_dtype == "int8":
+            return Int8StaticCache(
+                config=cfg,
+                max_cache_len=self.max_cache_len,
+                quant_mode=self.kv_quant_mode,
+                group_size=self.kv_group_size,
+            )
+        if self.kv_cache_dtype == "int4":
+            return Int4StaticCache(
+                config=cfg,
+                max_cache_len=self.max_cache_len,
+                quant_mode=self.kv_quant_mode,
+                group_size=self.kv_group_size,
+            )
+        try:
+            from transformers import StaticCache
+            return StaticCache(config=cfg, max_cache_len=self.max_cache_len)
+        except Exception:
+            return None
+
+    def _setup_target_attention_hook(self) -> None:
+        if self.use_paged_cache and isinstance(self.target_cache, PagedKVCache):
+            if self.use_flash_decode and self.device.type == "cuda":
+                self.target_cache.attach_to_model(self.target_model)
+            return
+        cfg = getattr(self.target_model, "config", None)
+        if cfg is not None and hasattr(cfg, "_attn_implementation"):
+            self._target_prev_attn = cfg._attn_implementation
+            if self.use_flash_decode and self.device.type == "cuda" and _register_hf_flash_decode_attention():
+                cfg._attn_implementation = "w4a16_flash_decode"
+                self._target_static_cache_lens = torch.ones((1,), dtype=torch.int32, device=self.device)
+                self._target_flash_state = [
+                    self._target_static_cache_lens,
+                    False,
+                    self.target_cache if self.kv_cache_dtype in ("int8", "int4") else None,
+                ]
+                cfg._w4a16_flash_decode_state = self._target_flash_state
+                self._target_flash_enabled = True
+
+    def _set_flash_active(self, active: bool) -> None:
+        if self._target_flash_state is not None:
+            self._target_flash_state[1] = bool(active)
+        if isinstance(self.target_cache, (Int8StaticCache, Int4StaticCache)):
+            self.target_cache.set_native_decode(bool(active) and self._target_flash_enabled)
+
+    def _capture_cuda_graphs(self) -> None:
+        """Capture T=1 fallback and T=K+1 verify CUDA Graphs for StaticCache target model."""
+        K1 = self.num_draft_tokens + 1
+        if K1 >= self.max_cache_len:
+            self.use_cuda_graph = False
+            return
+        with torch.inference_mode():
+            self._t1_in = torch.zeros((1, 1), dtype=torch.long, device=self.device)
+            self._t1_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
+            self._tk_in = torch.zeros((1, K1), dtype=torch.long, device=self.device)
+            self._tk_pos = torch.arange(K1, dtype=torch.long, device=self.device)
+            self._tk_arange = torch.arange(K1, dtype=torch.long, device=self.device)
+
+            # Initialize cache tensors on default stream
+            self._set_flash_active(True)
+            self.target_model(
+                input_ids=self._t1_in,
+                past_key_values=self.target_cache,
+                cache_position=self._t1_pos,
+                use_cache=True,
+            )
+
+            s = torch.cuda.Stream(device=self.device)
+            s.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(s):
+                self._set_flash_active(True)
+                for _ in range(3):
+                    self.target_model(
+                        input_ids=self._t1_in,
+                        past_key_values=self.target_cache,
+                        cache_position=self._t1_pos,
+                        use_cache=True,
+                    )
+                self._set_flash_active(False)
+                for _ in range(3):
+                    self.target_model(
+                        input_ids=self._tk_in,
+                        past_key_values=self.target_cache,
+                        cache_position=self._tk_pos,
+                        use_cache=True,
+                    )
+            torch.cuda.current_stream(self.device).wait_stream(s)
+
+            # Capture T=1 graph (with flash decode active)
+            self._set_flash_active(True)
+            self._graph_t1 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._graph_t1):
+                self._t1_logits = self.target_model(
+                    input_ids=self._t1_in,
+                    past_key_values=self.target_cache,
+                    cache_position=self._t1_pos,
+                    use_cache=True,
+                ).logits
+
+            # Capture T=K+1 verify graph (SDPA causal mask over K+1 queries)
+            self._set_flash_active(False)
+            self._graph_tk = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._graph_tk):
+                self._tk_logits = self.target_model(
+                    input_ids=self._tk_in,
+                    past_key_values=self.target_cache,
+                    cache_position=self._tk_pos,
+                    use_cache=True,
+                ).logits
+
+            self._reset_cache(self.target_cache)
+
+    def _reset_cache(self, cache) -> None:
+        if cache is None:
+            return
+        cache.reset()
+        if isinstance(cache, PagedKVCache):
+            cache.allocate_seq(0, 0)
+            cache.set_active_seqs([0])
+
+    def _rewind_cache(self, cache, new_len: int, old_len: int) -> None:
+        if cache is None or new_len >= old_len:
+            return
+        if isinstance(cache, PagedKVCache):
+            cache.truncate_seq(0, new_len)
+        else:
+            rewind_static_cache(cache, new_len, zero_from=new_len)
+
+    def _forward_model(
+        self,
+        model: nn.Module,
+        cache,
+        input_ids: torch.Tensor,
+        pos_start: int,
+        *,
+        is_target: bool = False,
+    ) -> torch.Tensor:
+        T = int(input_ids.shape[1])
+        if is_target and self.use_cuda_graph and self._graph_t1 is not None and T == 1:
+            self._t1_in.copy_(input_ids)
+            self._t1_pos.fill_(pos_start)
+            if self._target_static_cache_lens is not None:
+                self._target_static_cache_lens.fill_(pos_start + 1)
+            self._set_flash_active(True)
+            self._graph_t1.replay()
+            return self._t1_logits
+
+        if is_target and self.use_cuda_graph and self._graph_tk is not None and T == self.num_draft_tokens + 1:
+            self._tk_in.copy_(input_ids)
+            self._tk_pos.copy_(self._tk_arange).add_(pos_start)
+            self._set_flash_active(False)
+            self._graph_tk.replay()
+            return self._tk_logits
+
+        cache_pos = torch.arange(pos_start, pos_start + T, device=self.device, dtype=torch.long)
+        if is_target and isinstance(cache, PagedKVCache):
+            cache.set_active_seqs([0])
+            cache.prepare_step([0], num_new_tokens=T, device=self.device)
+        if is_target and not isinstance(cache, PagedKVCache):
+            use_fd = (T == 1) and self._target_flash_enabled
+            if use_fd and self._target_static_cache_lens is not None:
+                self._target_static_cache_lens.fill_(pos_start + 1)
+            self._set_flash_active(use_fd)
+
+        kwargs: dict = {}
+        if cache is not None:
+            kwargs["past_key_values"] = cache
+            kwargs["cache_position"] = cache_pos
+            kwargs["use_cache"] = True
+        try:
+            out = model(input_ids=input_ids, **kwargs)
+        except TypeError:
+            # Lightweight mock models without cache_position / use_cache
+            out = model(input_ids)
+        finally:
+            if is_target and not isinstance(cache, PagedKVCache):
+                self._set_flash_active(False)
+        return out.logits if hasattr(out, "logits") else out
+
+    @torch.inference_mode()
+    def stream(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        max_new_tokens: int = 128,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        eos_token_id: int | Sequence[int] | None = None,
+        seed: int | None = None,
+    ):
+        """Stream generated token IDs (int) using lossless speculative decoding.
+
+        Populates self._last_stats upon completion (or early break).
+        """
+        if self._closed:
+            raise RuntimeError("SpeculativeDecoder has been closed")
+        if input_ids.dim() == 1:
+            input_ids = input_ids.unsqueeze(0)
+        if input_ids.shape[0] != 1:
+            raise ValueError(f"SpeculativeDecoder currently supports batch_size=1, got {input_ids.shape[0]}")
+        prompt_len = int(input_ids.shape[1])
+        if prompt_len == 0:
+            raise ValueError("input_ids must have length >= 1")
+        if prompt_len >= self.max_cache_len:
+            raise ValueError(f"prompt_len ({prompt_len}) must be < max_cache_len ({self.max_cache_len})")
+
+        max_new = min(int(max_new_tokens), self.max_cache_len - prompt_len)
+        eos_set = set(_normalize_eos_token_ids(eos_token_id))
+        gen = make_sampling_generator(seed, self.device) if (do_sample and seed is not None) else None
+
+        input_ids = input_ids.to(device=self.device, dtype=torch.long)
+        self._reset_cache(self.target_cache)
+        if self.draft_model is not None:
+            self._reset_cache(self.draft_cache)
+
+        t_start = _time.perf_counter()
+        target_forward_passes = 0
+        proposed_tokens = 0
+        accepted_tokens = 0
+        generated_count = 0
+
+        # Prefill target (and draft if present)
+        prefill_logits = self._forward_model(self.target_model, self.target_cache, input_ids, 0, is_target=True)
+        target_forward_passes += 1
+        if self.draft_model is not None:
+            self._forward_model(self.draft_model, self.draft_cache, input_ids, 0, is_target=False)
+
+        first_logits = prefill_logits[0, -1, :]
+        if do_sample:
+            p0 = _spec_logits_to_probs(first_logits, temperature=temperature, top_k=top_k, top_p=top_p)
+            last_token = int(torch.multinomial(p0, num_samples=1, generator=gen).item())
+        else:
+            last_token = int(first_logits.argmax(dim=-1).item())
+
+        all_tokens: list[int] = [int(t) for t in input_ids[0].tolist()]
+        all_tokens.append(last_token)
+        generated_count = 1
+        cache_pos = prompt_len
+
+        yield last_token
+        if last_token in eos_set or generated_count >= max_new:
+            elapsed = max(_time.perf_counter() - t_start, 1e-9)
+            self._last_stats = {
+                "mode": "draft_model" if self.draft_model is not None else "ngram",
+                "cache": "paged" if self.use_paged_cache else self.kv_cache_dtype,
+                "generated_tokens": generated_count,
+                "target_forward_passes": target_forward_passes,
+                "proposed_tokens": proposed_tokens,
+                "accepted_tokens": accepted_tokens,
+                "acceptance_rate": 0.0,
+                "mean_tokens_per_step": float(generated_count) / max(target_forward_passes, 1),
+                "elapsed_s": elapsed,
+                "tokens_per_sec": float(generated_count) / elapsed,
+            }
+            return
+
+        K = self.num_draft_tokens
+        while generated_count < max_new and cache_pos < self.max_cache_len:
+            rem = max_new - generated_count
+            # Need cache_pos + m + 1 <= max_cache_len => m <= max_cache_len - cache_pos - 1
+            step_k = min(K, rem - 1, self.max_cache_len - cache_pos - 1)
+            if step_k < 0:
+                step_k = 0
+
+            draft_tokens: list[int] = []
+            draft_probs: list[torch.Tensor] | None = None
+            draft_cache_len = cache_pos
+
+            if step_k > 0:
+                if self.draft_model is None:
+                    draft_tokens = self.proposer.propose(all_tokens, max_draft=step_k)
+                else:
+                    draft_probs = [] if do_sample else None
+                    cur_tok = last_token
+                    for j in range(step_k):
+                        d_in = torch.tensor([[cur_tok]], dtype=torch.long, device=self.device)
+                        d_logits = self._forward_model(
+                            self.draft_model, self.draft_cache, d_in, cache_pos + j, is_target=False
+                        )[0, -1, :]
+                        draft_cache_len = cache_pos + j + 1
+                        if do_sample:
+                            pd = _spec_logits_to_probs(d_logits, temperature=temperature, top_k=top_k, top_p=top_p)
+                            nxt_d = int(torch.multinomial(pd, num_samples=1, generator=gen).item())
+                            draft_probs.append(pd)
+                        else:
+                            nxt_d = int(d_logits.argmax(dim=-1).item())
+                        draft_tokens.append(nxt_d)
+                        cur_tok = nxt_d
+
+            m = len(draft_tokens)
+            # Determine if we can use the captured T=K+1 CUDA graph (padding 0 < m < K safely since causal)
+            use_padded_tk = (
+                m > 0
+                and self.use_cuda_graph
+                and self._graph_tk is not None
+                and (cache_pos + K + 1) <= self.max_cache_len
+            )
+            if use_padded_tk and m < K:
+                verify_seq = [last_token] + draft_tokens + [0] * (K - m)
+                verify_len = K + 1
+            else:
+                verify_seq = [last_token] + draft_tokens
+                verify_len = m + 1
+
+            v_in = torch.tensor([verify_seq], dtype=torch.long, device=self.device)
+            v_logits = self._forward_model(
+                self.target_model, self.target_cache, v_in, cache_pos, is_target=True
+            )
+            target_forward_passes += 1
+            proposed_tokens += m
+            old_target_len = cache_pos + verify_len
+
+            n_accepted = 0
+            bonus_token: int | None = None
+
+            if not do_sample:
+                # Exact greedy verification
+                preds = v_logits[0, : m + 1, :].argmax(dim=-1).tolist()
+                for j in range(m):
+                    if int(preds[j]) == draft_tokens[j]:
+                        n_accepted += 1
+                    else:
+                        bonus_token = int(preds[j])
+                        break
+                if bonus_token is None:
+                    bonus_token = int(preds[m])
+            else:
+                # Lossless Leviathan et al. rejection sampling
+                for j in range(m):
+                    pt = _spec_logits_to_probs(
+                        v_logits[0, j, :], temperature=temperature, top_k=top_k, top_p=top_p
+                    )
+                    x = draft_tokens[j]
+                    if draft_probs is not None:
+                        pd = draft_probs[j]
+                        px_d = float(pd[x].item())
+                        px_t = float(pt[x].item())
+                        acc_prob = 1.0 if px_d <= 0.0 else min(1.0, px_t / px_d)
+                    else:
+                        # Deterministic n-gram draft: p_draft(x) = 1, 0 elsewhere
+                        pd = None
+                        acc_prob = float(pt[x].item())
+                    r = float(torch.rand((), generator=gen, device=self.device).item())
+                    if r < acc_prob:
+                        n_accepted += 1
+                    else:
+                        if pd is not None:
+                            residual = torch.clamp(pt - pd, min=0.0)
+                        else:
+                            residual = pt.clone()
+                            residual[x] = 0.0
+                        rsum = float(residual.sum().item())
+                        if rsum > 1e-12:
+                            residual = residual / rsum
+                            bonus_token = int(torch.multinomial(residual, num_samples=1, generator=gen).item())
+                        else:
+                            bonus_token = int(torch.multinomial(pt, num_samples=1, generator=gen).item())
+                        break
+                if bonus_token is None:
+                    pt_m = _spec_logits_to_probs(
+                        v_logits[0, m, :], temperature=temperature, top_k=top_k, top_p=top_p
+                    )
+                    bonus_token = int(torch.multinomial(pt_m, num_samples=1, generator=gen).item())
+
+            accepted_tokens += n_accepted
+            emitted = draft_tokens[:n_accepted] + [bonus_token]
+
+            # Roll back rejected KV slots on target (and sync draft cache)
+            new_cache_pos = cache_pos + n_accepted + 1
+            if new_cache_pos < old_target_len:
+                self._rewind_cache(self.target_cache, new_cache_pos, old_target_len)
+            if self.draft_model is not None:
+                if draft_cache_len > new_cache_pos:
+                    self._rewind_cache(self.draft_cache, new_cache_pos, draft_cache_len)
+                elif draft_cache_len < new_cache_pos and m > 0:
+                    # All m draft tokens were accepted; advance draft cache by the last accepted draft token
+                    catchup_tok = torch.tensor([[draft_tokens[m - 1]]], dtype=torch.long, device=self.device)
+                    self._forward_model(
+                        self.draft_model, self.draft_cache, catchup_tok, draft_cache_len, is_target=False
+                    )
+
+            cache_pos = new_cache_pos
+            last_token = bonus_token
+
+            hit_eos = False
+            for tok in emitted:
+                if generated_count >= max_new:
+                    break
+                all_tokens.append(tok)
+                generated_count += 1
+                yield tok
+                if tok in eos_set:
+                    hit_eos = True
+                    break
+            if hit_eos:
+                break
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        elapsed = max(_time.perf_counter() - t_start, 1e-9)
+        decode_steps = max(target_forward_passes - 1, 1)
+        self._last_stats = {
+            "mode": "draft_model" if self.draft_model is not None else "ngram",
+            "cache": "paged" if self.use_paged_cache else self.kv_cache_dtype,
+            "generated_tokens": generated_count,
+            "target_forward_passes": target_forward_passes,
+            "proposed_tokens": proposed_tokens,
+            "accepted_tokens": accepted_tokens,
+            "acceptance_rate": (float(accepted_tokens) / float(proposed_tokens)) if proposed_tokens > 0 else 0.0,
+            "mean_tokens_per_step": float(max(generated_count - 1, 0)) / float(decode_steps),
+            "elapsed_s": elapsed,
+            "tokens_per_sec": float(generated_count) / elapsed,
+        }
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        max_new_tokens: int = 128,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        eos_token_id: int | Sequence[int] | None = None,
+        seed: int | None = None,
+        return_stats: bool = False,
+    ):
+        """Generate up to max_new_tokens using lossless speculative decoding.
+
+        Returns tensor [1, prompt_len + generated] (or (tensor, stats_dict) if return_stats=True).
+        """
+        if input_ids.dim() == 1:
+            input_ids = input_ids.unsqueeze(0)
+        gen_tokens = list(
+            self.stream(
+                input_ids,
+                max_new_tokens=max_new_tokens,
+                do_sample=do_sample,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                eos_token_id=eos_token_id,
+                seed=seed,
+            )
+        )
+        gen_t = torch.tensor([gen_tokens], dtype=torch.long, device=input_ids.device)
+        out = torch.cat([input_ids, gen_t], dim=1)
+        if return_stats:
+            return out, dict(self._last_stats)
+        return out
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self.use_paged_cache and isinstance(self.target_cache, PagedKVCache):
+            self.target_cache.detach_from_model(self.target_model)
+        else:
+            cfg = getattr(self.target_model, "config", None)
+            if cfg is not None:
+                if hasattr(cfg, "_w4a16_flash_decode_state"):
+                    delattr(cfg, "_w4a16_flash_decode_state")
+                if self._target_prev_attn is not None:
+                    cfg._attn_implementation = self._target_prev_attn
+        for attr in ("_graph_t1", "_graph_tk", "_t1_in", "_t1_pos", "_t1_logits", "_tk_in", "_tk_pos", "_tk_logits", "_tk_arange", "target_cache", "draft_cache"):
+            if hasattr(self, attr):
+                delattr(self, attr)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
 __all__ = [
     "__version__",
     "GROUP_SIZE",
@@ -11009,4 +11711,6 @@ __all__ = [
     "PagedKVLayer",
     "PagedKVCache",
     "CUDAGraphDecoder",
+    "NgramPromptProposer",
+    "SpeculativeDecoder",
 ]

@@ -2,6 +2,28 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.5.0 (2027-01-02)
+
+- **Lossless Speculative Decoding (`SpeculativeDecoder`, `NgramPromptProposer`)**:
+  - Added `NgramPromptProposer(max_ngram=4, min_ngram=2, num_draft_tokens=5)`: zero-VRAM `O(L)` prompt-lookup suffix matcher scanning prompt + generated history from the end for the longest matching n-gram and proposing up to `K` continuation tokens from the most recent occurrence.
+  - Added `SpeculativeDecoder(target_model, draft_model=None, ...)` supporting both **Prompt-Lookup / N-gram Self-Speculative** mode (`draft_model=None`, zero extra VRAM) and **Draft-Model Speculative** mode (`draft_model=<nn.Module>`), verifying `[last_token, d_0, ..., d_{m-1}]` in a single W4A16 target forward pass.
+  - Mathematically lossless verification for both `do_sample=False` (exact greedy match) and `do_sample=True` (Leviathan et al. rejection sampling with residual distribution resampling, including exact delta-distribution rejection sampling for deterministic N-gram drafts).
+  - Supports `StaticCache`, `Int8StaticCache`, `Int4StaticCache`, and `PagedKVCache`, plus dual CUDA-Graph capture (`T=1` Flash-Decode fallback and `T=K+1` causal verification) on `StaticCache`.
+  - Exposes `generate(..., return_stats=False)` and `stream(...)` reporting `generated_tokens`, `target_forward_passes`, `proposed_tokens`, `accepted_tokens`, `acceptance_rate`, `mean_tokens_per_step`, and `tokens_per_sec`.
+- **CoW-Safe Physical Block Rollback (`PagedKVCache.truncate_seq`)**:
+  - Added `PagedKVCache.truncate_seq(seq_id, new_len)` to roll back sequences to `0 <= new_len <= current_len`, releasing trailing physical blocks back to the free list while strictly respecting Copy-on-Write `_ref_counts` across `fp16`, `bf16`, `int8`, and `int4` block pools.
+- **CLI & Benchmark Integration**:
+  - `w4a16-serve` adds `--speculative-ngram` and `--speculative-k` (default `5`) for single-request speculative serving, surfaced in `/health`.
+  - `w4a16-bench` adds `--speculative`, `--model`, `--speculative-k`, and `--speculative-tokens` with Markdown table formatting (`format_speculative_markdown_table`) and JSON field `speculative_results`.
+- **Verified on RTX 4060 (`Qwen/Qwen2.5-0.5B-Instruct`, `fuse_all=True`, 128 greedy tokens, `K=5`)**:
+  - **N-gram `SpeculativeDecoder` (`StaticCache` + dual `T=1`/`T=K+1` CUDA-Graph vs `CUDAGraphDecoder` baseline)**:
+    - `code_refactor`: **119.70 -> 198.15 tok/s (1.66x)**, **79.3%** accept, **3.26 tok/step**, **128/128** exact match (40 target passes).
+    - `rag_extract`: **120.18 -> 180.50 tok/s (1.50x)**, **74.3%** accept, **2.76 tok/step**, **128/128** exact match (47 target passes).
+    - `summarize`: **119.24 -> 129.89 tok/s (1.09x)**, **58.8%** accept, **1.65 tok/step**, **128/128** exact match (78 target passes).
+  - **N-gram `SpeculativeDecoder` (`PagedKVCache`, eager)**: **128/128** exact match across all 3 prompts (`code_refactor` 48.29 tok/s, `rag_extract` 44.84 tok/s, `summarize` 35.89 tok/s) with **0 leaked physical blocks** after `truncate_seq` rollbacks (`18/18`, `15/15`, `11/11` blocks).
+  - **Self-Draft (`draft_model=target_model`)**: **100.0%** acceptance rate, **5.77 tok/step**, **128/128** exact match in 23 target forward passes.
+  - **Validation**: `149/149` CPU unit tests (`pytest tests/test_cpu.py`), `check_fused.py` (`64/64`), and `test_checkpoint.py` (`ALL_OK True`).
+
 ## v2.4.0 (2027-01-02)
 
 - **Quantized INT8 & INT4 Zero-Copy GQA PagedAttention Decode (`triton_int8_paged_decode_attn`, `triton_int4_paged_decode_attn`)**:

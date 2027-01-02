@@ -565,6 +565,24 @@ def format_int4_paged_decode_markdown_table(rows: Sequence[dict]) -> str:
     return chr(10).join(lines)
 
 
+def format_speculative_markdown_table(rows: Sequence[dict]) -> str:
+    """Format SpeculativeDecoder benchmark rows as a GitHub-flavored Markdown table."""
+    lines = [
+        "### Lossless Speculative Decoding (N-gram Prompt-Lookup vs Baseline W4A16)",
+        "",
+        "| Prompt | Cache | Baseline tok/s | Spec tok/s | Speedup | Accept % | Tok/Step | Exact Match |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r['prompt']} | {r['cache']} | {r['baseline_tok_s']:.2f} | "
+            f"{r['spec_tok_s']:.2f} | **{r['speedup']:.2f}x** | "
+            f"{r['acceptance_rate'] * 100.0:.1f}% | {r['mean_tokens_per_step']:.2f} | "
+            f"{r['exact_match']} |"
+        )
+    return "\n".join(lines)
+
+
 def build_json_report(
     meta: dict,
     rows: Sequence[dict],
@@ -579,6 +597,7 @@ def build_json_report(
     paged_decode_rows: Sequence[dict] | None = None,
     int8_paged_decode_rows: Sequence[dict] | None = None,
     int4_paged_decode_rows: Sequence[dict] | None = None,
+    speculative_rows: Sequence[dict] | None = None,
 ) -> dict:
     """Build structured JSON report payload."""
     payload = {
@@ -607,6 +626,8 @@ def build_json_report(
         payload["int8_paged_decode_results"] = [dict(r) for r in int8_paged_decode_rows]
     if int4_paged_decode_rows is not None:
         payload["int4_paged_decode_results"] = [dict(r) for r in int4_paged_decode_rows]
+    if speculative_rows is not None:
+        payload["speculative_results"] = [dict(r) for r in speculative_rows]
     return payload
 
 
@@ -1354,6 +1375,101 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                     del k_p, v_p, k_scale, v_scale, k_zero, v_zero
                 torch.cuda.empty_cache()
 
+    speculative_rows: list[dict] | None = None
+    if getattr(args, "speculative", False):
+        if not getattr(args, "model", None):
+            raise ValueError("--speculative requires --model <hf_model_or_local_path>")
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        spec_rows: list[dict] = []
+        device = torch.device('cuda')
+        tok = AutoTokenizer.from_pretrained(args.model)
+        mdl = AutoModelForCausalLM.from_pretrained(
+            args.model, dtype=(torch.bfloat16 if str(args.dtype).lower() in ('bf16', 'bfloat16') else torch.float16), device_map=None
+        ).to(device).eval()
+        w4.quantize_model_w4a16(mdl, group_size=int(args.group_size), fuse_all=True)
+        spec_prompts = [
+            (
+                "code_refactor",
+                "Refactor the following Python function to add type hints and preserve all variable names and logic:\n"
+                "def compute_running_stats(values, window_size, include_variance=True):\n"
+                "    running_totals = []\n"
+                "    running_means = []\n"
+                "    running_vars = []\n"
+                "    for idx in range(len(values)):\n"
+                "        start = max(0, idx - window_size + 1)\n"
+                "        segment = values[start : idx + 1]\n"
+                "        total = sum(segment)\n"
+                "        mean = total / len(segment)\n"
+                "        running_totals.append(total)\n"
+                "        running_means.append(mean)\n"
+                "        if include_variance:\n"
+                "            var = sum((x - mean) ** 2 for x in segment) / len(segment)\n"
+                "            running_vars.append(var)\n"
+                "    return running_totals, running_means, running_vars\n"
+                "\nRefactored code:\n",
+            ),
+            (
+                "rag_extract",
+                "Document:\n"
+                "Project Aurora-7 achieved 118.57 tok/s with StaticCache, 125.57 tok/s with PagedKVCache, "
+                "and 435.74 tok/s at batch size 4 with INT8 KV cache on RTX 4060. "
+                "The INT4 KV cache reduced memory by 71.9% (from 24.00 MiB to 6.75 MiB). "
+                "Repeat the exact benchmark summary verbatim from the document above:\n",
+            ),
+            (
+                "summarize",
+                "Summarize the key architectural components of a fused W4A16 Triton LLM inference engine "
+                "covering INT4 weight packing, SwiGLU fusion, QKV fusion, RMSNorm, RoPE, and PagedAttention:\n",
+            ),
+        ]
+        max_new = int(getattr(args, "speculative_tokens", 128))
+        spec_k = int(getattr(args, "speculative_k", 5))
+        with w4.CUDAGraphDecoder(mdl, max_cache_len=2048, use_flash_decode=True) as base_dec:
+            base_outputs = {}
+            base_tps = {}
+            for pname, ptext in spec_prompts:
+                ids = tok(ptext, return_tensors="pt")["input_ids"].to(device)
+                base_dec.generate(ids, max_new_tokens=8, do_sample=False)
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                out_b = base_dec.generate(ids, max_new_tokens=max_new, do_sample=False)
+                torch.cuda.synchronize()
+                dt_b = max(time.perf_counter() - t0, 1e-9)
+                gen_b = out_b[0].tolist()
+                base_outputs[pname] = gen_b
+                base_tps[pname] = len(gen_b) / dt_b
+        with w4.SpeculativeDecoder(
+            mdl,
+            max_cache_len=2048,
+            num_draft_tokens=spec_k,
+            use_paged_cache=False,
+            use_flash_decode=True,
+            use_cuda_graph=True,
+        ) as spec_dec:
+            for pname, ptext in spec_prompts:
+                ids = tok(ptext, return_tensors="pt")["input_ids"].to(device)
+                spec_dec.generate(ids, max_new_tokens=8, do_sample=False)
+                out_s, stats = spec_dec.generate(ids, max_new_tokens=max_new, do_sample=False, return_stats=True)
+                gen_s = out_s[0, ids.shape[1] :].tolist()
+                gen_b = base_outputs[pname]
+                n_cmp = min(len(gen_b), len(gen_s))
+                n_match = sum(1 for a, c in zip(gen_b[:n_cmp], gen_s[:n_cmp]) if a == c)
+                spec_rows.append(
+                    {
+                        "prompt": pname,
+                        "cache": "StaticCache",
+                        "baseline_tok_s": round(base_tps[pname], 2),
+                        "spec_tok_s": round(float(stats["tokens_per_sec"]), 2),
+                        "speedup": round(float(stats["tokens_per_sec"]) / max(base_tps[pname], 1e-9), 2),
+                        "acceptance_rate": round(float(stats["acceptance_rate"]), 4),
+                        "mean_tokens_per_step": round(float(stats["mean_tokens_per_step"]), 2),
+                        "exact_match": f"{n_match}/{n_cmp}",
+                        "generated_tokens": len(gen_s),
+                        "target_forward_passes": int(stats["target_forward_passes"]),
+                    }
+                )
+        speculative_rows = spec_rows
+
     report = build_json_report(
         meta, rows,
         swiglu_rows=swiglu_rows,
@@ -1367,6 +1483,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         paged_decode_rows=paged_decode_rows,
         int8_paged_decode_rows=int8_paged_decode_rows,
         int4_paged_decode_rows=int4_paged_decode_rows,
+        speculative_rows=speculative_rows,
     )
     print(format_markdown_table(rows, include_compile=bool(args.compare_compile)))
     if swiglu_rows:
@@ -1402,6 +1519,9 @@ def run_benchmark(args: argparse.Namespace) -> dict:
     if int4_paged_decode_rows:
         print()
         print(format_int4_paged_decode_markdown_table(int4_paged_decode_rows))
+    if speculative_rows:
+        print()
+        print(format_speculative_markdown_table(speculative_rows))
 
     if args.json:
         out_path = os.path.abspath(args.json)
@@ -1528,6 +1648,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--seq-lens",
         default="128,512,1024,2048",
         help="Comma-separated KV cache lengths for --flash-decode (default: 128,512,1024,2048)",
+    )
+    p.add_argument(
+        "--speculative",
+        action="store_true",
+        help="Benchmark lossless N-gram SpeculativeDecoder vs baseline W4A16 CUDAGraphDecoder (requires --model)",
+    )
+    p.add_argument(
+        "--model",
+        default=None,
+        help="Hugging Face model ID or local snapshot path for --speculative benchmark",
+    )
+    p.add_argument(
+        "--speculative-k",
+        type=int,
+        default=5,
+        help="Max draft tokens per step for --speculative benchmark (default: 5)",
+    )
+    p.add_argument(
+        "--speculative-tokens",
+        type=int,
+        default=128,
+        help="Number of generated tokens per prompt for --speculative benchmark (default: 128)",
     )
     p.add_argument(
         "--json",

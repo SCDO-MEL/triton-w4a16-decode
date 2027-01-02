@@ -4,6 +4,20 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v2.5.0 (Lossless Speculative Decoding + `PagedKVCache.truncate_seq`)
+
+- **Lossless Speculative Decoding (`SpeculativeDecoder`, `NgramPromptProposer`)**: Supports both zero-VRAM **N-gram / Prompt-Lookup self-speculation** (`draft_model=None`) and **Draft-Model speculation** (`draft_model=<nn.Module>`), verifying `[last_token, d_0, ..., d_{m-1}]` in a single W4A16 target forward pass with mathematically lossless greedy & Leviathan rejection sampling, dual `T=1`/`T=K+1` CUDA-Graph acceleration on `StaticCache`, and CoW-safe `PagedKVCache.truncate_seq` rollback across `fp16`/`bf16`/`int8`/`int4` pools.
+- **Verified on RTX 4060 (`Qwen/Qwen2.5-0.5B-Instruct`, `fuse_all=True`, 128 greedy tokens, `K=5`, `w4a16-bench --speculative`)**:
+  - `code_refactor`: **119.70 -> 198.15 tok/s (1.66x)**, **79.3%** accept, **3.26 tok/step**, **128/128** exact match.
+  - `rag_extract`: **120.18 -> 180.50 tok/s (1.50x)**, **74.3%** accept, **2.76 tok/step**, **128/128** exact match.
+  - `summarize`: **119.24 -> 129.89 tok/s (1.09x)**, **58.8%** accept, **1.65 tok/step**, **128/128** exact match.
+  - `PagedKVCache` rollback (`truncate_seq`) & Self-Draft (`draft_model=target_model`, **100.0%** accept, **5.77 tok/step**): all **128/128** exact match with **0 leaked blocks**.
+
+```bash
+w4a16-serve --model Qwen/Qwen2.5-0.5B-Instruct --fuse-all --speculative-ngram --speculative-k 5
+w4a16-bench --speculative --model Qwen/Qwen2.5-0.5B-Instruct --speculative-k 5
+```
+
 ## What's new in v2.4.0 (Quantized INT8 & INT4 Zero-Copy GQA PagedAttention + CoW `PagedKVCache`)
 
 - **On-the-Fly Quantized PagedAttention Decode (`triton_int8_paged_decode_attn`, `triton_int4_paged_decode_attn`)**: Single-stage + deterministic SM-aware Split-KV Triton kernels reading non-contiguous INT8/UINT8 or packed 4-bit physical KV pools via `block_tables` and `seq_lens`, unpacking & dequantizing K/V directly inside SRAM registers during online FP32 softmax (`torch.library.custom_op` + `opcheck` PASS, CUDA-Graph safe).
