@@ -2,6 +2,25 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.4.0 (2027-01-02)
+
+- **Quantized INT8 & INT4 Zero-Copy GQA PagedAttention Decode (`triton_int8_paged_decode_attn`, `triton_int4_paged_decode_attn`)**:
+  - Added single-stage and deterministic SM-aware Split-KV Triton kernels (reusing `_triton_flash_decode_reduce_kernel`) that read directly from non-contiguous quantized physical KV block pools via `block_tables` (`[B, max_blocks]`) and `seq_lens` (`[B]`), unpacking and dequantizing INT8/UINT8 or packed 4-bit K/V inside SRAM registers during online FP32 softmax — zero FP16 KV materialization, zero `repeat_kv`, and zero contiguous gather.
+  - Supports both asymmetric (`uint8` + scale + zero) and symmetric (`int8` / offset-binary `uint8` + scale) modes, optional head-dim grouping (`G >= 1`), `block_size=16, 32`, GQA (`H_q % H_kv == 0`), `fp16`/`bf16`, `D in (32, 64, 128, 256)`, and CPU fallback.
+  - Registered as `torch.ops.w4a16_triton.int8_paged_decode_attn` and `torch.ops.w4a16_triton.int4_paged_decode_attn` via `torch.library.custom_op` (**4/4 `torch.library.opcheck`**, **144/144** GPU parity + determinism checks across shuffled blocks, variable `seq_lens`, and shared prefix blocks with `max_err_int8=0.000977`, `max_err_int4=0.001953`, and **4/4** CUDA-Graph capture+replay checks).
+  - Verified on RTX 4060 (`w4a16-bench --int8-paged-decode --int4-paged-decode`, `fp16`, shuffled `block_size=16` pools vs contiguous Dequant+`repeat_kv`+SDPA across `B=1,4,8,16`, `L=128..2048`):
+    - **INT8 PagedAttention**: `qwen0.5b` (`14/2/64`) **1.77x-36.08x** faster (`25.6-385.5 us`, **46.9%** pool VRAM saved); `llama8b` (`32/8/128`) **2.64x-94.04x** faster (`38.9-4446.7 us`, **48.4%** pool VRAM saved).
+    - **INT4 PagedAttention**: `qwen0.5b` (`14/2/64`) **2.61x-141.69x** faster (`24.6-345.1 us`, **71.9%** pool VRAM saved); `llama8b` (`32/8/128`) **4.39x-257.31x** faster (`35.8-4576.3 us`, **73.4%** pool VRAM saved).
+- **Fused Single-Launch Quantized Paged KV Scatter & `PagedKVCache(kv_cache_dtype="fp16" | "bf16" | "int8" | "int4")`**:
+  - Added `triton_paged_kv_quant_scatter_int8` and `triton_paged_kv_quant_scatter_int4` writing new K+V tokens directly into quantized physical `(block_id, block_offset)` slots + scales/zeros in one Triton launch (**32/32 bit-exact** vs PyTorch reference, CUDA-Graph safe, negative slot skipping).
+  - Extended `PagedKVCache` / `PagedKVLayer` with `kv_cache_dtype`, `kv_quant_mode`, and `kv_group_size`, preserving full Copy-on-Write (`fork_prefix`) ref-counting (cloning quantized blocks + scales + zeros on CoW split), accurate `vram_bytes()` / `active_vram_bytes()` / `fp16_static_equivalent_bytes()`, static CUDA-Graph decode mode, and automatic Hugging Face `"w4a16_flash_decode"` attention dispatch.
+- **End-to-end `Qwen/Qwen2.5-0.5B-Instruct` on RTX 4060** (`fuse_all=True`, 64 greedy tokens):
+  - `B=1` `PagedKVCache`: INT8 achieves **123.93 tok/s** CUDA-Graph (**64/64** eager==CG match, **0.5977 MiB** active KV VRAM — **-46.87%** vs FP16 `PagedKVCache`, **-97.51%** vs `StaticCache(2048)`); INT4 achieves **123.97 tok/s** CUDA-Graph (**64/64** eager==CG match, **0.3164 MiB** active KV VRAM — **-71.88%** vs FP16 `PagedKVCache`, **-98.68%** vs `StaticCache(2048)`).
+  - `B=4` CoW Shared-Prefix (`110`-token system prompt forked across 4 sequences, 30 physical blocks with 6 shared): INT8 reaches **355.41 tok/s** CUDA-Graph (**2.9883 MiB** active KV — **-96.89%** vs `StaticCache(2048)`), INT4 reaches **358.76 tok/s** CUDA-Graph (**1.5820 MiB** active KV — **-98.35%** vs `StaticCache(2048)`).
+- **`w4a16-bench` CLI & Tests**:
+  - Added `--int8-paged-decode` and `--int4-paged-decode` to `w4a16-bench` (Markdown tables with `Pool VRAM Saved` + `int8_paged_decode_results` / `int4_paged_decode_results` JSON fields).
+  - Expanded CPU unit test suite to **142 tests** (`pytest tests/test_cpu.py`: 142 passed), with `check_fused.py` and `test_checkpoint.py` (`ALL_OK True`) passing.
+
 ## v2.3.0 (2027-01-02)
 
 - **Pure-Triton Zero-Copy GQA PagedAttention Decode (`triton_paged_decode_attn`)**:

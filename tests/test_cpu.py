@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "2.3.0"
+    assert w4.__version__ == "2.4.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "2.3.0"
+    assert w4.__version__ == "2.4.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3873,7 +3873,7 @@ def test_v210_int8_flash_decode_validation_and_bench_cli():
 
 
 def test_v220_version_and_exports():
-    assert w4.__version__ == "2.3.0"
+    assert w4.__version__ == "2.4.0"
     assert hasattr(w4, "Int4StaticLayer")
     assert hasattr(w4, "Int4StaticCache")
     assert hasattr(w4, "Int4StaticKVCache")
@@ -4185,4 +4185,215 @@ def test_v230_paged_decode_validation_and_bench_cli():
     assert "Triton Paged (us)" in md and "14.01x" in md
     rep = w4a16_bench.build_json_report({"gpu": "test"}, [], paged_decode_rows=sample)
     assert "paged_decode_results" in rep and len(rep["paged_decode_results"]) == 1
-    assert w4.__version__ == "2.3.0"
+    assert w4.__version__ == "2.4.0"
+
+
+# ---------------------------------------------------------------------------
+# v2.4.0: Quantized INT8 & INT4 Zero-Copy GQA PagedAttention + CoW PagedKVCache
+# ---------------------------------------------------------------------------
+
+def test_v240_int8_paged_decode_attn_cpu_asym_and_sym():
+    torch.manual_seed(2401)
+    B, H_q, H_kv, D, block_size = 3, 14, 2, 64, 16
+    num_blocks = 12
+    seq_lens = torch.tensor([17, 35, 9], dtype=torch.int32)
+    block_tables = torch.tensor([[5, 1, 0], [9, 2, 7], [4, 0, 0]], dtype=torch.int32)
+
+    for is_asym in (True, False):
+        for G in (1, 2):
+            q = torch.randn((B, H_q, 1, D), dtype=torch.float16)
+            k_fp = torch.randn((num_blocks, H_kv, block_size, D), dtype=torch.float16)
+            v_fp = torch.randn((num_blocks, H_kv, block_size, D), dtype=torch.float16)
+            pool_dtype = torch.uint8 if is_asym else torch.int8
+            k_pool = torch.zeros((num_blocks, H_kv, block_size, D), dtype=pool_dtype)
+            v_pool = torch.zeros_like(k_pool)
+            ks_pool = torch.ones((num_blocks, H_kv, block_size, G), dtype=torch.float16)
+            vs_pool = torch.ones_like(ks_pool)
+            kz_pool = torch.zeros_like(ks_pool) if is_asym else None
+            vz_pool = torch.zeros_like(ks_pool) if is_asym else None
+
+            # Scatter all blocks using triton_paged_kv_quant_scatter_int8 (CPU fallback)
+            slots = torch.arange(num_blocks * block_size, dtype=torch.int32)
+            w4.triton_paged_kv_quant_scatter_int8(
+                k_fp.transpose(1, 2).reshape(-1, H_kv, D),
+                v_fp.transpose(1, 2).reshape(-1, H_kv, D),
+                k_pool, v_pool, ks_pool, vs_pool, slots,
+                k_zero_pool=kz_pool, v_zero_pool=vz_pool,
+            )
+
+            out = w4.triton_int8_paged_decode_attn(
+                q, k_pool, v_pool, ks_pool, vs_pool, block_tables, seq_lens,
+                k_zero_pool=kz_pool, v_zero_pool=vz_pool,
+            )
+            assert out.shape == (B, H_q, 1, D) and out.dtype == torch.float16
+            # Compare against dequantized FP16 paged decode
+            if is_asym:
+                k_dq = w4._dequant_kv_uint8_asym(k_pool, ks_pool, kz_pool)
+                v_dq = w4._dequant_kv_uint8_asym(v_pool, vs_pool, vz_pool)
+            else:
+                k_dq = w4._dequant_kv_int8(k_pool, ks_pool)
+                v_dq = w4._dequant_kv_int8(v_pool, vs_pool)
+            ref = w4.triton_paged_decode_attn(q, k_dq, v_dq, block_tables, seq_lens)
+            assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
+
+
+def test_v240_int4_paged_decode_attn_cpu_asym_and_sym():
+    torch.manual_seed(2402)
+    B, H_q, H_kv, D, block_size = 2, 8, 2, 64, 16
+    num_blocks = 8
+    seq_lens = torch.tensor([21, 32], dtype=torch.int32)
+    block_tables = torch.tensor([[6, 2], [3, 5]], dtype=torch.int32)
+
+    for is_asym in (True, False):
+        for G in (1, 2):
+            q = torch.randn((B, H_q, 1, D), dtype=torch.float16)
+            k_fp = torch.randn((num_blocks, H_kv, block_size, D), dtype=torch.float16)
+            v_fp = torch.randn((num_blocks, H_kv, block_size, D), dtype=torch.float16)
+            k_pool = torch.zeros((num_blocks, H_kv, block_size, D // 2), dtype=torch.uint8)
+            v_pool = torch.zeros_like(k_pool)
+            ks_pool = torch.ones((num_blocks, H_kv, block_size, G), dtype=torch.float16)
+            vs_pool = torch.ones_like(ks_pool)
+            kz_pool = torch.zeros_like(ks_pool) if is_asym else None
+            vz_pool = torch.zeros_like(ks_pool) if is_asym else None
+
+            slots = torch.arange(num_blocks * block_size, dtype=torch.int32)
+            w4.triton_paged_kv_quant_scatter_int4(
+                k_fp.transpose(1, 2).reshape(-1, H_kv, D),
+                v_fp.transpose(1, 2).reshape(-1, H_kv, D),
+                k_pool, v_pool, ks_pool, vs_pool, slots,
+                k_zero_pool=kz_pool, v_zero_pool=vz_pool,
+            )
+
+            out = w4.triton_int4_paged_decode_attn(
+                q, k_pool, v_pool, ks_pool, vs_pool, block_tables, seq_lens,
+                k_zero_pool=kz_pool, v_zero_pool=vz_pool,
+            )
+            assert out.shape == (B, H_q, 1, D) and out.dtype == torch.float16
+            if is_asym:
+                k_dq = w4._dequant_kv_int4_asym(k_pool, ks_pool, kz_pool)
+                v_dq = w4._dequant_kv_int4_asym(v_pool, vs_pool, vz_pool)
+            else:
+                k_dq = w4._dequant_kv_int4_sym(k_pool, ks_pool)
+                v_dq = w4._dequant_kv_int4_sym(v_pool, vs_pool)
+            ref = w4.triton_paged_decode_attn(q, k_dq, v_dq, block_tables, seq_lens)
+            assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
+
+
+def test_v240_quantized_paged_scatter_negative_slots_skipped():
+    k_pool = torch.full((2, 2, 16, 32), 7, dtype=torch.uint8)
+    v_pool = torch.full((2, 2, 16, 32), 9, dtype=torch.uint8)
+    ks_pool = torch.full((2, 2, 16, 1), 2.0, dtype=torch.float16)
+    vs_pool = torch.full((2, 2, 16, 1), 3.0, dtype=torch.float16)
+    kz_pool = torch.full((2, 2, 16, 1), 1.0, dtype=torch.float16)
+    vz_pool = torch.full((2, 2, 16, 1), -1.0, dtype=torch.float16)
+    k = torch.randn((2, 2, 32), dtype=torch.float16)
+    v = torch.randn((2, 2, 32), dtype=torch.float16)
+    w4.triton_paged_kv_quant_scatter_int8(
+        k, v, k_pool, v_pool, ks_pool, vs_pool,
+        torch.tensor([-1, -1], dtype=torch.int32),
+        k_zero_pool=kz_pool, v_zero_pool=vz_pool,
+    )
+    assert bool((k_pool == 7).all()) and bool((v_pool == 9).all())
+
+    k4 = torch.full((2, 2, 16, 16), 5, dtype=torch.uint8)
+    v4 = torch.full((2, 2, 16, 16), 6, dtype=torch.uint8)
+    w4.triton_paged_kv_quant_scatter_int4(
+        k, v, k4, v4, ks_pool, vs_pool,
+        torch.tensor([-1, -1], dtype=torch.int32),
+        k_zero_pool=kz_pool, v_zero_pool=vz_pool,
+    )
+    assert bool((k4 == 5).all()) and bool((v4 == 6).all())
+
+
+def test_v240_paged_kv_cache_quantized_cow_and_vram_savings():
+    torch.manual_seed(2403)
+    for kv_dtype in ("int8", "int4"):
+        cache = w4.PagedKVCache(
+            num_hidden_layers=2,
+            num_blocks=16,
+            block_size=16,
+            kv_cache_dtype=kv_dtype,
+            kv_quant_mode="asymmetric",
+        )
+        k0 = torch.randn((1, 2, 20, 64), dtype=torch.float16)
+        v0 = torch.randn((1, 2, 20, 64), dtype=torch.float16)
+        cache.allocate_seq(0, 0)
+        cache.set_active_seqs([0])
+        ko0, vo0 = cache.update(k0, v0, 0)
+        cache.update(k0, v0, 1)
+        assert ko0.shape == (1, 2, 20, 64) and ko0.dtype == torch.float16
+        assert cache.utilization()["used_blocks"] == 2
+        assert cache.utilization()["kv_cache_dtype"] == kv_dtype
+
+        # Fork prefix into seq 1 & seq 2 (zero extra blocks)
+        cache.fork_prefix(0, 1)
+        cache.fork_prefix(0, 2)
+        assert cache.utilization()["used_blocks"] == 2
+
+        # CoW split on partial tail block copies quantized pool + scales + zeros!
+        old_tail = cache._seq_block_tables[0][-1]
+        k_new = torch.randn((1, 2, 1, 64), dtype=torch.float16)
+        v_new = torch.randn((1, 2, 1, 64), dtype=torch.float16)
+        cache.set_active_seqs([1])
+        cache.set_native_paged_decode(False)
+        k_s1, v_s1 = cache.update(k_new, v_new, 0)
+        cache.update(k_new, v_new, 1)
+        assert k_s1.shape == (1, 2, 21, 64)
+        assert torch.equal(k_s1[:, :, :20, :], ko0)
+        assert torch.equal(v_s1[:, :, :20, :], vo0)
+        assert cache._seq_block_tables[1][0] == cache._seq_block_tables[0][0]
+        assert cache._seq_block_tables[1][1] != old_tail
+        assert cache.utilization()["used_blocks"] == 3
+
+        # Verify pool VRAM savings vs FP16 equivalent
+        fp16_cache = w4.PagedKVCache(num_hidden_layers=2, num_blocks=16, block_size=16, kv_cache_dtype="fp16")
+        for l in fp16_cache.layers:
+            l.allocate_pool(2, 64, torch.float16, "cpu")
+        ratio = cache.vram_bytes() / fp16_cache.vram_bytes()
+        if kv_dtype == "int8":
+            assert 0.50 < ratio < 0.60  # ~53.1% of FP16 (46.9% savings at D=64)
+        else:
+            assert 0.25 < ratio < 0.35  # ~28.1% of FP16 (71.9% savings at D=64)
+        assert cache.fp16_static_equivalent_bytes(2048, num_seqs=3) == fp16_cache.fp16_static_equivalent_bytes(2048, num_seqs=3)
+
+        cache.free_seq(0)
+        cache.free_seq(1)
+        cache.free_seq(2)
+        assert cache.utilization()["used_blocks"] == 0
+
+
+def test_v240_quantized_paged_validation_and_bench_cli():
+    with pytest.raises(ValueError, match="kv_cache_dtype"):
+        w4.PagedKVCache(num_hidden_layers=1, num_blocks=4, kv_cache_dtype="fp8")
+    with pytest.raises(ValueError, match="kv_quant_mode"):
+        w4.PagedKVCache(num_hidden_layers=1, num_blocks=4, kv_cache_dtype="int8", kv_quant_mode="invalid")
+
+    q = torch.randn((1, 4, 1, 32), dtype=torch.float16)
+    k8 = torch.zeros((2, 2, 16, 32), dtype=torch.uint8)
+    ks = torch.ones((2, 2, 16, 1), dtype=torch.float16)
+    bt = torch.zeros((1, 1), dtype=torch.int32)
+    lens = torch.tensor([8], dtype=torch.int32)
+    with pytest.raises(ValueError, match="both be provided"):
+        w4.triton_int8_paged_decode_attn(q, k8, k8, ks, ks, bt, lens, k_zero_pool=ks, v_zero_pool=None)
+    k4 = torch.zeros((2, 2, 16, 16), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="both be provided"):
+        w4.triton_int4_paged_decode_attn(q, k4, k4, ks, ks, bt, lens, k_zero_pool=None, v_zero_pool=ks)
+
+    import w4a16_bench
+    args = w4a16_bench.build_arg_parser().parse_args(["--int8-paged-decode", "--int4-paged-decode", "--batch", "1,4,8,16"])
+    assert args.int8_paged_decode is True and args.int4_paged_decode is True
+    sample = [{
+        "preset": "llama8b", "H_q": 32, "H_kv": 8, "D": 128, "block_size": 16,
+        "B": 8, "L": 2048, "triton_us": 38.2, "pytorch_us": 4200.0,
+        "speedup_vs_pytorch": 109.95, "kv_vram_savings_pct": 73.44,
+    }]
+    md8 = w4a16_bench.format_int8_paged_decode_markdown_table(sample)
+    md4 = w4a16_bench.format_int4_paged_decode_markdown_table(sample)
+    assert "INT8 Paged (us)" in md8 and "Pool VRAM Saved" in md8
+    assert "INT4 Paged (us)" in md4 and "73.4%" in md4
+    rep = w4a16_bench.build_json_report(
+        {"gpu": "test"}, [],
+        int8_paged_decode_rows=sample,
+        int4_paged_decode_rows=sample,
+    )
+    assert "int8_paged_decode_results" in rep and "int4_paged_decode_results" in rep
