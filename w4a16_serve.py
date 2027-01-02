@@ -1013,6 +1013,7 @@ class W4A16ServerEngine:
         cb_prefill_chunk_size: int = 256,
         cb_cuda_graph: bool = True,
         cb_cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
+        lora_adapters: dict[str, str] | None = None,
     ):
         max_batch_size = int(max_batch_size)
         if max_batch_size < 1:
@@ -1038,6 +1039,11 @@ class W4A16ServerEngine:
             if cb_cuda_graph_buckets is not None
             else None
         )
+        self._lora_manager = None
+        model_for_lora = getattr(decoder, "model", None)
+        if model_for_lora is not None and hasattr(model_for_lora, "named_modules"):
+            import w4a16_triton as _w4_lm
+            self._lora_manager = _w4_lm.attach_lora_manager(model_for_lora)
         self._cb_engine = None
         self._cb_pending: deque = deque()
         self._cb_active_items: dict[str, dict] = {}
@@ -1115,6 +1121,7 @@ class W4A16ServerEngine:
                 enable_cuda_graph=self.cb_cuda_graph,
                 cuda_graph_batch_sizes=self.cb_cuda_graph_buckets,
                 cuda_graph_capture_mode="eager",
+                lora_manager=self._lora_manager,
             )
             self._cb_thread = threading.Thread(
                 target=self._cb_worker_loop,
@@ -1129,6 +1136,9 @@ class W4A16ServerEngine:
                 daemon=True,
             )
             self._batcher_thread.start()
+        if lora_adapters:
+            for _aname, _apath in lora_adapters.items():
+                self.load_lora(_aname, _apath)
 
     @classmethod
     def from_pretrained(
@@ -1157,6 +1167,7 @@ class W4A16ServerEngine:
         cb_prefill_chunk_size: int = 256,
         cb_cuda_graph: bool = True,
         cb_cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
+        lora_adapters: dict[str, str] | None = None,
     ) -> "W4A16ServerEngine":
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1227,6 +1238,7 @@ class W4A16ServerEngine:
             cb_prefill_chunk_size=cb_prefill_chunk_size,
             cb_cuda_graph=cb_cuda_graph,
             cb_cuda_graph_buckets=cb_cuda_graph_buckets,
+            lora_adapters=lora_adapters,
         )
 
 
@@ -1258,6 +1270,7 @@ class W4A16ServerEngine:
         cb_prefill_chunk_size: int = 256,
         cb_cuda_graph: bool = True,
         cb_cuda_graph_buckets: tuple[int, ...] | list[int] | None = None,
+        lora_adapters: dict[str, str] | None = None,
     ) -> "W4A16ServerEngine":
         """Load a pre-quantized W4A16 checkpoint directly onto the GPU.
 
@@ -1367,11 +1380,56 @@ class W4A16ServerEngine:
             cb_prefill_chunk_size=cb_prefill_chunk_size,
             cb_cuda_graph=cb_cuda_graph,
             cb_cuda_graph_buckets=cb_cuda_graph_buckets,
+            lora_adapters=lora_adapters,
         )
         engine.loaded_from_checkpoint = True
         engine.checkpoint_format = ckpt_format
         engine.checkpoint_dir = checkpoint_dir
         return engine
+
+    def load_lora(self, name: str, path: str) -> dict:
+        """Dynamically load a PEFT LoRA adapter from disk into the live engine."""
+        if self._lora_manager is None:
+            raise ValueError("Model does not support LoRA adapters")
+        if not name or not str(name).strip():
+            raise ValueError("Adapter 'name' must be a non-empty string")
+        if not path or not str(path).strip():
+            raise ValueError("Adapter 'path' must be a non-empty string")
+        lock = self._cb_cond if self._cb_engine is not None else self._lock
+        with lock:
+            adapter = self._lora_manager.load_adapter(str(name).strip(), str(path).strip())
+            return {
+                "status": "loaded",
+                "name": adapter.name,
+                "rank": adapter.rank,
+                "alpha": adapter.alpha,
+                "target_modules": list(adapter.target_modules),
+                "memory_mib": round(adapter.memory_bytes() / (1024 * 1024), 4),
+            }
+
+    def unload_lora(self, name: str) -> bool:
+        """Dynamically unload a LoRA adapter by name. Returns True if unloaded."""
+        if self._lora_manager is None:
+            return False
+        lock = self._cb_cond if self._cb_engine is not None else self._lock
+        with lock:
+            return self._lora_manager.unload_adapter(str(name).strip())
+
+    def resolve_lora_id(self, model_id: str | None) -> str | None:
+        """Map an OpenAI request 'model' string to a loaded LoRA adapter name, or None for base."""
+        if not model_id or self._lora_manager is None:
+            return None
+        mid = str(model_id).strip()
+        if mid == self.model_name:
+            return None
+        if self._lora_manager.has_adapter(mid):
+            return mid
+        prefix = f"{self.model_name}:"
+        if mid.startswith(prefix):
+            suffix = mid[len(prefix):]
+            if self._lora_manager.has_adapter(suffix):
+                return suffix
+        return None
 
     def health_info(self) -> dict:
         info = {
@@ -1392,6 +1450,12 @@ class W4A16ServerEngine:
             "paged_continuous_batching": self.paged_continuous_batching,
             "speculative_ngram": self.speculative_ngram,
             "speculative_k": self.speculative_k,
+            "lora_adapters": self._lora_manager.list_adapters() if self._lora_manager is not None else [],
+            "lora_memory_mib": (
+                round(self._lora_manager.total_memory_bytes() / (1024 * 1024), 4)
+                if self._lora_manager is not None
+                else 0.0
+            ),
         }
         if self._cb_engine is not None:
             with self._cb_cond:
@@ -1412,17 +1476,26 @@ class W4A16ServerEngine:
         return info
 
     def models_info(self) -> dict:
-        return {
-            "object": "list",
-            "data": [
-                {
-                    "id": self.model_name,
-                    "object": "model",
-                    "created": self.created,
-                    "owned_by": "w4a16-triton",
-                }
-            ],
-        }
+        data = [
+            {
+                "id": self.model_name,
+                "object": "model",
+                "created": self.created,
+                "owned_by": "w4a16-triton",
+            }
+        ]
+        if self._lora_manager is not None:
+            for aname in self._lora_manager.list_adapters():
+                data.append(
+                    {
+                        "id": aname,
+                        "object": "model",
+                        "created": self.created,
+                        "owned_by": "w4a16-triton",
+                        "parent": self.model_name,
+                    }
+                )
+        return {"object": "list", "data": data}
 
     def stream_chat(
         self,
@@ -1587,9 +1660,11 @@ class W4A16ServerEngine:
                     rf_lps = [_rf_proc]
                     sg_kwargs["logits_processors"] = rf_lps
 
+            lora_id_req = self.resolve_lora_id(req.get("model"))
             use_spec = (
                 self.speculative_ngram
                 and self.max_batch_size == 1
+                and lora_id_req is None
                 and not want_logprobs
                 and not rf_lps
                 and repetition_penalty == 1.0
@@ -1633,6 +1708,13 @@ class W4A16ServerEngine:
                     generator=generator,
                     **sg_kwargs,
                 )
+
+            if lora_id_req is not None and self._lora_manager is not None:
+                _orig_iter = token_iter
+                def _lora_wrapped_iter(_it=_orig_iter, _lm=self._lora_manager, _lid=lora_id_req):
+                    with _lm.active([_lid]):
+                        yield from _it
+                token_iter = _lora_wrapped_iter()
 
             for step_out in token_iter:
                 if cancel_event.is_set():
@@ -2287,6 +2369,12 @@ class W4A16ServerEngine:
                 "cancelled_requests_total": self._cancelled_requests_total,
                 "continuous_batching": bool(self.paged_continuous_batching or self.continuous_batching),
                 "paged_continuous_batching": self.paged_continuous_batching,
+                "lora_adapters": self._lora_manager.list_adapters() if self._lora_manager is not None else [],
+                "lora_memory_mib": (
+                    round(self._lora_manager.total_memory_bytes() / (1024 * 1024), 4)
+                    if self._lora_manager is not None
+                    else 0.0
+                ),
                 "model": self.model_name,
                 **(
                     {
@@ -2429,6 +2517,7 @@ class W4A16ServerEngine:
                         frequency_penalty=float(req.get("frequency_penalty", 0.0)),
                         seed=req.get("seed"),
                         response_format=req.get("raw_response_format"),
+                        lora_id=self.resolve_lora_id(req.get("model")),
                     )
                     rid = self._cb_engine.add_request(it.input_ids, sampling_params=sp)
                     self._cb_active_items[rid] = {
@@ -2722,6 +2811,40 @@ def create_server(
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if not self._check_auth():
+                return
+            if path in ("/v1/lora/load", "/v1/lora/unload"):
+                try:
+                    clen = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid Content-Length header")
+                    return
+                raw = self.rfile.read(clen) if clen > 0 else b""
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except Exception as exc:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid JSON body: {exc}")
+                    return
+                if not isinstance(body, dict):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "Request body must be a JSON object")
+                    return
+                if path == "/v1/lora/load":
+                    name = body.get("name")
+                    lpath = body.get("path")
+                    try:
+                        meta = engine.load_lora(name, lpath)
+                    except (ValueError, ImportError, OSError) as exc:
+                        self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                        return
+                    self._send_json(HTTPStatus.OK, meta)
+                    return
+                name = body.get("name")
+                if not name or not str(name).strip():
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "Missing required field 'name'")
+                    return
+                if not engine.unload_lora(str(name).strip()):
+                    self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown LoRA adapter: {name!r}", "not_found")
+                    return
+                self._send_json(HTTPStatus.OK, {"status": "unloaded", "name": str(name).strip()})
                 return
             if path not in ("/v1/chat/completions", "/v1/completions"):
                 self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}", "not_found")
@@ -3230,6 +3353,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional comma-separated CUDA-Graph batch buckets for --continuous-batching (e.g. 1,2,4,8,16)",
     )
+    p.add_argument(
+        "--lora",
+        action="append",
+        default=None,
+        metavar="NAME=PATH",
+        help="Load a PEFT LoRA adapter directory at startup (repeatable, e.g. --lora sql=/path/to/sql_lora)",
+    )
     return p
 
 
@@ -3246,6 +3376,17 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "cb_cuda_graph_buckets", None)
         else None
     )
+    lora_map: dict[str, str] | None = None
+    if getattr(args, "lora", None):
+        lora_map = {}
+        for spec in args.lora:
+            if "=" not in spec:
+                raise SystemExit(f"Invalid --lora argument {spec!r}; expected NAME=PATH")
+            lname, lpath = spec.split("=", 1)
+            lname, lpath = lname.strip(), lpath.strip()
+            if not lname or not lpath:
+                raise SystemExit(f"Invalid --lora argument {spec!r}; expected NAME=PATH")
+            lora_map[lname] = lpath
     if args.checkpoint and not args.model:
         print(
             f"[w4a16-serve] loading checkpoint {args.checkpoint} "
@@ -3276,6 +3417,7 @@ def main(argv: list[str] | None = None) -> int:
             cb_prefill_chunk_size=(256 if (args.continuous_batching and args.prefill_chunk_size == 32) else args.prefill_chunk_size),
             cb_cuda_graph=args.cb_cuda_graph,
             cb_cuda_graph_buckets=cb_buckets,
+            lora_adapters=lora_map,
         )
         return _serve_engine(engine, args)
     if not args.model:
@@ -3311,6 +3453,7 @@ def main(argv: list[str] | None = None) -> int:
         cb_prefill_chunk_size=(256 if (args.continuous_batching and args.prefill_chunk_size == 32) else args.prefill_chunk_size),
         cb_cuda_graph=args.cb_cuda_graph,
         cb_cuda_graph_buckets=cb_buckets,
+        lora_adapters=lora_map,
     )
     return _serve_engine(engine, args)
 

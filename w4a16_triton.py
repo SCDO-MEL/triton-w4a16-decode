@@ -51,7 +51,7 @@ except Exception:  # pragma: no cover
     _HAS_TRITON = False
 
 GROUP_SIZE = 128
-__version__ = "2.8.0"
+__version__ = "2.9.0"
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -6107,6 +6107,8 @@ class W4A16Linear(nn.Module):
         # scale inside the Triton kernel. Set False to use the separate multiply.
         self.fuse_input_scale = True
         self.register_buffer("qweight", torch.zeros(in_features // 8, out_features, dtype=torch.int32, device=device))
+        self._lora_manager: "LoRAManager | None" = None
+        self._lora_key: str | None = None
         self.register_buffer("scales", torch.zeros(in_features // group_size, out_features, dtype=dtype, device=device))
         self.register_buffer("zeros", torch.zeros(in_features // group_size, out_features, dtype=dtype, device=device))
         if bias:
@@ -6169,6 +6171,8 @@ class W4A16Linear(nn.Module):
         K = self.in_features
         if x.shape[-1] != K:
             raise ValueError(f"expected last dim {K}, got {x.shape[-1]}")
+        lm = self._lora_manager
+        x_lora = x if (lm is not None and lm._has_active) else None
         if self.in_perm is not None:
             x = x.index_select(-1, self.in_perm)
         rows = x.numel() // K
@@ -6199,6 +6203,8 @@ class W4A16Linear(nn.Module):
                                 split_k=self.split_k)
         if self.bias is not None:
             y = y + self.bias
+        if x_lora is not None:
+            y = lm.apply_delta(x_lora, y, self._lora_key)
         return y
 
     def extra_repr(self) -> str:
@@ -6243,6 +6249,9 @@ class W4A16SwiGLU(nn.Module):
         self.use_tiled_gemm = bool(use_tiled_gemm)
         self.tiled_gemm_max_m = int(tiled_gemm_max_m)
         self.fuse_input_scale = True
+        self._lora_manager: "LoRAManager | None" = None
+        self._lora_gate_key: str | None = None
+        self._lora_up_key: str | None = None
         two_n = 2 * intermediate_size
         self.register_buffer("qweight", torch.zeros(in_features // 8, two_n, dtype=torch.int32, device=device))
         self.register_buffer("scales", torch.zeros(in_features // group_size, two_n, dtype=dtype, device=device))
@@ -6336,6 +6345,8 @@ class W4A16SwiGLU(nn.Module):
         K = self.in_features
         if x.shape[-1] != K:
             raise ValueError(f"expected last dim {K}, got {x.shape[-1]}")
+        lm = self._lora_manager
+        x_lora = x if (lm is not None and lm._has_active) else None
         rows = x.numel() // K
         use_triton = (
             x.is_cuda and _HAS_TRITON
@@ -6366,6 +6377,9 @@ class W4A16SwiGLU(nn.Module):
         if self.bias is not None:
             gate_up = gate_up + self.bias
         gate, up = gate_up.chunk(2, dim=-1)
+        if x_lora is not None:
+            gate = lm.apply_delta(x_lora, gate, self._lora_gate_key)
+            up = lm.apply_delta(x_lora, up, self._lora_up_key)
         return F.silu(gate) * up
 
     def extra_repr(self) -> str:
@@ -6441,6 +6455,10 @@ class W4A16QKV(nn.Module):
         self.use_tiled_gemm = bool(use_tiled_gemm)
         self.tiled_gemm_max_m = int(tiled_gemm_max_m)
         self.fuse_input_scale = True
+        self._lora_manager: "LoRAManager | None" = None
+        self._lora_q_key: str | None = None
+        self._lora_k_key: str | None = None
+        self._lora_v_key: str | None = None
         total_n = self.out_features
         self.register_buffer("qweight", torch.zeros(self.in_features // 8, total_n, dtype=torch.int32, device=device))
         self.register_buffer("scales", torch.zeros(self.in_features // self.group_size, total_n, dtype=dtype, device=device))
@@ -6535,6 +6553,8 @@ class W4A16QKV(nn.Module):
         K = self.in_features
         if x.shape[-1] != K:
             raise ValueError(f"expected last dim {K}, got {x.shape[-1]}")
+        lm = self._lora_manager
+        x_lora = x if (lm is not None and lm._has_active) else None
         rows = x.numel() // K
         use_triton = (
             x.is_cuda and _HAS_TRITON
@@ -6564,7 +6584,12 @@ class W4A16QKV(nn.Module):
             )
         if self.bias is not None:
             qkv = qkv + self.bias
-        return torch.split(qkv, (self.q_dim, self.k_dim, self.v_dim), dim=-1)
+        q, k, v = torch.split(qkv, (self.q_dim, self.k_dim, self.v_dim), dim=-1)
+        if x_lora is not None:
+            q = lm.apply_delta(x_lora, q, self._lora_q_key)
+            k = lm.apply_delta(x_lora, k, self._lora_k_key)
+            v = lm.apply_delta(x_lora, v, self._lora_v_key)
+        return q, k, v
 
     def extra_repr(self) -> str:
         return (
@@ -9340,13 +9365,26 @@ class PagedKVLayer(_HFCacheLayerMixinBase):
         return total
 
 
-def hash_prefix_block(prev_hash: int, block_tokens: Sequence[int]) -> int:
-    """Deterministic 64-bit rolling blake2b hash for a full block_size-aligned prefix block."""
+def hash_prefix_block(
+    prev_hash: int,
+    block_tokens: Sequence[int],
+    namespace: str | None = None,
+) -> int:
+    """Deterministic 64-bit rolling blake2b hash for a full block_size-aligned prefix block.
+
+    When namespace is provided (e.g. a LoRA adapter id), the namespace is folded into the
+    hash so different adapters never collide on shared prompt token blocks.
+    """
     import hashlib
     import struct
 
     h = hashlib.blake2b(digest_size=8)
     h.update(struct.pack("<Q", int(prev_hash) & 0xFFFFFFFFFFFFFFFF))
+    if namespace is not None:
+        ns_bytes = str(namespace).encode("utf-8")
+        h.update(bytes([0]) + b"ns:")
+        h.update(struct.pack("<I", len(ns_bytes)))
+        h.update(ns_bytes)
     buf = bytearray(8 * len(block_tokens))
     for idx, tok in enumerate(block_tokens):
         struct.pack_into("<q", buf, idx * 8, int(tok))
@@ -9469,10 +9507,16 @@ class PagedKVCache(_HFCacheBase):
         """Total blocks available for immediate allocation (free + LRU-evictable cached prefix blocks)."""
         return len(self._free_blocks) + len(self._evictable_cached_blocks)
 
-    def match_prefix(self, seq_id: int, prompt_tokens: Sequence[int]) -> int:
+    def match_prefix(
+        self,
+        seq_id: int,
+        prompt_tokens: Sequence[int],
+        namespace: str | None = None,
+    ) -> int:
         """Attach cached full prefix blocks to seq_id (CoW) and return matched token count.
 
         Always leaves at least 1 prompt token uncached so the model computes logits for the last token.
+        namespace isolates prefix blocks per LoRA adapter (None for base model).
         """
         if seq_id not in self._seq_block_tables:
             self.allocate_seq(seq_id, 0)
@@ -9492,7 +9536,7 @@ class PagedKVCache(_HFCacheBase):
         matched_blocks = 0
         for i in range(max_full_blocks):
             blk_toks = prompt_tokens[i * bs : (i + 1) * bs]
-            h = hash_prefix_block(prev_h, blk_toks)
+            h = hash_prefix_block(prev_h, blk_toks, namespace=namespace)
             phys = self._prefix_hash_to_block.get(h)
             if phys is None:
                 self._prefix_cache_block_misses += max_full_blocks - i
@@ -9510,7 +9554,12 @@ class PagedKVCache(_HFCacheBase):
         self._prefix_cache_token_hits += matched_tokens
         return matched_tokens
 
-    def register_prefix_blocks(self, seq_id: int, tokens: Sequence[int]) -> int:
+    def register_prefix_blocks(
+        self,
+        seq_id: int,
+        tokens: Sequence[int],
+        namespace: str | None = None,
+    ) -> int:
         """Register all populated full block_size-aligned blocks of seq_id in the prefix cache."""
         if not self.enable_prefix_caching:
             return 0
@@ -9526,7 +9575,7 @@ class PagedKVCache(_HFCacheBase):
         newly_registered = 0
         for i in range(num_full):
             blk_toks = tokens[i * bs : (i + 1) * bs]
-            h = hash_prefix_block(prev_h, blk_toks)
+            h = hash_prefix_block(prev_h, blk_toks, namespace=namespace)
             phys = blocks[i]
             existing = self._prefix_hash_to_block.get(h)
             if existing is None and phys not in self._block_to_prefix_hash:
@@ -10883,6 +10932,9 @@ class CUDAGraphDecoder:
     def decode_one(self, token_ids: torch.Tensor, position: int | None = None) -> torch.Tensor:
         """Replay the captured graph for one decode token [B, 1] and return static logits [B, 1, V]."""
         self._check_open()
+        lm = getattr(self.model, "_w4a16_lora_manager", None)
+        if lm is not None and lm._has_active:
+            return self._decode_one_eager(token_ids, position=position)
         pos = self._pos if position is None else int(position)
         if pos >= self.max_cache_len:
             raise ValueError(f"decode position {pos} exceeds max_cache_len {self.max_cache_len}")
@@ -13262,6 +13314,488 @@ def build_logits_processor_from_response_format(
         return JsonSchemaLogitsProcessor(js["schema"], tokenizer, eos_token_ids=eos_token_ids, vocab_size=vocab_size)
     raise ValueError(f"Unsupported response_format.type: {rf_type!r} (expected 'text', 'json_object', or 'json_schema')")
 
+
+
+# =============================================================================
+# Multi-LoRA Concurrent Serving on W4A16 (v2.9.0)
+# =============================================================================
+
+def _canonicalize_peft_lora_key(raw_key: str) -> tuple[str, str] | None:
+    """Parse a PEFT LoRA state_dict key into (canonical_module_path, 'A' | 'B').
+
+    Strips optional 'base_model.model.' / 'base_model.' prefixes and handles both
+    '.lora_A.weight' and '.lora_A.<adapter_name>.weight' conventions.
+    """
+    k = str(raw_key)
+    if k.startswith("base_model.model."):
+        k = k[len("base_model.model."):]
+    elif k.startswith("base_model."):
+        k = k[len("base_model."):]
+
+    for kind, marker in (("A", ".lora_A."), ("B", ".lora_B.")):
+        idx = k.find(marker)
+        if idx != -1:
+            mod_path = k[:idx]
+            tail = k[idx + len(marker):]
+            if tail == "weight" or tail.endswith(".weight"):
+                return mod_path, kind
+    if k.endswith(".lora_A"):
+        return k[:-len(".lora_A")], "A"
+    if k.endswith(".lora_B"):
+        return k[:-len(".lora_B")], "B"
+    return None
+
+
+def _collect_lora_target_specs(model: nn.Module) -> dict[str, tuple[int, int, torch.device, torch.dtype]]:
+    """Discover all canonical LoRA-capable projection keys and their (in, out, device, dtype)."""
+    specs: dict[str, tuple[int, int, torch.device, torch.dtype]] = {}
+    for name, mod in model.named_modules():
+        if isinstance(mod, W4A16Linear):
+            key = name if name else "linear"
+            specs[key] = (mod.in_features, mod.out_features, mod.scales.device, mod.scales.dtype)
+        elif isinstance(mod, W4A16QKV):
+            parent = name.rsplit(".", 1)[0] if "." in name else ""
+            prefix = f"{parent}." if parent else ""
+            dev, dt = mod.scales.device, mod.scales.dtype
+            specs[f"{prefix}q_proj"] = (mod.in_features, mod.q_dim, dev, dt)
+            specs[f"{prefix}k_proj"] = (mod.in_features, mod.k_dim, dev, dt)
+            specs[f"{prefix}v_proj"] = (mod.in_features, mod.v_dim, dev, dt)
+        elif isinstance(mod, W4A16SwiGLU):
+            parent = name.rsplit(".", 1)[0] if "." in name else ""
+            prefix = f"{parent}." if parent else ""
+            dev, dt = mod.scales.device, mod.scales.dtype
+            specs[f"{prefix}gate_proj"] = (mod.in_features, mod.intermediate_size, dev, dt)
+            specs[f"{prefix}up_proj"] = (mod.in_features, mod.intermediate_size, dev, dt)
+    return specs
+
+
+class LoRAAdapter:
+    """In-memory LoRA adapter mapping canonical module paths to (lora_A [r, K], lora_B [N, r])."""
+
+    def __init__(
+        self,
+        name: str,
+        rank: int,
+        alpha: float,
+        weights: dict[str, tuple[torch.Tensor, torch.Tensor]],
+        *,
+        source_path: str | None = None,
+    ):
+        if not name or not str(name).strip():
+            raise ValueError("LoRAAdapter name must be a non-empty string")
+        if int(rank) <= 0:
+            raise ValueError(f"LoRAAdapter rank must be positive, got {rank}")
+        self.name: str = str(name)
+        self.rank: int = int(rank)
+        self.alpha: float = float(alpha)
+        self.scaling: float = float(alpha) / float(rank)
+        self.weights: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.source_path: str | None = source_path
+
+        for mod_path, (a, b) in weights.items():
+            if a.ndim != 2 or b.ndim != 2:
+                raise ValueError(f"LoRA tensors for {mod_path!r} must be 2D, got {tuple(a.shape)} and {tuple(b.shape)}")
+            if a.shape[0] != b.shape[1]:
+                raise ValueError(
+                    f"LoRA rank mismatch for {mod_path!r}: A={tuple(a.shape)} vs B={tuple(b.shape)}"
+                )
+            self.weights[str(mod_path)] = (a.contiguous(), b.contiguous())
+
+        leaf_names = sorted({k.rsplit(".", 1)[-1] for k in self.weights})
+        self.target_modules: tuple[str, ...] = tuple(leaf_names)
+
+    def to(self, device=None, dtype: torch.dtype | None = None) -> "LoRAAdapter":
+        """Move all adapter weights to target device and/or compute dtype in place."""
+        new_weights: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for k, (a, b) in self.weights.items():
+            na = a.to(device=device if device is not None else a.device, dtype=dtype if dtype is not None else a.dtype).contiguous()
+            nb = b.to(device=device if device is not None else b.device, dtype=dtype if dtype is not None else b.dtype).contiguous()
+            new_weights[k] = (na, nb)
+        self.weights = new_weights
+        return self
+
+    def memory_bytes(self) -> int:
+        """Total tensor storage in bytes across all (lora_A, lora_B) weight pairs."""
+        total = 0
+        for a, b in self.weights.values():
+            total += a.numel() * a.element_size() + b.numel() * b.element_size()
+        return total
+
+    def to_state_dict(self, *, prefix: str = "base_model.model.") -> dict[str, torch.Tensor]:
+        """Serialize to a HuggingFace PEFT-compatible state_dict."""
+        sd: dict[str, torch.Tensor] = {}
+        for mod_path, (a, b) in self.weights.items():
+            sd[f"{prefix}{mod_path}.lora_A.weight"] = a.detach().cpu().contiguous()
+            sd[f"{prefix}{mod_path}.lora_B.weight"] = b.detach().cpu().contiguous()
+        return sd
+
+    def save_peft_dir(self, path: str) -> str:
+        """Save this adapter as a standard PEFT directory (adapter_config.json + safetensors/bin)."""
+        import json as _json
+        import os as _os
+
+        _os.makedirs(path, exist_ok=True)
+        cfg = {
+            "peft_type": "LORA",
+            "r": self.rank,
+            "lora_alpha": self.alpha,
+            "target_modules": list(self.target_modules),
+            "bias": "none",
+        }
+        with open(_os.path.join(path, "adapter_config.json"), "w", encoding="utf-8") as f:
+            _json.dump(cfg, f, indent=2)
+        sd = self.to_state_dict()
+        try:
+            from safetensors.torch import save_file as _st_save
+            _st_save(sd, _os.path.join(path, "adapter_model.safetensors"))
+        except ImportError:
+            torch.save(sd, _os.path.join(path, "adapter_model.bin"))
+        return path
+
+    @classmethod
+    def from_state_dict(
+        cls,
+        state_dict: dict[str, torch.Tensor],
+        rank: int,
+        alpha: float,
+        name: str = "adapter",
+        *,
+        device=None,
+        dtype: torch.dtype | None = None,
+        source_path: str | None = None,
+    ) -> "LoRAAdapter":
+        """Build a LoRAAdapter from a PEFT-formatted state_dict."""
+        paired: dict[str, dict[str, torch.Tensor]] = {}
+        for raw_k, tensor in state_dict.items():
+            parsed = _canonicalize_peft_lora_key(raw_k)
+            if parsed is None:
+                continue
+            mod_path, kind = parsed
+            paired.setdefault(mod_path, {})[kind] = tensor
+
+        weights: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for mod_path, ab in paired.items():
+            if "A" in ab and "B" in ab:
+                a, b = ab["A"], ab["B"]
+                if device is not None or dtype is not None:
+                    a = a.to(device=device if device is not None else a.device, dtype=dtype if dtype is not None else a.dtype)
+                    b = b.to(device=device if device is not None else b.device, dtype=dtype if dtype is not None else b.dtype)
+                weights[mod_path] = (a, b)
+        if not weights:
+            raise ValueError(f"No valid (lora_A, lora_B) weight pairs found in state_dict for adapter {name!r}")
+        return cls(name=name, rank=int(rank), alpha=float(alpha), weights=weights, source_path=source_path)
+
+    @classmethod
+    def from_peft_dir(
+        cls,
+        path: str,
+        name: str | None = None,
+        *,
+        device=None,
+        dtype: torch.dtype | None = None,
+    ) -> "LoRAAdapter":
+        """Load a standard HuggingFace PEFT LoRA directory (safetensors or .bin/.pt fallback)."""
+        import json as _json
+        import os as _os
+
+        if not _os.path.isdir(path):
+            raise ValueError(f"LoRA PEFT directory does not exist: {path!r}")
+        cfg_path = _os.path.join(path, "adapter_config.json")
+        if not _os.path.isfile(cfg_path):
+            raise ValueError(f"Missing adapter_config.json in {path!r}")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = _json.load(f)
+
+        rank = int(cfg.get("r", 0))
+        if rank <= 0:
+            raise ValueError(f"Invalid LoRA rank r={rank!r} in {cfg_path}")
+        alpha = float(cfg.get("lora_alpha", rank))
+        adapter_name = name if name is not None else _os.path.basename(_os.path.abspath(path))
+
+        st_path = _os.path.join(path, "adapter_model.safetensors")
+        bin_path = _os.path.join(path, "adapter_model.bin")
+        pt_path = _os.path.join(path, "adapter_model.pt")
+        state_dict: dict[str, torch.Tensor]
+        if _os.path.isfile(st_path):
+            try:
+                from safetensors.torch import load_file as _st_load
+            except ImportError as exc:
+                raise ImportError(
+                    f"{st_path} requires the 'safetensors' package (pip install safetensors)"
+                ) from exc
+            state_dict = _st_load(st_path, device="cpu")
+        elif _os.path.isfile(bin_path):
+            state_dict = torch.load(bin_path, map_location="cpu", weights_only=True)
+        elif _os.path.isfile(pt_path):
+            state_dict = torch.load(pt_path, map_location="cpu", weights_only=True)
+        else:
+            raise ValueError(
+                f"No adapter weights found in {path!r} "
+                f"(expected adapter_model.safetensors, adapter_model.bin, or adapter_model.pt)"
+            )
+
+        return cls.from_state_dict(
+            state_dict,
+            rank=rank,
+            alpha=alpha,
+            name=adapter_name,
+            device=device,
+            dtype=dtype,
+            source_path=_os.path.abspath(path),
+        )
+
+    @classmethod
+    def random_for_model(
+        cls,
+        model: nn.Module,
+        name: str,
+        *,
+        rank: int = 16,
+        alpha: float = 32.0,
+        target_modules: Sequence[str] = (
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ),
+        seed: int = 0,
+        init_scale: float = 0.02,
+        device=None,
+        dtype: torch.dtype | None = None,
+    ) -> "LoRAAdapter":
+        """Create a deterministic random LoRA adapter matching a W4A16 (fused or unfused) model."""
+        specs = _collect_lora_target_specs(model)
+        targets = set(target_modules)
+        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        weights: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        r = int(rank)
+        sc = float(init_scale)
+        for mod_path, (k_in, n_out, m_dev, m_dt) in specs.items():
+            leaf = mod_path.rsplit(".", 1)[-1]
+            if targets and leaf not in targets:
+                continue
+            t_dev = torch.device(device) if device is not None else m_dev
+            t_dt = dtype if dtype is not None else m_dt
+            a = (torch.randn((r, k_in), generator=gen, dtype=torch.float32) * sc).to(device=t_dev, dtype=t_dt)
+            b = (torch.randn((n_out, r), generator=gen, dtype=torch.float32) * sc).to(device=t_dev, dtype=t_dt)
+            weights[mod_path] = (a, b)
+        if not weights:
+            raise ValueError(
+                f"No W4A16 target modules matching {sorted(targets)} found on model for LoRA adapter {name!r}"
+            )
+        return cls(name=name, rank=r, alpha=float(alpha), weights=weights)
+
+
+class _LoRAActiveContext:
+    """Context manager setting active per-batch LoRA adapters and restoring prior state on exit."""
+
+    def __init__(self, manager: "LoRAManager", adapter_names: Sequence[str | None] | None):
+        self._manager = manager
+        self._adapter_names = adapter_names
+        self._prev: tuple[str | None, ...] | None = None
+
+    def __enter__(self) -> "LoRAManager":
+        self._prev = self._manager._active_names
+        self._manager.set_active_adapters(self._adapter_names)
+        return self._manager
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._manager.set_active_adapters(self._prev)
+
+
+class LoRAManager:
+    """Multi-tenant LoRA registry and active-batch dispatcher for W4A16 models.
+
+    Supports W4A16Linear, W4A16QKV (fused q/k/v), and W4A16SwiGLU (fused gate/up)
+    with a zero-overhead fast path when no adapter is active.
+    """
+
+    def __init__(self, model: nn.Module):
+        self.model = model
+        self._adapters: dict[str, LoRAAdapter] = {}
+        self._active_names: tuple[str | None, ...] | None = None
+        self._has_active: bool = False
+        self._uniform_adapter: LoRAAdapter | None = None
+        self._mixed_groups: list[tuple[LoRAAdapter, list[int], dict[torch.device, torch.Tensor]]] = []
+        self._target_specs: dict[str, tuple[int, int, torch.device, torch.dtype]] = {}
+        self._default_device: torch.device = torch.device("cpu")
+        self._default_dtype: torch.dtype = torch.float16
+        self._bind_model(model)
+
+    def _bind_model(self, model: nn.Module) -> None:
+        specs = _collect_lora_target_specs(model)
+        self._target_specs = specs
+        for _k, (_in, _out, dev, dt) in specs.items():
+            self._default_device = dev
+            self._default_dtype = dt
+            break
+        for name, mod in model.named_modules():
+            if isinstance(mod, W4A16Linear):
+                mod._lora_manager = self
+                mod._lora_key = name if name else "linear"
+            elif isinstance(mod, W4A16QKV):
+                parent = name.rsplit(".", 1)[0] if "." in name else ""
+                prefix = f"{parent}." if parent else ""
+                mod._lora_manager = self
+                mod._lora_q_key = f"{prefix}q_proj"
+                mod._lora_k_key = f"{prefix}k_proj"
+                mod._lora_v_key = f"{prefix}v_proj"
+            elif isinstance(mod, W4A16SwiGLU):
+                parent = name.rsplit(".", 1)[0] if "." in name else ""
+                prefix = f"{parent}." if parent else ""
+                mod._lora_manager = self
+                mod._lora_gate_key = f"{prefix}gate_proj"
+                mod._lora_up_key = f"{prefix}up_proj"
+        setattr(model, "_w4a16_lora_manager", self)
+
+    def register_adapter(self, adapter: LoRAAdapter) -> LoRAAdapter:
+        """Register an in-memory LoRAAdapter, aligning device/dtype with bound W4A16 modules."""
+        if not isinstance(adapter, LoRAAdapter):
+            raise TypeError(f"Expected LoRAAdapter, got {type(adapter).__name__}")
+        for key, (a, b) in list(adapter.weights.items()):
+            spec = self._target_specs.get(key)
+            if spec is not None:
+                exp_in, exp_out, dev, dt = spec
+                if a.shape[1] != exp_in or b.shape[0] != exp_out:
+                    raise ValueError(
+                        f"LoRA shape mismatch for {key!r}: got A={tuple(a.shape)}, B={tuple(b.shape)}, "
+                        f"expected in_features={exp_in}, out_features={exp_out}"
+                    )
+                if a.device != dev or a.dtype != dt or b.device != dev or b.dtype != dt:
+                    adapter.weights[key] = (
+                        a.to(device=dev, dtype=dt).contiguous(),
+                        b.to(device=dev, dtype=dt).contiguous(),
+                    )
+        self._adapters[adapter.name] = adapter
+        return adapter
+
+    def load_adapter(self, name: str, path: str) -> LoRAAdapter:
+        """Load a PEFT LoRA directory from disk and register it under name."""
+        adapter = LoRAAdapter.from_peft_dir(
+            path,
+            name=name,
+            device=self._default_device,
+            dtype=self._default_dtype,
+        )
+        return self.register_adapter(adapter)
+
+    def unload_adapter(self, name: str) -> bool:
+        """Remove a loaded adapter by name. Returns True if removed, False if not found."""
+        removed = self._adapters.pop(str(name), None) is not None
+        if removed and self._active_names is not None and str(name) in self._active_names:
+            self.set_active_adapters(None)
+        return removed
+
+    def has_adapter(self, name: str) -> bool:
+        return str(name) in self._adapters
+
+    def get_adapter(self, name: str) -> LoRAAdapter | None:
+        return self._adapters.get(str(name))
+
+    def list_adapters(self) -> list[str]:
+        return list(self._adapters.keys())
+
+    def total_memory_bytes(self) -> int:
+        return sum(ad.memory_bytes() for ad in self._adapters.values())
+
+    def set_active_adapters(self, adapter_names: Sequence[str | None] | None) -> None:
+        """Set per-batch-row active LoRA adapter names (None entries use base model)."""
+        if adapter_names is None or len(adapter_names) == 0:
+            self._active_names = None
+            self._has_active = False
+            self._uniform_adapter = None
+            self._mixed_groups = []
+            return
+
+        names_t = tuple(None if n is None else str(n) for n in adapter_names)
+        if all(n is None for n in names_t):
+            self._active_names = names_t
+            self._has_active = False
+            self._uniform_adapter = None
+            self._mixed_groups = []
+            return
+
+        for n in names_t:
+            if n is not None and n not in self._adapters:
+                raise ValueError(f"Unknown LoRA adapter: {n!r} (loaded: {sorted(self._adapters.keys())})")
+
+        self._active_names = names_t
+        self._has_active = True
+
+        first = names_t[0]
+        if first is not None and all(n == first for n in names_t):
+            self._uniform_adapter = self._adapters[first]
+            self._mixed_groups = []
+            return
+
+        self._uniform_adapter = None
+        grouped: dict[str, list[int]] = {}
+        for row_idx, n in enumerate(names_t):
+            if n is not None:
+                grouped.setdefault(n, []).append(row_idx)
+        self._mixed_groups = [(self._adapters[n], rows, {}) for n, rows in grouped.items()]
+
+    def active(self, adapter_names: Sequence[str | None] | None) -> _LoRAActiveContext:
+        """Context manager activating adapter_names for the duration of a forward pass."""
+        return _LoRAActiveContext(self, adapter_names)
+
+    def apply_delta(self, x: torch.Tensor, out: torch.Tensor, module_key: str | None) -> torch.Tensor:
+        """Apply active LoRA delta(s) for module_key onto out."""
+        if not self._has_active or module_key is None:
+            return out
+
+        uni = self._uniform_adapter
+        if uni is not None:
+            pair = uni.weights.get(module_key)
+            if pair is None:
+                return out
+            a, b = pair
+            x_in = x if x.dtype == a.dtype else x.to(a.dtype)
+            delta = F.linear(F.linear(x_in, a) * uni.scaling, b)
+            return out + (delta if delta.dtype == out.dtype else delta.to(out.dtype))
+
+        expected_b = len(self._active_names) if self._active_names is not None else 0
+        if x.shape[0] != expected_b:
+            raise ValueError(
+                f"LoRAManager batch size mismatch for {module_key!r}: "
+                f"x.shape[0]={x.shape[0]} vs active_adapters={expected_b}"
+            )
+
+        out_buf: torch.Tensor | None = None
+        dev = x.device
+        for adapter, rows, idx_cache in self._mixed_groups:
+            pair = adapter.weights.get(module_key)
+            if pair is None:
+                continue
+            a, b = pair
+            idx_t = idx_cache.get(dev)
+            if idx_t is None:
+                idx_t = torch.tensor(rows, dtype=torch.long, device=dev)
+                idx_cache[dev] = idx_t
+            x_sub = x.index_select(0, idx_t)
+            if x_sub.dtype != a.dtype:
+                x_sub = x_sub.to(a.dtype)
+            delta_sub = F.linear(F.linear(x_sub, a) * adapter.scaling, b)
+            if delta_sub.dtype != out.dtype:
+                delta_sub = delta_sub.to(out.dtype)
+            if out_buf is None:
+                out_buf = out.clone()
+            out_buf.index_add_(0, idx_t, delta_sub)
+
+        return out if out_buf is None else out_buf
+
+
+def attach_lora_manager(model: nn.Module) -> LoRAManager:
+    """Attach (or return existing) LoRAManager bound to all W4A16 modules in model."""
+    existing = getattr(model, "_w4a16_lora_manager", None)
+    if isinstance(existing, LoRAManager) and existing.model is model:
+        return existing
+    return LoRAManager(model)
+
+
 @_dataclass
 class SamplingParams:
     """Per-request sampling and stopping parameters for ContinuousBatchingEngine."""
@@ -13277,6 +13811,7 @@ class SamplingParams:
     seed: int | None = None
     response_format: dict[str, Any] | None = None
     logits_processors: list[Callable[[list[int], torch.Tensor], torch.Tensor]] | None = None
+    lora_id: str | None = None
 
 
 @_dataclass
@@ -13350,6 +13885,8 @@ class EngineStats:
     cuda_graph_buckets: tuple[int, ...] = ()
     cuda_graph_decode_steps: int = 0
     eager_decode_steps: int = 0
+    lora_adapters_loaded: tuple[str, ...] = ()
+    lora_memory_mib: float = 0.0
 
 
 def default_cuda_graph_buckets(max_batch_size: int) -> tuple[int, ...]:
@@ -13750,6 +14287,7 @@ class ContinuousBatchingEngine:
         enable_cuda_graph: bool = False,
         cuda_graph_batch_sizes: Sequence[int] | None = None,
         cuda_graph_capture_mode: str = "lazy",
+        lora_manager: LoRAManager | None = None,
     ):
         if max_batch_size <= 0:
             raise ValueError(f"max_batch_size must be positive, got {max_batch_size}")
@@ -13761,6 +14299,10 @@ class ContinuousBatchingEngine:
 
         self.model = model
         self.tokenizer = tokenizer
+        if lora_manager is None:
+            existing_lm = getattr(model, "_w4a16_lora_manager", None)
+            lora_manager = existing_lm if isinstance(existing_lm, LoRAManager) else None
+        self.lora_manager: LoRAManager | None = lora_manager
         self.max_batch_size = int(max_batch_size)
         self.block_size = int(block_size)
         self.kv_cache_dtype = str(kv_cache_dtype).lower()
@@ -13870,6 +14412,13 @@ class ContinuousBatchingEngine:
         params = sampling_params if sampling_params is not None else SamplingParams()
         if params.max_new_tokens < 0:
             raise ValueError(f"max_new_tokens must be >= 0, got {params.max_new_tokens}")
+        if params.lora_id is not None:
+            if self.lora_manager is None:
+                existing_lm = getattr(self.model, "_w4a16_lora_manager", None)
+                if isinstance(existing_lm, LoRAManager):
+                    self.lora_manager = existing_lm
+            if self.lora_manager is None or not self.lora_manager.has_adapter(params.lora_id):
+                raise ValueError(f"Unknown LoRA adapter: {params.lora_id!r}")
         if request_id is None:
             request_id = f"req-{self._next_req_num}"
             self._next_req_num += 1
@@ -13934,7 +14483,11 @@ class ContinuousBatchingEngine:
         new_blks = (cur_len + add_tokens + bs - 1) // bs
         return max(0, new_blks - cur_blks)
 
-    def _estimate_prefix_cached_blocks(self, prompt_ids: Sequence[int]) -> int:
+    def _estimate_prefix_cached_blocks(
+        self,
+        prompt_ids: Sequence[int],
+        namespace: str | None = None,
+    ) -> int:
         if not self.enable_prefix_caching or len(prompt_ids) <= 1:
             return 0
         bs = self.block_size
@@ -13942,7 +14495,7 @@ class ContinuousBatchingEngine:
         prev_h = 0
         matched = 0
         for i in range(max_full):
-            h = hash_prefix_block(prev_h, prompt_ids[i * bs : (i + 1) * bs])
+            h = hash_prefix_block(prev_h, prompt_ids[i * bs : (i + 1) * bs], namespace=namespace)
             if h not in self.paged_cache._prefix_hash_to_block:
                 break
             matched += 1
@@ -14098,7 +14651,9 @@ class ContinuousBatchingEngine:
                 self._retire_request(req, "length")
                 continue
 
-            cached_blks = self._estimate_prefix_cached_blocks(req.prompt_ids)
+            cached_blks = self._estimate_prefix_cached_blocks(
+                req.prompt_ids, namespace=req.sampling_params.lora_id
+            )
             uncached_toks = len(req.prompt_ids) - cached_blks * self.block_size
             first_chunk = uncached_toks if self.prefill_chunk_size <= 0 else min(uncached_toks, self.prefill_chunk_size)
             needed_blks = self._blocks_needed_for_tokens(cached_blks * self.block_size, first_chunk)
@@ -14149,19 +14704,35 @@ class ContinuousBatchingEngine:
                 position_ids = pos_1d.unsqueeze(0).expand(len(group), -1).contiguous()
                 cache_position = pos_1d
 
-                out = self.model(
-                    input_ids=input_ids,
-                    position_ids=position_ids,
-                    cache_position=cache_position,
-                    use_cache=True,
-                    **{self._cache_kwarg: self.paged_cache},
-                )
+                lm = self.lora_manager
+                lora_ids_pf = [r.sampling_params.lora_id for r in group]
+                if lm is not None and any(lid is not None for lid in lora_ids_pf):
+                    with lm.active(lora_ids_pf):
+                        out = self.model(
+                            input_ids=input_ids,
+                            position_ids=position_ids,
+                            cache_position=cache_position,
+                            use_cache=True,
+                            **{self._cache_kwarg: self.paged_cache},
+                        )
+                else:
+                    out = self.model(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        cache_position=cache_position,
+                        use_cache=True,
+                        **{self._cache_kwarg: self.paged_cache},
+                    )
                 done_reqs: list[RequestState] = []
                 done_indices: list[int] = []
                 for idx_g, r in enumerate(group):
                     r.prefill_offset = prev_len + chunk_len
                     if self.enable_prefix_caching:
-                        self.paged_cache.register_prefix_blocks(r.seq_id, r.prompt_ids[: r.prefill_offset])
+                        self.paged_cache.register_prefix_blocks(
+                            r.seq_id,
+                            r.prompt_ids[: r.prefill_offset],
+                            namespace=r.sampling_params.lora_id,
+                        )
                     if r.prefill_offset >= len(r.prompt_ids):
                         done_reqs.append(r)
                         done_indices.append(idx_g)
@@ -14204,32 +14775,47 @@ class ContinuousBatchingEngine:
                                 )
                             )
 
-            # If prefix caching is enabled and the first request has a cold prefix, run it
-            # alone first so its prefix blocks become immediately reusable by the rest of the batch.
-            start_idx = 0
+            # If prefix caching is enabled and multiple requests share a lora_id with a cold prefix,
+            # warm the first cold request per lora_id alone so its isolated prefix blocks become
+            # immediately reusable by the rest of the batch in the same step.
+            warmed_ids: set[str] = set()
             if self.enable_prefix_caching and len(prefilling) > 1:
-                first_req = prefilling[0]
-                if first_req.prefill_offset == 0 and first_req.seq_id is not None:
-                    matched0 = self.paged_cache.match_prefix(first_req.seq_id, first_req.prompt_ids)
-                    first_req.cached_prompt_tokens = matched0
-                    first_req.prefill_offset = matched0
-                    self._total_cached_prompt_tokens += matched0
-                    if matched0 == 0:
-                        rem0 = len(first_req.prompt_ids) - first_req.prefill_offset
-                        if rem0 > 0:
-                            clen0 = rem0 if self.prefill_chunk_size <= 0 else min(rem0, self.prefill_chunk_size)
-                            need0 = self._blocks_needed_for_tokens(first_req.prefill_offset, clen0)
-                            if self.paged_cache.num_available_blocks() >= need0:
-                                _run_prefill_group([first_req], first_req.prefill_offset, clen0)
-                        start_idx = 1
+                lora_counts: dict[str | None, int] = {}
+                for r_pf in prefilling:
+                    lid_pf = r_pf.sampling_params.lora_id
+                    lora_counts[lid_pf] = lora_counts.get(lid_pf, 0) + 1
+                seen_warm_lids: set[str | None] = set()
+                for r_pf in prefilling:
+                    lid_pf = r_pf.sampling_params.lora_id
+                    if lora_counts.get(lid_pf, 0) <= 1 or lid_pf in seen_warm_lids:
+                        continue
+                    seen_warm_lids.add(lid_pf)
+                    if r_pf.prefill_offset == 0 and r_pf.seq_id is not None:
+                        matched0 = self.paged_cache.match_prefix(
+                            r_pf.seq_id, r_pf.prompt_ids, namespace=lid_pf
+                        )
+                        r_pf.cached_prompt_tokens = matched0
+                        r_pf.prefill_offset = matched0
+                        self._total_cached_prompt_tokens += matched0
+                        if matched0 == 0:
+                            rem0 = len(r_pf.prompt_ids) - r_pf.prefill_offset
+                            if rem0 > 0:
+                                clen0 = rem0 if self.prefill_chunk_size <= 0 else min(rem0, self.prefill_chunk_size)
+                                need0 = self._blocks_needed_for_tokens(r_pf.prefill_offset, clen0)
+                                if self.paged_cache.num_available_blocks() >= need0:
+                                    _run_prefill_group([r_pf], r_pf.prefill_offset, clen0)
+                                    warmed_ids.add(r_pf.request_id)
 
-            # Group remaining prefilling requests by exact (prev_len, chunk_len) for zero-padding batching
-            grouped_pf: dict[tuple[int, int], list[RequestState]] = {}
-            group_order: list[tuple[int, int]] = []
+            # Group remaining prefilling requests by exact (prev_len, chunk_len, lora_id) for zero-padding batching
+            grouped_pf: dict[tuple[int, int, str | None], list[RequestState]] = {}
+            group_order: list[tuple[int, int, str | None]] = []
             avail_pf_blks = self.paged_cache.num_available_blocks()
-            for req in prefilling[start_idx:]:
+            for req in prefilling:
+                if req.request_id in warmed_ids:
+                    continue
+                lid = req.sampling_params.lora_id
                 if self.enable_prefix_caching and req.prefill_offset == 0 and req.seq_id is not None:
-                    matched = self.paged_cache.match_prefix(req.seq_id, req.prompt_ids)
+                    matched = self.paged_cache.match_prefix(req.seq_id, req.prompt_ids, namespace=lid)
                     req.cached_prompt_tokens = matched
                     req.prefill_offset = matched
                     self._total_cached_prompt_tokens += matched
@@ -14241,7 +14827,7 @@ class ContinuousBatchingEngine:
                 if avail_pf_blks < needed:
                     continue
                 avail_pf_blks -= needed
-                gkey = (req.prefill_offset, chunk_len)
+                gkey = (req.prefill_offset, chunk_len, lid)
                 if gkey not in grouped_pf:
                     grouped_pf[gkey] = []
                     group_order.append(gkey)
@@ -14265,8 +14851,10 @@ class ContinuousBatchingEngine:
             if decode_batch:
                 seq_ids = [r.seq_id for r in decode_batch]
                 prev_lens = [self.paged_cache._seq_lens[sid] for sid in seq_ids]
+                lora_ids_dec = [r.sampling_params.lora_id for r in decode_batch]
+                has_lora_dec = any(lid is not None for lid in lora_ids_dec)
                 cg_logits = None
-                if self._cuda_graph_pool is not None:
+                if not has_lora_dec and self._cuda_graph_pool is not None:
                     cg_logits = self._cuda_graph_pool.decode(
                         seq_ids,
                         [r.next_input_token for r in decode_batch],
@@ -14284,13 +14872,24 @@ class ContinuousBatchingEngine:
                     position_ids = torch.tensor([[pl] for pl in prev_lens], dtype=torch.long, device=self.device)
                     cache_position = torch.tensor([max(prev_lens)], dtype=torch.long, device=self.device)
 
-                    out = self.model(
-                        input_ids=input_ids,
-                        position_ids=position_ids,
-                        cache_position=cache_position,
-                        use_cache=True,
-                        **{self._cache_kwarg: self.paged_cache},
-                    )
+                    lm = self.lora_manager
+                    if has_lora_dec and lm is not None:
+                        with lm.active(lora_ids_dec):
+                            out = self.model(
+                                input_ids=input_ids,
+                                position_ids=position_ids,
+                                cache_position=cache_position,
+                                use_cache=True,
+                                **{self._cache_kwarg: self.paged_cache},
+                            )
+                    else:
+                        out = self.model(
+                            input_ids=input_ids,
+                            position_ids=position_ids,
+                            cache_position=cache_position,
+                            use_cache=True,
+                            **{self._cache_kwarg: self.paged_cache},
+                        )
                     step_logits = out.logits[:, -1, :]  # [B, V]
                 sampled_toks = self._sample_batch(decode_batch, step_logits)
                 for req, tok in zip(decode_batch, sampled_toks):
@@ -14383,6 +14982,14 @@ class ContinuousBatchingEngine:
             ),
             cuda_graph_decode_steps=self._cuda_graph_decode_steps,
             eager_decode_steps=self._eager_decode_steps,
+            lora_adapters_loaded=(
+                tuple(self.lora_manager.list_adapters()) if self.lora_manager is not None else ()
+            ),
+            lora_memory_mib=(
+                round(self.lora_manager.total_memory_bytes() / (1024 * 1024), 4)
+                if self.lora_manager is not None
+                else 0.0
+            ),
         )
 
     def reset(self) -> None:
@@ -14489,4 +15096,7 @@ __all__ = [
     "JsonObjectLogitsProcessor",
     "JsonSchemaLogitsProcessor",
     "build_logits_processor_from_response_format",
+    "LoRAAdapter",
+    "LoRAManager",
+    "attach_lora_manager",
 ]

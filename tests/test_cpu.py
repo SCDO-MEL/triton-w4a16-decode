@@ -3056,7 +3056,7 @@ def test_api_key_auth_client_disconnect_cancel_and_timeout():
 
 
 def test_v160_version():
-    assert w4.__version__ == "2.8.0"
+    assert w4.__version__ == "2.9.0"
 
 
 def test_v160_parse_split_k():
@@ -3342,7 +3342,7 @@ def test_v170_bench_cli_mode_and_swiglu():
 
 
 def test_v180_version():
-    assert w4.__version__ == "2.8.0"
+    assert w4.__version__ == "2.9.0"
     assert "W4A16QKV" in w4.__all__
     assert "W4A16RMSNorm" in w4.__all__
     assert "triton_rms_norm" in w4.__all__
@@ -3873,7 +3873,7 @@ def test_v210_int8_flash_decode_validation_and_bench_cli():
 
 
 def test_v220_version_and_exports():
-    assert w4.__version__ == "2.8.0"
+    assert w4.__version__ == "2.9.0"
     assert hasattr(w4, "Int4StaticLayer")
     assert hasattr(w4, "Int4StaticCache")
     assert hasattr(w4, "Int4StaticKVCache")
@@ -4185,7 +4185,7 @@ def test_v230_paged_decode_validation_and_bench_cli():
     assert "Triton Paged (us)" in md and "14.01x" in md
     rep = w4a16_bench.build_json_report({"gpu": "test"}, [], paged_decode_rows=sample)
     assert "paged_decode_results" in rep and len(rep["paged_decode_results"]) == 1
-    assert w4.__version__ == "2.8.0"
+    assert w4.__version__ == "2.9.0"
 
 
 # ---------------------------------------------------------------------------
@@ -4589,7 +4589,7 @@ def test_serve_and_bench_v250_speculative_cli_and_report():
     assert "code_refactor" in md and "2.07x" in md and "128/128" in md
     rep = wb.build_json_report({"version": w4.__version__}, [], speculative_rows=rows)
     assert "speculative_results" in rep and len(rep["speculative_results"]) == 1
-    assert w4.__version__ == "2.8.0"
+    assert w4.__version__ == "2.9.0"
 
 
 # ---------------------------------------------------------------------------
@@ -5405,7 +5405,7 @@ def test_v280_serve_response_format_and_bench_cli():
     assert "8/8" in md and "4/4" in md and "312.50" in md
     rep = wb.build_json_report({"version": w4.__version__}, [], structured_json_rows=sj_rows)
     assert "structured_json_results" in rep and len(rep["structured_json_results"]) == 1
-    assert w4.__version__ == "2.8.0"
+    assert w4.__version__ == "2.9.0"
 
 
 def test_v280_serve_http_response_format_200_and_400():
@@ -5501,6 +5501,371 @@ def test_v280_serve_http_response_format_200_and_400():
             assert False, "Expected HTTP 400 for malformed response_format"
         except urllib.error.HTTPError as e:
             assert e.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        eng.close()
+
+
+# =============================================================================
+# v2.9.0 Multi-LoRA Concurrent Serving & Adapter-Isolated Prefix Caching Tests
+# =============================================================================
+
+def test_lora_w4a16_linear_qkv_swiglu_exactness():
+    """Verify W4A16Linear, W4A16QKV, and W4A16SwiGLU LoRA math exactness (uniform & mixed batch)."""
+    import torch.nn.functional as F
+    torch.manual_seed(42)
+    K, N_lin, N_inter = 64, 64, 64
+    q_dim, k_dim, v_dim = 64, 32, 32
+    gs = 32
+
+    class _MiniBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            lin_o = nn.Linear(K, N_lin, bias=True, dtype=torch.float32)
+            self.o_proj = w4.W4A16Linear.from_linear(lin_o, group_size=gs)
+            lq = nn.Linear(K, q_dim, bias=True, dtype=torch.float32)
+            lk = nn.Linear(K, k_dim, bias=False, dtype=torch.float32)
+            lv = nn.Linear(K, v_dim, bias=True, dtype=torch.float32)
+            self.qkv_proj = w4.W4A16QKV.from_linears(lq, lk, lv, group_size=gs)
+            lg = nn.Linear(K, N_inter, bias=False, dtype=torch.float32)
+            lu = nn.Linear(K, N_inter, bias=False, dtype=torch.float32)
+            self.swiglu = w4.W4A16SwiGLU.from_gate_up(lg, lu, group_size=gs)
+
+    blk = _MiniBlock()
+    lm = w4.attach_lora_manager(blk)
+    ad_a = w4.LoRAAdapter.random_for_model(blk, "ad_a", rank=4, alpha=8.0, seed=1, init_scale=0.1)
+    ad_b = w4.LoRAAdapter.random_for_model(blk, "ad_b", rank=8, alpha=16.0, seed=2, init_scale=0.1)
+    lm.register_adapter(ad_a)
+    lm.register_adapter(ad_b)
+
+    x = torch.randn(4, 3, K, dtype=torch.float16)
+
+    # Base fast path
+    base_o = blk.o_proj(x)
+    base_q, base_k, base_v = blk.qkv_proj(x)
+    base_sw = blk.swiglu(x)
+
+    # Verify explicit [None, None, None, None] produces bit-exact base outputs
+    with lm.active([None, None, None, None]):
+        assert torch.equal(blk.o_proj(x), base_o)
+        q0, k0, v0 = blk.qkv_proj(x)
+        assert torch.equal(q0, base_q) and torch.equal(k0, base_k) and torch.equal(v0, base_v)
+        assert torch.equal(blk.swiglu(x), base_sw)
+
+    # Uniform single-adapter check vs explicit (W_dequant + scaling * B @ A) @ x
+    def _ref_delta(x_in, adapter, key):
+        a, b = adapter.weights[key]
+        return F.linear(F.linear(x_in.to(a.dtype), a) * adapter.scaling, b).to(x_in.dtype)
+
+    with lm.active(["ad_a"] * 4):
+        out_o = blk.o_proj(x)
+        ref_o = base_o + _ref_delta(x, ad_a, "o_proj")
+        assert torch.allclose(out_o, ref_o, atol=2e-3, rtol=2e-3)
+
+        out_q, out_k, out_v = blk.qkv_proj(x)
+        assert torch.allclose(out_q, base_q + _ref_delta(x, ad_a, "q_proj"), atol=2e-3, rtol=2e-3)
+        assert torch.allclose(out_k, base_k + _ref_delta(x, ad_a, "k_proj"), atol=2e-3, rtol=2e-3)
+        assert torch.allclose(out_v, base_v + _ref_delta(x, ad_a, "v_proj"), atol=2e-3, rtol=2e-3)
+
+        # SwiGLU: LoRA delta MUST be applied BEFORE silu(gate) * up!
+        w_gu = w4.fast_dequant(blk.swiglu.qweight, blk.swiglu.scales, blk.swiglu.zeros, gs, blk.swiglu.scales.dtype).t()
+        gu_base = F.linear(x, w_gu.to(x.dtype))
+        g_base, u_base = gu_base.chunk(2, dim=-1)
+        ref_sw = F.silu(g_base + _ref_delta(x, ad_a, "gate_proj")) * (u_base + _ref_delta(x, ad_a, "up_proj"))
+        out_sw = blk.swiglu(x)
+        assert torch.allclose(out_sw, ref_sw, atol=3e-3, rtol=3e-3)
+
+    # Mixed batch across 4 rows: [ad_a, None, ad_b, ad_a] with DIFFERENT ranks (r=4 vs r=8)!
+    with lm.active(["ad_a", None, "ad_b", "ad_a"]):
+        mix_o = blk.o_proj(x)
+        mix_q, mix_k, mix_v = blk.qkv_proj(x)
+        mix_sw = blk.swiglu(x)
+
+    # Row 1 (None) must equal base
+    assert torch.allclose(mix_o[1], base_o[1], atol=1e-4)
+    assert torch.allclose(mix_q[1], base_q[1], atol=1e-4)
+    assert torch.allclose(mix_sw[1], base_sw[1], atol=1e-4)
+
+    # Row 0 & 3 (ad_a) must match isolated ad_a
+    with lm.active(["ad_a"]):
+        iso_o0 = blk.o_proj(x[0:1])[0]
+        iso_sw3 = blk.swiglu(x[3:4])[0]
+    assert torch.allclose(mix_o[0], iso_o0, atol=2e-3, rtol=2e-3)
+    assert torch.allclose(mix_sw[3], iso_sw3, atol=3e-3, rtol=3e-3)
+
+    # Row 2 (ad_b) must match isolated ad_b
+    with lm.active(["ad_b"]):
+        iso_o2 = blk.o_proj(x[2:3])[0]
+        iso_q2, iso_k2, iso_v2 = blk.qkv_proj(x[2:3])
+        iso_sw2 = blk.swiglu(x[2:3])[0]
+    assert torch.allclose(mix_o[2], iso_o2, atol=2e-3, rtol=2e-3)
+    assert torch.allclose(mix_q[2], iso_q2[0], atol=2e-3, rtol=2e-3)
+    assert torch.allclose(mix_k[2], iso_k2[0], atol=2e-3, rtol=2e-3)
+    assert torch.allclose(mix_v[2], iso_v2[0], atol=2e-3, rtol=2e-3)
+    assert torch.allclose(mix_sw[2], iso_sw2, atol=3e-3, rtol=3e-3)
+
+
+def test_lora_peft_dir_roundtrip_and_bin_fallback(tmp_path):
+    """Verify LoRAAdapter.save_peft_dir / from_peft_dir (safetensors + .bin fallback)."""
+    lin = nn.Linear(64, 64, bias=False, dtype=torch.float32)
+    qmod = w4.W4A16Linear.from_linear(lin, group_size=32)
+    ad = w4.LoRAAdapter.random_for_model(qmod, "sql_expert", rank=8, alpha=16.0, target_modules=("linear",), seed=7)
+    assert ad.memory_bytes() > 0
+
+    # 1. Standard save_peft_dir + from_peft_dir roundtrip
+    d1 = tmp_path / "sql_peft"
+    ad.save_peft_dir(str(d1))
+    loaded = w4.LoRAAdapter.from_peft_dir(str(d1), name="sql_loaded")
+    assert loaded.name == "sql_loaded"
+    assert loaded.rank == 8 and loaded.alpha == 16.0 and loaded.scaling == 2.0
+    assert set(loaded.weights.keys()) == set(ad.weights.keys())
+    for k in ad.weights:
+        assert torch.equal(loaded.weights[k][0], ad.weights[k][0].cpu())
+        assert torch.equal(loaded.weights[k][1], ad.weights[k][1].cpu())
+
+    # 2. Pure .bin fallback (no safetensors file present)
+    d2 = tmp_path / "sql_bin"
+    d2.mkdir()
+    (d2 / "adapter_config.json").write_text(json.dumps({"r": 8, "lora_alpha": 16.0}), encoding="utf-8")
+    torch.save(ad.to_state_dict(prefix="base_model.model."), d2 / "adapter_model.bin")
+    loaded_bin = w4.LoRAAdapter.from_peft_dir(str(d2), name="sql_bin")
+    assert loaded_bin.rank == 8 and set(loaded_bin.weights.keys()) == set(ad.weights.keys())
+
+
+def test_paged_kv_adapter_isolated_prefix_cache():
+    """Verify PagedKVCache CoW prefix caching strictly isolates namespaces per LoRA adapter."""
+    toks = list(range(10, 50))  # 40 tokens -> 2 full blocks of 16 + 8 remainder
+    h_base = w4.hash_prefix_block(0, toks[:16])
+    h_base_explicit = w4.hash_prefix_block(0, toks[:16], namespace=None)
+    h_a = w4.hash_prefix_block(0, toks[:16], namespace="adapter_a")
+    h_b = w4.hash_prefix_block(0, toks[:16], namespace="adapter_b")
+    assert h_base == h_base_explicit
+    assert len({h_base, h_a, h_b}) == 3
+
+    cache = w4.PagedKVCache(num_blocks=32, block_size=16, num_hidden_layers=1, enable_prefix_caching=True)
+    # Populate & register prefix for adapter_a
+    cache.allocate_seq(1, 0)
+    assert cache.match_prefix(1, toks, namespace="adapter_a") == 0
+    cache.append_slots(1, len(toks))
+    assert cache.register_prefix_blocks(1, toks, namespace="adapter_a") == 2
+
+    # Second request for adapter_a MUST hit 32 tokens (2 blocks) CoW!
+    cache.allocate_seq(2, 0)
+    assert cache.match_prefix(2, toks, namespace="adapter_a") == 32
+    assert cache._seq_block_tables[2][:2] == cache._seq_block_tables[1][:2]
+
+    # Same prompt tokens for adapter_b and base (None) MUST miss (0 cross-adapter contamination)!
+    cache.allocate_seq(3, 0)
+    assert cache.match_prefix(3, toks, namespace="adapter_b") == 0
+    cache.allocate_seq(4, 0)
+    assert cache.match_prefix(4, toks, namespace=None) == 0
+
+    for sid in (1, 2, 3, 4):
+        cache.free_seq(sid)
+    assert cache.utilization()["used_blocks"] == 0
+
+
+def test_continuous_batching_mixed_multi_lora():
+    """Verify ContinuousBatchingEngine runs Base + Adapter A + Adapter B in ONE mixed batch."""
+    from types import SimpleNamespace
+
+    class _TinyLoRACausalLM(nn.Module):
+        def __init__(self, vocab=64, hidden=32):
+            super().__init__()
+            self.config = SimpleNamespace(
+                num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
+                head_dim=16, hidden_size=hidden, vocab_size=vocab, eos_token_id=0,
+            )
+            self.embed = nn.Embedding(vocab, hidden)
+            self.q_proj = w4.W4A16Linear.from_linear(nn.Linear(hidden, hidden, bias=False), group_size=32)
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+            self._attn_impl = "eager"
+
+        def forward(self, input_ids, position_ids=None, cache_position=None, use_cache=True, past_key_values=None, **kw):
+            B, S = input_ids.shape
+            h = self.embed(input_ids).to(torch.float16)
+            h = self.q_proj(h)
+            if past_key_values is not None and isinstance(past_key_values, w4.PagedKVCache):
+                k = h.view(B, S, 2, 16).transpose(1, 2)
+                v = k.clone()
+                kc, _vc = past_key_values.layers[0].update(k, v)
+                # Mix cached K mean into hidden state so KV isolation directly affects logits!
+                ctx = kc.mean(dim=2).reshape(B, 1, -1).to(h.dtype)
+                h = h + 0.25 * ctx
+            logits = self.lm_head(h.float())
+            return SimpleNamespace(logits=logits, past_key_values=past_key_values)
+
+    torch.manual_seed(123)
+    mdl = _TinyLoRACausalLM()
+    lm = w4.attach_lora_manager(mdl)
+    ad_a = w4.LoRAAdapter.random_for_model(mdl, "adapter_a", rank=4, alpha=16.0, target_modules=("q_proj",), seed=11, init_scale=0.35)
+    ad_b = w4.LoRAAdapter.random_for_model(mdl, "adapter_b", rank=8, alpha=32.0, target_modules=("q_proj",), seed=22, init_scale=0.35)
+    lm.register_adapter(ad_a)
+    lm.register_adapter(ad_b)
+
+    prompt = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+
+    # Isolated references
+    refs = {}
+    for lid in (None, "adapter_a", "adapter_b"):
+        eng_ref = w4.ContinuousBatchingEngine(
+            mdl, max_batch_size=1, max_num_blocks=32, block_size=16,
+            enable_prefix_caching=False, eos_token_id=0, lora_manager=lm,
+        )
+        try:
+            out = eng_ref.generate_batch([prompt], sampling_params=w4.SamplingParams(max_new_tokens=6, temperature=0.0, lora_id=lid))[0]
+            refs[lid] = out.generated_ids
+        finally:
+            eng_ref.close()
+
+    # Unknown adapter must raise ValueError
+    eng = w4.ContinuousBatchingEngine(
+        mdl, max_batch_size=4, max_num_blocks=64, block_size=16,
+        enable_prefix_caching=True, eos_token_id=0, lora_manager=lm,
+    )
+    try:
+        try:
+            eng.add_request(prompt, sampling_params=w4.SamplingParams(max_new_tokens=4, lora_id="nonexistent"))
+            assert False, "Expected ValueError for unknown lora_id"
+        except ValueError:
+            pass
+
+        # Mixed batch: [None, adapter_a, adapter_b, adapter_a]
+        lids = [None, "adapter_a", "adapter_b", "adapter_a"]
+        sps = [w4.SamplingParams(max_new_tokens=6, temperature=0.0, lora_id=lid) for lid in lids]
+        outs = eng.generate_batch([prompt] * 4, sampling_params=sps)
+        for o, lid in zip(outs, lids):
+            assert o.generated_ids == refs[lid], f"Mismatch for {lid}: {o.generated_ids} != {refs[lid]}"
+        # Second adapter_a request should hit the CoW prefix cache (16 tokens), while adapter_b & base get 0!
+        assert outs[3].cached_prompt_tokens == 16
+        assert outs[2].cached_prompt_tokens == 0
+        st = eng.stats()
+        assert st.kv_blocks_used == 0
+        assert set(st.lora_adapters_loaded) == {"adapter_a", "adapter_b"}
+        assert st.lora_memory_mib >= 0.0
+    finally:
+        eng.close()
+
+
+def test_serve_multi_lora_http_endpoints(tmp_path):
+    """Verify w4a16-serve GET /v1/models, POST /v1/lora/load, /v1/lora/unload, and adapter routing."""
+    import w4a16_serve as w4_serve
+    import threading
+    import urllib.error
+    import urllib.request
+    from types import SimpleNamespace
+
+    class _TinyTok:
+        eos_token_id = 0
+        def encode(self, text, add_special_tokens=True):
+            return [1, 2, 3, 4]
+        def decode(self, ids, skip_special_tokens=True):
+            return " ".join(f"t{i}" for i in ids)
+        def __call__(self, text, return_tensors=None, add_special_tokens=True):
+            ids = [1, 2, 3, 4]
+            if return_tensors == "pt":
+                return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+            return {"input_ids": ids}
+
+    class _TinyServeLM(nn.Module):
+        def __init__(self, vocab=32, hidden=32):
+            super().__init__()
+            self.config = SimpleNamespace(
+                num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
+                head_dim=16, hidden_size=hidden, vocab_size=vocab, eos_token_id=0,
+            )
+            self.embed = nn.Embedding(vocab, hidden)
+            self.q_proj = w4.W4A16Linear.from_linear(nn.Linear(hidden, hidden, bias=False), group_size=32)
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+        def forward(self, input_ids, position_ids=None, cache_position=None, use_cache=True, past_key_values=None, **kw):
+            B, S = input_ids.shape
+            h = self.q_proj(self.embed(input_ids).to(torch.float16))
+            if past_key_values is not None and isinstance(past_key_values, w4.PagedKVCache):
+                k = h.view(B, S, 2, 16).transpose(1, 2)
+                past_key_values.layers[0].update(k, k.clone())
+            return SimpleNamespace(logits=self.lm_head(h.float()), past_key_values=past_key_values)
+
+    torch.manual_seed(99)
+    mdl = _TinyServeLM()
+    ad_a = w4.LoRAAdapter.random_for_model(mdl, "alpha", rank=4, alpha=16.0, target_modules=("q_proj",), seed=1, init_scale=0.5)
+    ad_b = w4.LoRAAdapter.random_for_model(mdl, "beta", rank=4, alpha=16.0, target_modules=("q_proj",), seed=2, init_scale=0.5)
+    dir_a = tmp_path / "alpha"
+    dir_b = tmp_path / "beta"
+    ad_a.save_peft_dir(str(dir_a))
+    ad_b.save_peft_dir(str(dir_b))
+
+    fake_dec = SimpleNamespace(model=mdl, device=torch.device("cpu"), kv_cache_dtype="fp16", kv_quant_mode="asymmetric", kv_group_size=None, max_cache_len=128)
+    eng = w4_serve.W4A16ServerEngine(
+        decoder=fake_dec,
+        tokenizer=_TinyTok(),
+        model_name="base-tiny",
+        paged_continuous_batching=True,
+        max_batch_size=4,
+        max_num_blocks=64,
+        cb_cuda_graph=False,
+        lora_adapters={"alpha": str(dir_a)},
+    )
+    server = w4_serve.create_server(eng, host="127.0.0.1", port=0, quiet=True)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    def _req(method, path, payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        r = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=data,
+            headers={"Content-Type": "application/json"} if data is not None else {},
+            method=method,
+        )
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # 1. GET /v1/models lists base + startup adapter 'alpha'
+        st, models = _req("GET", "/v1/models")
+        assert st == 200
+        ids = [m["id"] for m in models["data"]]
+        assert ids == ["base-tiny", "alpha"]
+        assert models["data"][1]["parent"] == "base-tiny"
+
+        # 2. POST /v1/lora/load dynamically loads 'beta'
+        st, meta = _req("POST", "/v1/lora/load", {"name": "beta", "path": str(dir_b)})
+        assert st == 200 and meta["name"] == "beta" and meta["rank"] == 4
+
+        # Invalid path -> HTTP 400
+        try:
+            _req("POST", "/v1/lora/load", {"name": "bad", "path": str(tmp_path / "missing")})
+            assert False, "Expected HTTP 400 for missing path"
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+
+        # 3. /health and /v1/metrics report loaded adapters
+        st, health = _req("GET", "/health")
+        assert st == 200 and set(health["lora_adapters"]) == {"alpha", "beta"}
+
+        # 4. /v1/chat/completions routes by model name
+        outputs = {}
+        for mname in ("base-tiny", "alpha", "beta"):
+            st, resp = _req(
+                "POST",
+                "/v1/chat/completions",
+                {"model": mname, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "temperature": 0.0},
+            )
+            assert st == 200
+            outputs[mname] = resp["choices"][0]["message"]["content"]
+        assert len(set(outputs.values())) >= 2, f"Expected adapters to alter outputs: {outputs}"
+
+        # 5. POST /v1/lora/unload
+        st, ures = _req("POST", "/v1/lora/unload", {"name": "beta"})
+        assert st == 200 and ures["status"] == "unloaded"
+        try:
+            _req("POST", "/v1/lora/unload", {"name": "beta"})
+            assert False, "Expected HTTP 404 for already-unloaded adapter"
+        except urllib.error.HTTPError as e:
+            assert e.code == 404
     finally:
         server.shutdown()
         server.server_close()

@@ -623,6 +623,24 @@ def format_continuous_batching_markdown_table(rows: Sequence[dict]) -> str:
     return "\n".join(lines)
 
 
+def format_multi_lora_markdown_table(rows: Sequence[dict]) -> str:
+    """Render a Markdown table for Multi-LoRA concurrent serving benchmarks."""
+    header = (
+        "| Mode | KV Dtype | Reqs (N) | Throughput (tok/s) | LoRA VRAM (MiB) | Prefix Hit | "
+        "Exact Match | Cross-Adapter Isolation | Leaked Blocks |"
+    )
+    sep = "|---|---|---:|---:|---:|---:|---:|---|---:|"
+    lines = [header, sep]
+    for r in rows:
+        lines.append(
+            f"| {r['mode']} | {r['kv_cache_dtype']} | {r['num_requests']} | "
+            f"{r['throughput_tok_s']:.2f} | {r['lora_vram_mib']:.2f} | "
+            f"{r['prefix_hit_rate'] * 100.0:.1f}% | {r['exact_match_pct']:.1f}% | "
+            f"{r['cross_adapter_isolation']} | {r['leaked_blocks']} |"
+        )
+    return chr(10).join(lines)
+
+
 def format_structured_json_markdown_table(rows: Sequence[dict]) -> str:
     """Format structured JSON constrained-decoding benchmark rows as a Markdown table."""
     headers = [
@@ -1739,6 +1757,218 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         del cb_model
         torch.cuda.empty_cache()
 
+
+    if getattr(args, "multi_lora", False):
+        if not args.model:
+            raise ValueError("--multi-lora requires --model <hf_id_or_local_path>")
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        rank = max(1, int(getattr(args, "lora_rank", 16)))
+        num_adapters = max(2, int(getattr(args, "lora_num_adapters", 4)))
+        n_reqs = max(num_adapters, int(getattr(args, "lora_requests", 16)))
+        kv_dtypes = [x.strip().lower() for x in str(getattr(args, "lora_kv_dtypes", "fp16,int4")).split(",") if x.strip()]
+        max_new = 64
+
+        print(f"{chr(10)}[w4a16-bench] Loading {args.model} for --multi-lora (rank={rank}, adapters={num_adapters}, N={n_reqs})...")
+        tok = AutoTokenizer.from_pretrained(args.model)
+        mdl = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch_dtype).to("cuda")
+        mdl.eval()
+        w4.quantize_model_w4a16(mdl, group_size=args.group_size, fuse_all=True)
+        lm = w4.attach_lora_manager(mdl)
+        adapters = []
+        for idx_a in range(num_adapters):
+            ad = w4.LoRAAdapter.random_for_model(
+                mdl,
+                f"adapter_{idx_a}",
+                rank=rank,
+                alpha=float(rank * 2),
+                seed=100 + idx_a,
+                init_scale=0.015,
+            )
+            lm.register_adapter(ad)
+            adapters.append(ad)
+        single_lora_mib = adapters[0].memory_bytes() / (1024 * 1024)
+        all_lora_mib = lm.total_memory_bytes() / (1024 * 1024)
+
+        sys_prefix = (
+            "You are a concise technical assistant specializing in GPU kernels, quantized LLM serving, "
+            "memory bandwidth optimization, and systems engineering. Answer directly in plain text. "
+        )
+        questions = [
+            "Explain why INT4 weight quantization speeds up single-token LLM decode.",
+            "Summarize how PagedAttention eliminates KV cache fragmentation.",
+            "Describe how Copy-on-Write prefix caching shares system prompts across tenants.",
+            "Explain why LoRA adapters add minimal VRAM overhead for multi-tenant serving.",
+        ]
+        prompt_ids_list = [
+            tok.encode(sys_prefix + f"Question {i + 1}: " + questions[i % len(questions)], add_special_tokens=True)
+            for i in range(n_reqs)
+        ]
+
+        # Direct forward-pass logit equivalence check: mixed [adapter_0..adapter_{K-1}] vs isolated B=1 per adapter
+        probe_t = torch.tensor([prompt_ids_list[0]], dtype=torch.long, device="cuda")
+        with torch.inference_mode():
+            iso_l = []
+            for ad in adapters:
+                with lm.active([ad.name]):
+                    iso_l.append(mdl(input_ids=probe_t).logits[0, -1, :])
+            with lm.active([ad.name for ad in adapters]):
+                mix_l = mdl(input_ids=probe_t.expand(num_adapters, -1).contiguous()).logits[:, -1, :]
+            logit_max_diff = max(float((iso_l[i] - mix_l[i]).abs().max().item()) for i in range(num_adapters))
+        print(f"[w4a16-bench] Direct mixed vs isolated Multi-LoRA prefill logit max_abs_diff = {logit_max_diff:.6f}")
+
+        multi_lora_rows: list[dict] = []
+        for kvd in kv_dtypes:
+            # Verify distinct outputs on identical probe prompt across Base + all adapters
+            iso_probe_eng = w4.ContinuousBatchingEngine(
+                mdl,
+                tokenizer=tok,
+                max_batch_size=1,
+                max_num_blocks=256,
+                block_size=16,
+                kv_cache_dtype=kvd,
+                enable_prefix_caching=False,
+                enable_cuda_graph=False,
+                lora_manager=lm,
+            )
+            probe_outputs: dict[str | None, list[int]] = {}
+            try:
+                for lid in [None] + [ad.name for ad in adapters]:
+                    out_p = iso_probe_eng.generate_batch(
+                        [prompt_ids_list[0]],
+                        sampling_params=w4.SamplingParams(max_new_tokens=32, temperature=0.0, lora_id=lid),
+                    )[0]
+                    probe_outputs[lid] = list(out_p.generated_ids)
+            finally:
+                iso_probe_eng.close()
+            distinct_probe = len({tuple(v) for v in probe_outputs.values()})
+            isolation_ok = distinct_probe == len(probe_outputs)
+
+            modes = [
+                ("Base (CUDA-Graph)", [None] * n_reqs, 0.0, True),
+                (f"Single-LoRA (r={rank})", [adapters[0].name] * n_reqs, single_lora_mib, True),
+                (
+                    f"Multi-LoRA ({num_adapters}xr={rank} mixed)",
+                    [adapters[i % num_adapters].name for i in range(n_reqs)],
+                    all_lora_mib,
+                    True,
+                ),
+            ]
+            for mode_label, lids, lora_mib, use_cg in modes:
+                sps = [
+                    w4.SamplingParams(max_new_tokens=max_new, temperature=0.0, lora_id=lid)
+                    for lid in lids
+                ]
+                # Reference run (eager, same batch size, prefix caching enabled for CG comparison or disabled for CoW check)
+                ref_eng = w4.ContinuousBatchingEngine(
+                    mdl,
+                    tokenizer=tok,
+                    max_batch_size=n_reqs,
+                    max_num_blocks=1024,
+                    block_size=16,
+                    kv_cache_dtype=kvd,
+                    enable_prefix_caching=True,
+                    prefill_chunk_size=256,
+                    enable_cuda_graph=False,
+                    lora_manager=lm,
+                )
+                try:
+                    ref_outs = ref_eng.generate_batch(prompt_ids_list, sampling_params=sps)
+                    refs = [list(o.generated_ids) for o in ref_outs]
+                finally:
+                    ref_eng.close()
+
+                eng = w4.ContinuousBatchingEngine(
+                    mdl,
+                    tokenizer=tok,
+                    max_batch_size=n_reqs,
+                    max_num_blocks=1024,
+                    block_size=16,
+                    kv_cache_dtype=kvd,
+                    enable_prefix_caching=True,
+                    prefill_chunk_size=256,
+                    enable_cuda_graph=use_cg,
+                    cuda_graph_capture_mode="eager",
+                    lora_manager=lm,
+                )
+                try:
+                    eng.generate_batch(
+                        [prompt_ids_list[0]],
+                        sampling_params=w4.SamplingParams(max_new_tokens=4, temperature=0.0, lora_id=lids[0]),
+                    )
+                    eng.reset()
+                    torch.cuda.synchronize()
+                    t0 = time.perf_counter()
+                    outs = eng.generate_batch(prompt_ids_list, sampling_params=sps)
+                    torch.cuda.synchronize()
+                    elapsed = time.perf_counter() - t0
+                    st = eng.stats()
+
+                    gen_toks = sum(o.generated_tokens for o in outs)
+                    tok_s = gen_toks / max(elapsed, 1e-9)
+                    matched_toks = 0
+                    total_toks = 0
+                    for o, ref_ids in zip(outs, refs):
+                        total_toks += len(ref_ids)
+                        matched_toks += sum(1 for a, b in zip(o.generated_ids, ref_ids) if a == b)
+                    exact_pct = 100.0 * matched_toks / max(total_toks, 1)
+
+                    iso_str = f"PASS ({distinct_probe}/{len(probe_outputs)} distinct)" if isolation_ok else "FAIL"
+                    if "Multi-LoRA" in mode_label:
+                        eng.reset()
+                        p_same = prompt_ids_list[0]
+                        same_sps = [
+                            w4.SamplingParams(max_new_tokens=32, temperature=0.0, lora_id=ad.name)
+                            for ad in adapters
+                        ]
+                        same_outs = eng.generate_batch([p_same] * num_adapters, sampling_params=same_sps)
+                        st_iso = eng.stats()
+                        no_cross_hit = all(o.cached_prompt_tokens == 0 for o in same_outs)
+                        distinct_mix = len({tuple(o.generated_ids) for o in same_outs}) == num_adapters
+                        iso_str = (
+                            f"PASS ({distinct_probe}/{len(probe_outputs)} distinct, 0 cross-hit)"
+                            if (isolation_ok and no_cross_hit and distinct_mix)
+                            else f"FAIL (distinct={distinct_probe}, no_cross_hit={no_cross_hit}, distinct_mix={distinct_mix})"
+                        )
+                        leaked = st_iso.kv_blocks_used
+                    else:
+                        leaked = st.kv_blocks_used
+
+                    multi_lora_rows.append(
+                        {
+                            "mode": mode_label,
+                            "kv_cache_dtype": kvd,
+                            "num_requests": n_reqs,
+                            "throughput_tok_s": round(tok_s, 2),
+                            "lora_vram_mib": round(lora_mib, 2),
+                            "prefix_hit_rate": round(st.prefix_cache_hit_rate, 4),
+                            "exact_match_pct": round(exact_pct, 2),
+                            "exact_matched_tokens": matched_toks,
+                            "exact_total_tokens": total_toks,
+                            "cross_adapter_isolation": iso_str,
+                            "leaked_blocks": leaked,
+                        }
+                    )
+                finally:
+                    eng.close()
+
+        print()
+        print(format_multi_lora_markdown_table(multi_lora_rows))
+        report = {
+            "version": w4.__version__,
+            "model": args.model,
+            "logit_max_abs_diff": round(logit_max_diff, 6),
+            "multi_lora": multi_lora_rows,
+        }
+        if args.json:
+            out_path = os.path.abspath(args.json)
+            os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+            with open(out_path, "w", encoding="utf-8", newline=chr(10)) as f:
+                json.dump(report, f, indent=2)
+                f.write(chr(10))
+            print(f"{chr(10)}Saved JSON report to {out_path}")
+        return report
+
     if getattr(args, "structured_json", False):
         structured_json_rows = []
         if not args.model:
@@ -2077,6 +2307,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--structured-json",
         action="store_true",
         help="Benchmark & verify zero-dependency OpenAI Structured Outputs (json_object + json_schema)",
+    )
+    p.add_argument(
+        "--multi-lora",
+        action="store_true",
+        help="Benchmark Multi-LoRA concurrent serving on W4A16 (Base vs Single-LoRA vs Mixed Multi-LoRA)",
+    )
+    p.add_argument(
+        "--lora-rank",
+        type=int,
+        default=16,
+        help="LoRA rank for --multi-lora benchmark (default: 16)",
+    )
+    p.add_argument(
+        "--lora-num-adapters",
+        type=int,
+        default=4,
+        help="Number of distinct LoRA adapters for --multi-lora benchmark (default: 4)",
+    )
+    p.add_argument(
+        "--lora-requests",
+        type=int,
+        default=16,
+        help="Concurrent request count N for --multi-lora benchmark (default: 16)",
+    )
+    p.add_argument(
+        "--lora-kv-dtypes",
+        default="fp16,int4",
+        help="Comma-separated paged KV cache dtypes for --multi-lora (default: fp16,int4)",
     )
     p.add_argument(
         "--json",

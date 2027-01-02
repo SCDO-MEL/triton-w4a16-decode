@@ -2,6 +2,26 @@
 
 All notable changes to `w4a16-triton` are listed here. Measurements are from an RTX 4060 unless noted, and the GPU was shared with another workload, so absolute latency depends on the machine.
 
+## v2.9.0 (2027-01-02)
+
+- **Multi-LoRA Concurrent Serving on W4A16 (`LoRAAdapter`, `LoRAManager`, `attach_lora_manager`)**:
+  - Added `LoRAAdapter` (supports standard HuggingFace PEFT directories via `from_peft_dir` with `safetensors` + `.bin`/`.pt` fallback, `from_state_dict`, `save_peft_dir`, `random_for_model`, and `memory_bytes`) and `LoRAManager` / `attach_lora_manager(model)` (exported in `__all__`).
+  - Full `fuse_all=True` support across `W4A16Linear`, `W4A16QKV` (independent `q_proj`/`k_proj`/`v_proj` deltas), and `W4A16SwiGLU` (exact `gate_proj`/`up_proj` deltas applied before `silu(gate) * up`), with a zero-overhead base-model fast path when no adapter is active and coalesced per-adapter row-group matmuls for arbitrary mixed ranks (`r=8, 16, 32`) in the same batch.
+  - Safe eager fallback in `CUDAGraphDecoder.decode_one` whenever an active LoRA adapter is set.
+- **Adapter-Isolated CoW Prefix Caching & Mixed-Adapter Continuous Batching**:
+  - Extended `hash_prefix_block(prev_hash, block_tokens, namespace=None)` and `PagedKVCache.match_prefix` / `register_prefix_blocks` with optional `namespace=req.sampling_params.lora_id`, strictly isolating Copy-on-Write prefix blocks per LoRA adapter (zero cross-adapter KV contamination).
+  - Extended `SamplingParams` with `lora_id: str | None = None` and `EngineStats` with `lora_adapters_loaded` / `lora_memory_mib`; updated `ContinuousBatchingEngine` to validate adapter IDs, warm cold prefixes per adapter, batch same-shape/same-adapter prefills, keep the full-speed `PagedCUDAGraphPool` path for base-only decode batches, and run mixed-adapter batched decode cleanly.
+- **`w4a16-serve` & `w4a16-bench` Integration**:
+  - `w4a16-serve` adds repeatable `--lora NAME=PATH`, exposes loaded adapters in `GET /v1/models` (with `"parent": base_model`), adds dynamic `POST /v1/lora/load` & `POST /v1/lora/unload`, routes `/v1/chat/completions` & `/v1/completions` by `"model"` (JSON & SSE streaming, compatible with `--continuous-batching` and `response_format`), and reports `lora_adapters` & `lora_memory_mib` on `/health` and `/v1/metrics`.
+  - `w4a16-bench` adds `--multi-lora` (`--lora-rank`, `--lora-num-adapters`, `--lora-requests`, `--lora-kv-dtypes`) comparing Base (CUDA-Graph) vs Single-LoRA vs Multi-LoRA Mixed across `fp16` and `int4` paged KV caches.
+- **Verified on RTX 4060 (`Qwen/Qwen2.5-0.5B-Instruct`, `fuse_all=True`, `N=16`, `max_new_tokens=64`, 4 rank-16 adapters across all 7 projections)**:
+  - Direct mixed vs isolated Multi-LoRA prefill logit `max_abs_diff = 0.000000`.
+  - `fp16`: Base (CUDA-Graph) **837.72 tok/s** (`0.00 MiB` LoRA, `68.2%` prefix hit, `100.0%` exact, `0` leaked) · Single-LoRA (`r=16`) **269.20 tok/s** (`16.78 MiB`, `68.2%` hit, `100.0%` exact, `0` leaked) · Multi-LoRA (`4×r=16` mixed) **135.78 tok/s** (`67.12 MiB`, `54.5%` hit, `100.0%` exact, `PASS 5/5 distinct, 0 cross-hit`, `0` leaked).
+  - `int4`: Base (CUDA-Graph) **809.14 tok/s** (`100.0%` exact, `0` leaked) · Single-LoRA (`r=16`) **257.85 tok/s** (`16.78 MiB`, `100.0%` exact, `0` leaked) · Multi-LoRA (`4×r=16` mixed) **133.78 tok/s** (`67.12 MiB`, `54.5%` hit, `100.0%` exact, `PASS 5/5 distinct, 0 cross-hit`, `0` leaked).
+  - Base `--continuous-batching` `N=16` non-regression: `fp16` **624.08 tok/s** (`24.39×` vs seq, `896/896`, `0` leaked), `int4` **612.87 tok/s** (`24.01×` vs seq, `3.59 MiB` peak KV, `896/896`, `0` leaked).
+  - Live `w4a16-serve --continuous-batching` GPU smoke (base + 2 startup `--lora` + dynamic `/v1/lora/load` & `/v1/lora/unload`, 4 concurrent JSON+SSE requests): **4/4 distinct outputs** in `3.28s`, `kv_blocks_used=0`.
+  - Full test suite: **173/173** CPU tests + `check_fused.py` (`64/64` + OPCHECK) + `test_checkpoint.py` (`ALL_OK True`).
+
 ## v2.8.0 (2027-01-02)
 
 - **Continuous Batching Throughput Overhaul (`ContinuousBatchingEngine` + `PagedCUDAGraphPool`)**:

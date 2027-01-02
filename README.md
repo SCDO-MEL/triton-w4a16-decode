@@ -4,6 +4,36 @@
 
 Fused INT4 weight / fp16 activation (W4A16) decode kernels in Python + Triton, benchmarked against `torch.compile` and native fp16 `F.linear`, plus a drop-in `W4A16Linear` module tested end to end on a real Hugging Face model and on Whisper.
 
+## What's new in v2.9.0 (Multi-LoRA Concurrent Serving on W4A16 + Adapter-Isolated CoW Prefix Caching)
+
+- **Multi-Tenant Multi-LoRA on Fused W4A16 (`LoRAAdapter`, `LoRAManager`, `attach_lora_manager`)**:
+  - Load standard HuggingFace PEFT LoRA directories (`safetensors` or `.bin`/`.pt` fallback) and serve multiple adapters concurrently in the same `ContinuousBatchingEngine` batch across `W4A16Linear`, fused `W4A16QKV`, and fused `W4A16SwiGLU` (exact deltas applied before `silu(gate) * up`) with zero overhead on base-model CUDA-Graph decode (`624 tok/s` non-regression).
+  - **Adapter-Isolated CoW Prefix Caching**: `PagedKVCache` scopes rolling `blake2b` block hashes by `namespace=lora_id`, giving 100% CoW prefix reuse within each adapter while guaranteeing **0 cross-adapter KV contamination**.
+  - **Dynamic Serving APIs**: `w4a16-serve` supports repeatable `--lora NAME=PATH`, lists adapters on `GET /v1/models`, adds live `POST /v1/lora/load` & `POST /v1/lora/unload`, and routes `/v1/chat/completions` & `/v1/completions` by `"model"` (JSON & SSE streaming, compatible with `--continuous-batching` and `response_format`).
+- **Verified on RTX 4060 (`Qwen/Qwen2.5-0.5B-Instruct`, `fuse_all=True`, `N=16`, `max_new_tokens=64`, 4 rank-16 adapters across all 7 projections; prefill mixed vs isolated `max_abs_diff = 0.000000`)**:
+
+| Mode | KV Dtype | Reqs (N) | Throughput (tok/s) | LoRA VRAM (MiB) | Prefix Hit | Exact Match | Cross-Adapter Isolation | Leaked Blocks |
+|---|---|---:|---:|---:|---:|---:|---|---:|
+| Base (CUDA-Graph) | fp16 | 16 | 837.72 | 0.00 | 68.2% | 100.0% | PASS (5/5 distinct) | 0 |
+| Single-LoRA (r=16) | fp16 | 16 | 269.20 | 16.78 | 68.2% | 100.0% | PASS (5/5 distinct) | 0 |
+| Multi-LoRA (4×r=16 mixed) | fp16 | 16 | 135.78 | 67.12 | 54.5% | 100.0% | PASS (5/5 distinct, 0 cross-hit) | 0 |
+| Base (CUDA-Graph) | int4 | 16 | 809.14 | 0.00 | 68.2% | 100.0% | PASS (5/5 distinct) | 0 |
+| Single-LoRA (r=16) | int4 | 16 | 257.85 | 16.78 | 68.2% | 100.0% | PASS (5/5 distinct) | 0 |
+| Multi-LoRA (4×r=16 mixed) | int4 | 16 | 133.78 | 67.12 | 54.5% | 100.0% | PASS (5/5 distinct, 0 cross-hit) | 0 |
+
+```bash
+# Serve base model + multiple PEFT LoRA adapters concurrently with Continuous Batching
+w4a16-serve --model Qwen/Qwen2.5-0.5B-Instruct --fuse-all --continuous-batching --kv-cache-dtype int4 \
+  --lora sql=/path/to/sql_lora --lora code=/path/to/code_lora
+
+# Dynamically hot-load or unload an adapter at runtime
+curl -X POST http://127.0.0.1:8000/v1/lora/load -H "Content-Type: application/json" \
+  -d '{"name":"finance","path":"/path/to/finance_lora"}'
+
+# Benchmark Base vs Single-LoRA vs Mixed Multi-LoRA on your GPU
+w4a16-bench --multi-lora --model Qwen/Qwen2.5-0.5B-Instruct --lora-rank 16 --lora-num-adapters 4
+```
+
 ## What's new in v2.8.0 (Continuous Batching Overhaul — 627 tok/s on RTX 4060 + Native OpenAI Structured Outputs)
 
 - **2.8× Higher Multi-Request Throughput (`ContinuousBatchingEngine` + `PagedCUDAGraphPool`)**:

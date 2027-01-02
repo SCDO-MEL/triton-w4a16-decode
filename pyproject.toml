@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "w4a16-triton"
-version = "2.8.0"
+version = "2.9.0"
 description = "Fused W4A16 (INT4 weight, FP16/BF16 activation) Triton decode kernels with AWQ/GPTQ loading, CUDA-Graph INT8 KV cache, benchmark CLI, and an OpenAI-compatible local streaming server"
 readme = "README.md"
 license = "MIT"
